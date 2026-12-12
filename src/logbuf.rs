@@ -59,6 +59,17 @@ pub fn record(at: i64, level: &Level, target: &str, text: &str) {
         Level::WARN => "warning",
         _ => return,
     };
+    // librqbit retries bootstrap lookups itself. Leave the original diagnostic
+    // in the system log and keep other DHT failures visible as logged.
+    let text = if level == "warning"
+        && target.starts_with("librqbit_dht::")
+        && text.starts_with("error in bootstrap: error looking up ")
+        && text.ends_with("(os error 11001)")
+    {
+        "DNS could not find a DHT server (Windows error 11001). Arr will retry automatically."
+    } else {
+        text
+    };
     let message: String = crate::report::scrub(text)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -169,13 +180,14 @@ impl<S: Subscriber> Layer<S> for RingLayer {
     }
 }
 
+// The ring is process-wide: tests that use it take turns.
+#[cfg(test)]
+pub(crate) static TURN: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tracing_subscriber::layer::SubscriberExt;
-
-    // The ring is process-wide: tests that use it take turns.
-    static TURN: Mutex<()> = Mutex::new(());
 
     #[test]
     fn warnings_and_errors_are_kept_scrubbed_and_newest_first() {
@@ -236,6 +248,28 @@ mod tests {
                 assert!(!p.message.contains(leak), "{leak} in {}", p.message);
             }
         }
+    }
+
+    #[test]
+    fn windows_dht_lookup_warning_explains_the_retry() {
+        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let target = "librqbit_dht::dht";
+        let other = "error in bootstrap: error looking up <host>:6881: Try again. (os error 11002)";
+        record(0, &Level::WARN, target, other);
+        record(
+            1,
+            &Level::WARN,
+            target,
+            "error in bootstrap: error looking up <host>:6881: No such host is known. (os error 11001)",
+        );
+        record(2, &Level::ERROR, target, "bootstrapping failed");
+        let got = recent();
+        assert_eq!(got[0].message, "bootstrapping failed");
+        assert!(got[1].message.contains("DNS"));
+        assert!(got[1].message.contains("11001"));
+        assert!(got[1].message.contains("retry"));
+        assert_eq!(got[2].message, other);
     }
 
     #[test]

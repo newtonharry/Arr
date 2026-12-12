@@ -32,6 +32,7 @@ use crate::search::{self, Candidate};
 use crate::settings::{MediaKind, Settings};
 use crate::target::{Resolver, Target};
 use crate::title;
+use crate::upstream::UpstreamError;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
@@ -69,6 +70,14 @@ pub struct Feed {
 /// Parses an untrusted Torznab/RSS 2.0 document from the configured Prowlarr: links are
 /// kept only when magnets or on the Prowlarr origin (`torznab::parse_feed`).
 pub fn parse(xml: &[u8], origin: &reqwest::Url, indexer_id: u32) -> Result<Feed, String> {
+    parse_document(xml, origin, indexer_id).map_err(|e| e.message())
+}
+
+fn parse_document(
+    xml: &[u8],
+    origin: &reqwest::Url,
+    indexer_id: u32,
+) -> Result<Feed, crate::torznab::ParseError> {
     let allowed = std::slice::from_ref(origin);
     crate::torznab::parse_feed(
         xml,
@@ -81,7 +90,6 @@ pub fn parse(xml: &[u8], origin: &reqwest::Url, indexer_id: u32) -> Result<Feed,
         links_dropped: p.links_dropped,
         truncated: p.truncated,
     })
-    .map_err(|e| e.message())
 }
 
 /// What a feed item refers to in the managed catalog.
@@ -296,16 +304,51 @@ fn backoff(failures: i64, base: Duration) -> Duration {
     (base * (1u32 << failures.clamp(0, 5) as u32)).min(Duration::from_secs(6 * 3600))
 }
 
+// Health keeps the message, but drops structured fields. Never put a configured
+// name or arbitrary error text in the message, even after scrubbing.
+struct FeedFailure {
+    requested: bool,
+    detail: String,
+    summary: &'static str,
+}
+
+impl FeedFailure {
+    fn upstream(error: &UpstreamError, detail: String) -> Self {
+        let summary = match error {
+            UpstreamError::Timeout => "the request timed out",
+            UpstreamError::Auth { .. } => "access denied, check credentials and permissions",
+            UpstreamError::RateLimited => "too many requests (HTTP 429)",
+            UpstreamError::Throttled { .. } => "requests are paused to respect a limit",
+            UpstreamError::Unavailable { reason } if reason == "connection failed" => {
+                "could not connect"
+            }
+            UpstreamError::Unavailable { .. } => "service unavailable",
+            UpstreamError::BadResponse { .. } => "unusable response",
+            UpstreamError::NotFound => "feed not found",
+        };
+        Self {
+            requested: true,
+            detail,
+            summary,
+        }
+    }
+
+    fn warn(&self, provider: &str, indexer: u32) {
+        tracing::warn!(provider, indexer, failure = %self.detail,
+            "rss feed failed for {provider} indexer {indexer}: {}", self.summary);
+    }
+}
+
 /// One indexer's feed through the configured backend, or why it could not be read.
 async fn read_feed(
     backend: &Backend,
     settings: &Settings,
     indexer: u32,
     cats: &[u32],
-) -> Result<FeedWindow, (bool, String)> {
+) -> Result<FeedWindow, FeedFailure> {
     match backend {
         Backend::Prowlarr(p) => match p.feed(indexer, cats, FEED_LIMIT).await {
-            Ok(bytes) => parse(&bytes, p.base_url(), indexer)
+            Ok(bytes) => parse_document(&bytes, p.base_url(), indexer)
                 .map(|f| {
                     let dates = f.items.iter().filter_map(|i| i.publish_date.clone());
                     let (oldest, newest) = (dates.clone().min(), dates.max());
@@ -319,15 +362,21 @@ async fn read_feed(
                         items: f.items,
                     }
                 })
-                .map_err(|e| (true, e)),
-            Err(e) => Err((true, format!("prowlarr {}", e.describe()))),
+                .map_err(|e| FeedFailure::upstream(&e.upstream(), e.message())),
+            Err(e) => Err(FeedFailure::upstream(
+                &e,
+                format!("prowlarr {}", e.describe()),
+            )),
         },
         Backend::Native(r) => {
             let Some(ix) = r.get(indexer) else {
-                return Err((
-                    false,
-                    format!("no [[indexer]] with id {indexer} is configured; its feed is not read"),
-                ));
+                return Err(FeedFailure {
+                    requested: false,
+                    detail: format!(
+                        "no [[indexer]] with id {indexer} is configured; its feed is not read"
+                    ),
+                    summary: "indexer not configured",
+                });
             };
             if let Some(why) = settings
                 .indexers
@@ -337,11 +386,15 @@ async fn read_feed(
                 .map(|(_, why)| why)
                 .or_else(|| ix.rss_unsupported())
             {
-                return Err((false, why));
+                return Err(FeedFailure {
+                    requested: false,
+                    detail: why,
+                    summary: "indexer settings do not support this feed",
+                });
             }
             ix.feed(cats, FEED_LIMIT)
                 .await
-                .map_err(|e| (true, format!("{} {}", ix.label(), e.describe())))
+                .map_err(|e| FeedFailure::upstream(&e, format!("{} {}", ix.label(), e.describe())))
         }
     }
 }
@@ -401,9 +454,10 @@ pub async fn sync(st: &AppState, now: OffsetDateTime, force: bool) -> Result<Syn
                 });
                 fetched.push((indexer, feed.items, feed.newest));
             }
-            Err((requested, e)) => {
-                tracing::warn!(provider = backend.name(), indexer, failure = %e, "rss feed failed");
-                let (status, failures_inc) = if requested {
+            Err(failure) => {
+                failure.warn(backend.name(), indexer);
+                let e = failure.detail;
+                let (status, failures_inc) = if failure.requested {
                     ("failed", 1)
                 } else {
                     ("unavailable", 0)
@@ -851,6 +905,32 @@ pub fn state(c: &rusqlite::Connection) -> Result<Vec<serde_json::Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_summary_excludes_names_and_arbitrary_reasons() {
+        use crate::logbuf;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let failure = FeedFailure::upstream(
+            &UpstreamError::Unavailable {
+                reason: "private reason".into(),
+            },
+            "private indexer".into(),
+        );
+        let _turn = logbuf::TURN.lock().unwrap_or_else(|e| e.into_inner());
+        logbuf::clear();
+        let sub = tracing_subscriber::registry().with(logbuf::layer());
+        tracing::subscriber::with_default(sub, || failure.warn("native", 7));
+        let got = logbuf::recent();
+        assert_eq!(
+            got[0].message,
+            "rss feed failed for native indexer 7: service unavailable"
+        );
+        assert_eq!(
+            FeedFailure::upstream(&UpstreamError::Timeout, String::new()).summary,
+            "the request timed out"
+        );
+    }
 
     const FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:torznab="http://torznab.com/schemas/2015/feed">
