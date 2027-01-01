@@ -1024,7 +1024,10 @@ async fn a_download_cancelled_and_grabbed_again_is_cleaned_up_like_any_other() {
     let (hash, r) = e.publish(
         NAME,
         NAME,
-        vec![(format!("{NAME}.mkv"), mkv(2))],
+        vec![
+            (format!("{NAME}.mkv"), mkv(2)),
+            ("Sample/sample.mkv".to_string(), mkv(1)),
+        ],
         8.0,
         false,
     );
