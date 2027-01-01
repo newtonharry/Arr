@@ -234,6 +234,14 @@ impl Indexer {
             });
             return Err(UpstreamError::RateLimited);
         }
+        // Answered again after the wait: the next 429 starts from the first step. (An answer
+        // to a request sent before the 429 arrives during the wait, and changes nothing.)
+        if resp.status().is_success() || resp.status().is_redirection() {
+            let mut b = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+            if b.as_ref().is_some_and(|b| b.until <= Instant::now()) {
+                *b = None;
+            }
+        }
         Ok(resp)
     }
 

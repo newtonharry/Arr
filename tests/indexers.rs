@@ -249,6 +249,45 @@ async fn paging_reads_on_until_the_indexer_has_no_more_or_says_it_stopped_short(
     assert_eq!(paged(|_| {}, &[1, 2, 3, 4], 2, 2).await, (4, 2, true));
 }
 
+#[tokio::test]
+async fn an_answer_after_a_rate_limit_resets_its_back_off() {
+    let (addr, s) = endpoint().await;
+    let reg = registry(addr, 100, 1);
+    let ix = reg.get(2).unwrap();
+    let wait = || {
+        let until = ix.health().backoff_until.expect("backing off");
+        let until =
+            time::OffsetDateTime::parse(&until, &time::format_description::well_known::Rfc3339)
+                .unwrap();
+        (until - time::OffsetDateTime::now_utc()).whole_seconds()
+    };
+    let again = || async { tokio::time::sleep(Duration::from_millis(1100)).await };
+    s.lock()
+        .unwrap()
+        .failures
+        .extend([(429, Some(1)), (429, None)]);
+    assert!(ix.search(&request(), true).await.is_err());
+    again().await;
+    // Still limited right after the wait: the next wait is longer.
+    assert!(ix.search(&request(), true).await.is_err());
+    assert!((100..=120).contains(&wait()), "{}", wait());
+
+    let (addr, s) = endpoint().await;
+    let reg = registry(addr, 100, 1);
+    let ix = reg.get(2).unwrap();
+    s.lock().unwrap().failures.push_back((429, Some(1)));
+    assert!(ix.search(&request(), true).await.is_err());
+    again().await;
+    assert!(ix.search(&request(), true).await.is_ok());
+    s.lock().unwrap().failures.push_back((429, None));
+    assert!(ix.search(&request(), true).await.is_err());
+    let until = ix.health().backoff_until.unwrap();
+    let until = time::OffsetDateTime::parse(&until, &time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let secs = (until - time::OffsetDateTime::now_utc()).whole_seconds();
+    assert!((40..=60).contains(&secs), "{secs}");
+}
+
 // ---- next to the harness's indexer 1
 
 /// The managed stack with the second endpoint as indexer 2. `keys` go in its `[[indexer]]`,
