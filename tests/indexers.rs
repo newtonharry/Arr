@@ -632,7 +632,7 @@ async fn titled_episodes() -> Exec {
         ..ExecOptions::default()
     })
     .await;
-    let eps: Vec<Value> = ["Pilot", "The French Connection", "The Interview", "French"]
+    let eps: Vec<Value> = ["Pilot", "The French Connection", "The Interview", "French", "The Sample"]
         .iter()
         .enumerate()
         .map(|(i, name)| json!({ "season": 1, "number": i + 1, "name": name, "type": "regular", "airstamp": "2026-02-01T02:00:00+00:00", "runtime": 60 }))
@@ -767,6 +767,54 @@ async fn a_torrent_name_is_read_with_the_titles_of_all_its_episodes() {
     )
     .await;
     assert_eq!(g.failure.as_deref(), Some("wrong_language"), "{}", g.state);
+}
+
+#[tokio::test]
+async fn an_episode_called_the_sample_is_imported_and_scanned() {
+    let e = titled_episodes().await;
+    let name = "WAR.S01E05.The.Sample.1080p.WEB-DL.x264-A";
+    let file = format!("{name}.mkv");
+    let g = grab_and_import(
+        &e,
+        "episode:tvdb:467092:1:5",
+        "WAR 2026 S01E05",
+        name,
+        &[
+            &file,
+            "WAR.S01E05.The.Sample.1080p.WEB-DL.x264-A.sample.mkv",
+            "Sample/WAR.S01E05.The.Sample.1080p.mkv",
+        ],
+    )
+    .await;
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+    let present = || {
+        e.state
+            .store
+            .blocking(|c| {
+                let mut q = c.prepare("SELECT path FROM files WHERE present = 1 AND media_id = 'series:tvdb:467092' ORDER BY path")?;
+                let rows = q
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    };
+    let paths = present();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert!(paths[0].ends_with(&file), "{paths:?}");
+    // The library scan finds the same file, and no real sample beside it.
+    let dir = e.tv.join(&paths[0]).parent().unwrap().to_path_buf();
+    for other in ["WAR.S01E01.Sample.mkv", "WAR.S01E03.The.Sample.mkv"] {
+        std::fs::write(dir.join(other), mkv(3)).unwrap();
+    }
+    e.state
+        .store
+        .blocking(|c| Ok(c.execute("UPDATE files SET present = 0", [])?))
+        .unwrap();
+    arr::scan::scan(&e.state, time::OffsetDateTime::now_utc(), true)
+        .await
+        .unwrap();
+    assert_eq!(present(), paths);
 }
 
 #[tokio::test]

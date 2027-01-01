@@ -60,6 +60,7 @@ struct Item {
     folder: String,
     /// Known episodes (series only): (season, episode).
     episodes: BTreeSet<(u16, u16)>,
+    titles: ingest::Titles,
     /// A file whose own name contradicts this identity is not the item's, whatever folder
     /// it sits in.
     identity: crate::identity::Identity,
@@ -104,6 +105,7 @@ fn skip_dir(name: &str) -> bool {
 fn list_videos(
     dir: &Path,
     root: &Path,
+    titles: &ingest::Titles,
     depth: usize,
     out: &mut Vec<(String, u64, i64)>,
     budget: &mut usize,
@@ -153,18 +155,14 @@ fn list_videos(
         }
         if meta.is_dir() {
             if !skip_dir(&name) {
-                list_videos(&entry.path(), root, depth + 1, out, budget, errors);
+                list_videos(&entry.path(), root, titles, depth + 1, out, budget, errors);
             }
         } else if meta.is_file()
             && video(&name)
             && !name.starts_with("._")
             && !name.starts_with(".um-")
         {
-            let lower = name.to_ascii_lowercase();
-            if lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|w| w == "sample")
-            {
+            if ingest::sample_name(&name, titles) {
                 continue;
             }
             if let Some(rel) = entry
@@ -233,7 +231,15 @@ fn walk(root: &Path, items: &[Item], recorded_files: usize) -> Walk {
         }
         let mut vids = vec![];
         match std::fs::symlink_metadata(&dir) {
-            Ok(m) if m.is_dir() => list_videos(&dir, root, 1, &mut vids, &mut budget, &mut errors),
+            Ok(m) if m.is_dir() => list_videos(
+                &dir,
+                root,
+                &item.titles,
+                1,
+                &mut vids,
+                &mut budget,
+                &mut errors,
+            ),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             // (cannot be looked at: unknown, not empty)
@@ -374,6 +380,7 @@ pub async fn scan(st: &AppState, now: OffsetDateTime, explicit: bool) -> Result<
                             media_id: m.id,
                             folder,
                             episodes: BTreeSet::new(),
+                            titles: Default::default(),
                             identity: crate::identity::Identity::movie(m),
                         });
                     }
@@ -415,6 +422,7 @@ pub async fn scan(st: &AppState, now: OffsetDateTime, explicit: bool) -> Result<
                             media_id: s.id,
                             folder,
                             episodes,
+                            titles: ingest::titles_of(s),
                             identity: crate::identity::Identity::series(s),
                         });
                     }
@@ -626,6 +634,7 @@ fn item_for(
                 media_id: m.id,
                 folder,
                 episodes: BTreeSet::new(),
+                titles: Default::default(),
                 identity: crate::identity::Identity::movie(m),
             })
         }
@@ -648,6 +657,7 @@ fn item_for(
                 media_id: s.id,
                 folder,
                 episodes,
+                titles: ingest::titles_of(s),
                 identity: crate::identity::Identity::series(s),
             })
         }
@@ -852,7 +862,15 @@ mod tests {
             return;
         };
         let (mut out, mut budget, mut errors) = (vec![], MAX_ENTRIES, vec![]);
-        list_videos(&dir, t.path(), 1, &mut out, &mut budget, &mut errors);
+        list_videos(
+            &dir,
+            t.path(),
+            &Default::default(),
+            1,
+            &mut out,
+            &mut budget,
+            &mut errors,
+        );
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(out.is_empty());
         assert_eq!(errors.len(), 1, "{errors:?}");

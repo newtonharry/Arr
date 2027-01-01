@@ -2090,6 +2090,7 @@ async fn a_pack_already_in_the_engine_is_checked_for_the_next_grab_and_its_selec
         series,
         targets,
         known: known.clone(),
+        titles: Default::default(),
     };
     let err = e
         .engine()

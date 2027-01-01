@@ -1166,7 +1166,7 @@ impl Embedded {
                     .zip(&t.sizes)
                     .map(|(f, len)| (pack_name(&t.name, t.multi, f), *len))
                     .collect();
-                crate::ingest::pack_plan(&names, sel.series, &sel.targets, &sel.known)
+                crate::ingest::pack_plan(&names, sel.series, &sel.targets, &sel.known, &sel.titles)
                     .map_err(invalid)?
                     .only
             }
@@ -1342,8 +1342,9 @@ impl Embedded {
             .iter()
             .map(|(f, len)| (pack_name(&row.name, row.multi_file, f), *len))
             .collect();
-        let plan = crate::ingest::pack_plan(&names, sel.series, &sel.targets, &sel.known)
-            .map_err(invalid)?;
+        let plan =
+            crate::ingest::pack_plan(&names, sel.series, &sel.targets, &sel.known, &sel.titles)
+                .map_err(invalid)?;
         self.widen_selection(&session, &h, &hash, &plan.only)
             .await?;
         Ok(plan.missing)

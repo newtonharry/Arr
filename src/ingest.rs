@@ -129,10 +129,23 @@ fn ext_of(name: &str) -> Option<String> {
     Some(ext.to_ascii_lowercase())
 }
 
-fn sample_name(name: &str) -> bool {
-    let stem = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    stem.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| w == "sample")
+/// Whether a file's own name says it is a sample. The word doesn't count in the title of the
+/// episode the file is named for (`titles`), right after the numbering; anywhere else it does.
+pub fn sample_name(name: &str, titles: &Titles) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let named = base
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| *w == "sample")
+        .count();
+    if named == 0 {
+        return false;
+    }
+    let read =
+        |p: release::ParsedRelease| p.extra_markers.iter().filter(|m| *m == "sample").count();
+    let in_title = read(release::parse(base))
+        .saturating_sub(read(release::parse_titled(base, title_in(titles))));
+    named > in_title
 }
 
 /// A file name that says it isn't an episode (an extra, a trailer, a special...). Only used
@@ -308,11 +321,11 @@ fn scene_name(client_name: &str, ext: &str) -> String {
 
 /// An importable video of a pack: its safe relative path, or `None` for anything else
 /// (not a video, a sample or extra, an unsafe name).
-fn candidate(name: &str) -> Option<String> {
+fn candidate(name: &str, titles: &Titles) -> Option<String> {
     let rel = paths::safe_rel(name)?;
     let rel = paths::rel_string(&rel).unwrap_or_else(|| rel.to_string_lossy().into_owned());
     let ext = ext_of(&rel)?;
-    (VIDEO_EXTENSIONS.contains(&ext.as_str()) && !excluded(&rel) && !sample_name(&rel))
+    (VIDEO_EXTENSIONS.contains(&ext.as_str()) && !excluded(&rel) && !sample_name(&rel, titles))
         .then_some(rel)
 }
 
@@ -421,17 +434,18 @@ pub struct PackPlan {
 /// wanted when it is an importable video (not a sample or extra) whose episodes (see
 /// `held_episodes`) are all in `targets`, which is exactly the test `select` applies at
 /// import. Subtitles, nfo files and the like are not fetched when a selection is made.
-/// `known` is the series' episodes in the catalog. `Err`: no file maps to a wanted episode.
+/// `known` is the series' episodes in the catalog and `titles` their titles. `Err`: no file maps to a wanted episode.
 pub fn pack_plan(
     files: &[(String, u64)],
     series: MediaId,
     targets: &[MediaId],
     known: &[MediaId],
+    titles: &Titles,
 ) -> Result<PackPlan, String> {
     let (at, cands): (Vec<usize>, Vec<(String, u64)>) = files
         .iter()
         .enumerate()
-        .filter_map(|(i, (name, size))| candidate(name).map(|rel| (i, (rel, *size))))
+        .filter_map(|(i, (name, size))| candidate(name, titles).map(|rel| (i, (rel, *size))))
         .unzip();
     let held = held_episodes(&cands, series, known, true);
     let mut wanted = vec![];
@@ -513,7 +527,7 @@ pub fn select(
             });
             continue;
         }
-        if excluded(&rel) || sample_name(&rel) {
+        if excluded(&rel) || sample_name(&rel, &item.titles) {
             skipped.push(Skipped {
                 file: rel,
                 reason: "sample or extra".into(),
@@ -555,7 +569,7 @@ pub fn select(
     {
         let cands: Vec<(String, u64)> = files
             .iter()
-            .filter_map(|f| candidate(&f.name).map(|rel| (rel, f.size)))
+            .filter_map(|f| candidate(&f.name, &item.titles).map(|rel| (rel, f.size)))
             .collect();
         let held = held_episodes(&cands, series, &known_episodes(item), true);
         elim = held
@@ -1763,7 +1777,7 @@ async fn import_event(
     let videos: Vec<(&FileEntry, String)> = wanted
         .iter()
         .filter(|f| f.complete)
-        .filter_map(|f| candidate(&f.name).map(|rel| (*f, rel)))
+        .filter_map(|f| candidate(&f.name, &Titles::new()).map(|rel| (*f, rel)))
         .collect();
     let (file, rel) = match videos.as_slice() {
         [one] => (one.0, one.1.clone()),
@@ -2751,7 +2765,7 @@ mod tests {
         targets: &[MediaId],
     ) -> Result<Option<Vec<usize>>, String> {
         let files: Vec<(String, u64)> = names.iter().map(|n| (n.clone(), 10)).collect();
-        pack_plan(&files, series, targets, &[]).map(|p| p.only)
+        pack_plan(&files, series, targets, &[], &Titles::new()).map(|p| p.only)
     }
 
     /// A full season of six episodes whose E02 file is named only after the pack.
@@ -2774,7 +2788,7 @@ mod tests {
     fn the_last_episode_of_a_full_season_is_found_by_elimination() {
         let (series, files, known) = season_pack(&[("Show.S01.1080p.WEB.mkv", 230)], None);
         let targets = [1, 2, 4, 5, 6].map(|n| library::episode_id(series, 1, n));
-        let plan = pack_plan(&files, series, &targets, &known).unwrap();
+        let plan = pack_plan(&files, series, &targets, &known, &Titles::new()).unwrap();
         let (i, ep) = plan.matched.unwrap();
         assert_eq!(files[i].0, "Pack/Show.S01.1080p.WEB.mkv");
         assert_eq!(ep, library::episode_id(series, 1, 2));
@@ -2864,7 +2878,7 @@ mod tests {
                 "{name}"
             );
             let targets = [1, 2, 4, 5, 6].map(|n| library::episode_id(series, 1, n));
-            let plan = pack_plan(&files, series, &targets, &known).unwrap();
+            let plan = pack_plan(&files, series, &targets, &known, &Titles::new()).unwrap();
             assert_eq!(plan.missing, [library::episode_id(series, 1, 2)], "{name}");
         }
         // A sample by name is not a candidate at all.
@@ -2909,12 +2923,12 @@ mod tests {
         let (series, files, known) = season_pack(&[], None);
         // E02 has no file and nothing can stand in for it.
         let targets = [2, 4].map(|n| library::episode_id(series, 1, n));
-        let plan = pack_plan(&files, series, &targets, &known).unwrap();
+        let plan = pack_plan(&files, series, &targets, &known, &Titles::new()).unwrap();
         assert_eq!(plan.missing, vec![library::episode_id(series, 1, 2)]);
         assert!(plan.matched.is_none());
         assert_eq!(plan.only.unwrap().len(), 1);
         let none = [library::episode_id(series, 1, 2)];
-        assert!(pack_plan(&files, series, &none, &known).is_err());
+        assert!(pack_plan(&files, series, &none, &known, &Titles::new()).is_err());
 
         // A pack downloaded before this check: the import imports what is there and says which
         // target no file holds (E02), apart from one that has a file (E03, owned).
@@ -2951,7 +2965,7 @@ mod tests {
     fn cands(files: &[(String, u64)]) -> Vec<(String, u64)> {
         files
             .iter()
-            .filter_map(|(n, s)| candidate(n).map(|r| (r, *s)))
+            .filter_map(|(n, s)| candidate(n, &Titles::new()).map(|r| (r, *s)))
             .collect()
     }
 
@@ -3090,5 +3104,45 @@ mod tests {
         assert_eq!(s.planned.len(), 1);
         assert_eq!(s.planned[0].rel, "a/matrix.mkv");
         assert_eq!(s.skipped[0].file, "a/GROUP.mkv");
+    }
+
+    #[test]
+    fn sample_in_the_episodes_own_title_is_not_a_sample() {
+        let titles: Titles = [
+            ((1, 2), "The Sample".to_string()),
+            ((1, 3), "Sample".into()),
+        ]
+        .into();
+        for n in [
+            "Show.S01E02.The.Sample.1080p.mkv",
+            "Pack/Show - 1x02 - The Sample.mkv",
+            "Show.S01E01-E02.The.Sample.1080p.mkv",
+        ] {
+            assert!(!sample_name(n, &titles), "{n}");
+        }
+        for n in [
+            "Show.S01E02.The.Sample.1080p.sample.mkv",
+            "Show.S01E02.1080p.The.Sample.mkv",
+            "sample-Show.S01E02.The.Sample.1080p.mkv",
+            "[sample] Show.S01E02.The.Sample.1080p.mkv",
+            "Show.S01E02.Sample.mkv",
+            "Show.S01E01.The.Sample.mkv",
+            "Show.S02E02.The.Sample.mkv",
+            "Show.The.Sample.mkv",
+            // A title that is nothing but the marker.
+            "Show.S01E03.Sample.mkv",
+        ] {
+            assert!(sample_name(n, &titles), "{n}");
+        }
+        // A pack downloads the file the import takes.
+        let series: MediaId = "series:tvdb:1".parse().unwrap();
+        let files = [
+            ("Pack/Show.S01E02.The.Sample.1080p.mkv".to_string(), 250),
+            ("Pack/Sample/Show.S01E02.The.Sample.1080p.mkv".into(), 5),
+        ];
+        let targets = [library::episode_id(series, 1, 2)];
+        let plan = pack_plan(&files, series, &targets, &targets, &titles).unwrap();
+        assert!(plan.only.is_none_or(|o| o == [0]) && plan.missing.is_empty());
+        assert!(pack_plan(&files, series, &targets, &targets, &Titles::new()).is_err());
     }
 }

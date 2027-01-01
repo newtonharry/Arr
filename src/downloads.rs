@@ -1362,19 +1362,22 @@ fn pack_selection(st: &AppState, g: &Grab) -> Option<crate::qbit::FileSelection>
         return None;
     }
     let targets: Vec<MediaId> = g.targets.iter().map(|t| t.target).collect();
-    let known = match g.media_id {
+    let (known, titles) = match g.media_id {
         MediaId::Series(key) => st
             .index()
             .series(key)
-            .and_then(|s| s.episodes.as_deref())
-            .map(|eps| {
-                eps.iter()
+            .map(|s| {
+                let known = s
+                    .episodes
+                    .iter()
+                    .flatten()
                     .map(|e| library::episode_id(g.media_id, e.season, e.number))
-                    .collect()
+                    .collect();
+                (known, crate::ingest::titles_of(s))
             })
             .unwrap_or_default(),
         MediaId::Movie { .. } | MediaId::Season(..) | MediaId::Episode(..) | MediaId::Event(_) => {
-            vec![]
+            Default::default()
         }
     };
     targets
@@ -1384,6 +1387,7 @@ fn pack_selection(st: &AppState, g: &Grab) -> Option<crate::qbit::FileSelection>
             series: g.media_id,
             targets,
             known,
+            titles,
         })
 }
 

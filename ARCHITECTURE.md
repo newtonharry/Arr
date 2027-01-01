@@ -317,7 +317,8 @@ For each completed grab, and only from its own torrent:
    `import_blocked`.
 1. Map the reported save path into `local_path`.
 2. Select video files with plain relative names. Skip extras and sample folders, sample
-   names, unwanted and incomplete files, and containers ffprobe cannot read. For a movie, also
+   names (the word does not count in the episode's own title), unwanted and incomplete
+   files, and containers ffprobe cannot read. For a movie, also
    skip a video under 1% of the largest one's size (a release group's intro clip).
 3. Map each file to the grab's exact targets. Multi-episode files own all of their
    episodes; two files claiming one episode block the import. The torrent, folder and file

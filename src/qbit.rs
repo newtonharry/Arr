@@ -239,6 +239,8 @@ pub struct FileSelection {
     /// Every episode of the series the catalog lists (the pack is of a full season): what a
     /// file named only after the pack can be matched against.
     pub known: Vec<crate::ids::MediaId>,
+    /// The titles of those episodes.
+    pub titles: crate::ingest::Titles,
 }
 
 struct Session {
