@@ -787,3 +787,53 @@ async fn with_qbittorrent_a_shared_torrent_is_kept_until_its_last_grab_goes() {
     e.tick().await;
     assert!(!source.exists() && !e.qb.lock().unwrap().torrents.contains_key(&hash));
 }
+
+#[tokio::test]
+async fn a_strangers_file_beside_the_download_survives_its_removal() {
+    // The embedded engine writes files under their own names: nothing else is its work.
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    let beside = e.downloads.join(format!("{NAME}/{NAME}.mkv.!qB"));
+    std::fs::write(&beside, b"someone else's").unwrap();
+    cancel(&e, &i.id, "torrent_and_data").await;
+    e.tick().await;
+    assert_eq!(e.grab_row(&i.id).cleanup, "cleaned");
+    assert!(!i.source.exists());
+    assert_eq!(std::fs::read(&beside).unwrap(), b"someone else's");
+}
+
+/// qBittorrent can name an incomplete file `<name>.!qB`: that one is the download's, and a
+/// `.!qB` file beside a finished one is not.
+#[tokio::test]
+async fn with_qbittorrent_only_an_incomplete_file_has_the_incomplete_suffix() {
+    for complete in [true, false] {
+        let e = start_exec(ExecOptions::legacy()).await;
+        let file = format!("{NAME}.mkv");
+        let (hash, r) = e.publish(NAME, NAME, vec![(file.clone(), mkv(2))], 8.0, false);
+        e.search_results("The Matrix 1999", vec![r]);
+        let (s, v, text) = e
+            .json(
+                e.post("/api/v1/plans")
+                    .json(&json!({ "media_id": "movie:tmdb:603", "execute": true })),
+            )
+            .await;
+        assert_eq!(s, 201, "{text}");
+        let id = v["plan"]["execution"]["grabs"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        e.tick().await;
+        if complete {
+            qb::complete(&e.qb, &hash);
+        } else {
+            qb::set_state(&e.qb, &hash, "downloading", 0.5);
+        }
+        let suffixed = e.downloads.join(format!("{file}.!qB"));
+        std::fs::write(&suffixed, b"data").unwrap();
+        cancel(&e, &id, "torrent_and_data").await;
+        e.tick().await;
+        assert_eq!(e.grab_row(&id).cleanup, "cleaned");
+        assert!(!e.downloads.join(&file).exists());
+        assert_eq!(suffixed.exists(), complete, "complete: {complete}");
+    }
+}

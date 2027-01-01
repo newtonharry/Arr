@@ -3379,7 +3379,17 @@ async fn prepare_removal_checked(
                 f.name.chars().take(80).collect::<String>()
             )
         })?;
-        for candidate in [rel.clone(), paths::with_suffix(&rel, ".!qB")] {
+        // qBittorrent can be set to name a file `<name>.!qB` until it is complete. Only then is
+        // such a file the download's; with a file of the plain name there as well, which of the
+        // two is cannot be told, and neither is tracked (qBittorrent removes its own).
+        let suffixed = paths::with_suffix(&rel, ".!qB");
+        let there = |p: &Path| std::fs::symlink_metadata(local_save.join(p)).is_ok();
+        let candidate = if qb.qbit().is_some() && f.progress < 1.0 && there(&suffixed) {
+            (!there(&rel)).then_some(suffixed)
+        } else {
+            Some(rel)
+        };
+        if let Some(candidate) = candidate {
             let abs = local_save.join(&candidate);
             // (by where the file really is: a link in its path does not hide a library root)
             let sport = st.cfg.library.as_ref().and_then(|l| l.sport_root());
