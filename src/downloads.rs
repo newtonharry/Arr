@@ -2635,6 +2635,18 @@ pub async fn poll(
         )
         .await?;
         if g.state == "downloading" {
+            // (the engine's check of the finished files waits for a drive that cannot be read)
+            if let Some(trouble) = qb.embedded().map(|e| e.check_trouble(&g.info_hash))
+                && trouble != g.last_error
+            {
+                update(
+                    st,
+                    &g.id,
+                    "UPDATE grabs SET last_error = ?2 WHERE id = ?1",
+                    vec![opt_text(trouble)],
+                )
+                .await?;
+            }
             if let Some(d) = since(problem_since.as_deref(), now)
                 && d >= ERROR_GRACE
             {

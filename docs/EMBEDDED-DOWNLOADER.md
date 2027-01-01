@@ -169,7 +169,12 @@ from the files on disk, streaming, before a completed torrent is reported comple
 - every file must be a regular file of exactly its length, reached without symlinks;
 - until that check passes, the torrent is reported `checking`, so nothing is imported;
 - at most two of these checks run at once; others wait their turn, still `checking`;
-- a mismatch is reported as an error.
+- a mismatch is reported as an error;
+- a file that cannot be read (a failing or unplugged drive) says nothing about the release, so
+  nothing is recorded against it. The download stays `checking`, its `last_error` says why, and
+  the check runs again after 5 minutes, then after longer waits of up to an hour. A file that is
+  not there is reported as `missing_files`, which fails the download after 30 minutes without
+  blocklisting the release.
 
 **When it runs again.**
 - **Every engine start, before restore.** The check of every completed download not yet
@@ -291,6 +296,7 @@ clean-up off the limit holds as well: the torrent stops and its data stays.
 |---|---|
 | initializing | `checking` |
 | complete, piece check pending | `checking` |
+| complete, a file missing at the piece check | `missing_files` |
 | error, or a failed piece check | `error` |
 | live, complete | `seeding` |
 | live, no peers and no data | `stalled` |

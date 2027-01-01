@@ -65,6 +65,8 @@ pub struct Embedded {
     ops: tokio::sync::Mutex<()>,
     seen: Mutex<HashMap<String, Seen>>,
     verifying: Arc<Mutex<HashSet<String>>>,
+    /// Finished downloads whose files could not be read for their check, by hash.
+    unread: Arc<Mutex<HashMap<String, Unread>>>,
     /// Running full piece checks, drained before the engine lock is released.
     checks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Full piece checks reading at once; the others wait, bound and still `checking`.
@@ -233,11 +235,69 @@ impl Layout {
     }
 }
 
+/// Why a full piece check did not pass.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckFailure {
+    /// The files are not what the torrent says.
+    Wrong(String),
+    /// A file could not be read, which says nothing about its data (a drive that fails or went
+    /// away). `missing`: it is not there at all.
+    Unread { why: String, missing: bool },
+}
+
+impl CheckFailure {
+    fn unread(rel: &Path, e: &std::io::Error) -> Self {
+        let why = format!("{}: {}", rel.display(), e.kind());
+        match e.kind() {
+            // (a file that is too short holds less than the torrent says)
+            std::io::ErrorKind::UnexpectedEof => CheckFailure::Wrong(why),
+            kind => CheckFailure::Unread {
+                why,
+                missing: kind == std::io::ErrorKind::NotFound,
+            },
+        }
+    }
+}
+
+impl From<String> for CheckFailure {
+    fn from(why: String) -> Self {
+        CheckFailure::Wrong(why)
+    }
+}
+
+impl From<&str> for CheckFailure {
+    fn from(why: &str) -> Self {
+        CheckFailure::Wrong(why.into())
+    }
+}
+
+/// A finished download whose files could not be read for its piece check.
+struct Unread {
+    why: String,
+    missing: bool,
+    tries: u32,
+    /// When it is checked again: each try can read the whole download.
+    again: Instant,
+}
+
+impl Unread {
+    fn wait(missing: bool, tries: u32) -> std::time::Duration {
+        // A missing file fails the download after `ERROR_GRACE`, so it is looked for more often
+        // until then.
+        let mins = if missing && tries < 6 {
+            5
+        } else {
+            (5 << tries.min(4)).min(60)
+        };
+        std::time::Duration::from_secs(mins * 60)
+    }
+}
+
 /// As `verify_pieces`, for a download of some files only: every piece that overlaps a
 /// selected file is checked against its hash. Selected files must be regular files of their
 /// exact length; a file that was not selected need only exist as a regular file (it is created
 /// empty, and holds just the bytes of the pieces it shares with a selected neighbour).
-fn verify_selected(root: &Path, layout: &Layout, selected: &[bool]) -> Result<(), String> {
+fn verify_selected(root: &Path, layout: &Layout, selected: &[bool]) -> Result<(), CheckFailure> {
     use sha1::{Digest, Sha1};
     use std::io::{Seek, SeekFrom};
     let piece = layout.piece_length;
@@ -280,13 +340,9 @@ fn verify_selected(root: &Path, layout: &Layout, selected: &[bool]) -> Result<()
         }
         let path = root.join(rel);
         paths::check_no_symlinks(root, &path)?;
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| format!("{}: {}", rel.display(), e.kind()))?;
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| CheckFailure::unread(rel, &e))?;
         if !meta.file_type().is_file() || (is_selected(i) && meta.len() != *len) {
-            return Err(format!(
-                "{} is not a regular file of {len} bytes",
-                rel.display()
-            ));
+            return Err(format!("{} is not a regular file of {len} bytes", rel.display()).into());
         }
     }
     let mut open: Option<(usize, std::fs::File)> = None;
@@ -310,12 +366,12 @@ fn verify_selected(root: &Path, layout: &Layout, selected: &[bool]) -> Result<()
             } else {
                 if open.as_ref().is_none_or(|(i, _)| *i != f) {
                     let file = std::fs::File::open(root.join(rel))
-                        .map_err(|e| format!("{}: {}", rel.display(), e.kind()))?;
+                        .map_err(|e| CheckFailure::unread(rel, &e))?;
                     open = Some((f, file));
                 }
                 let file = &mut open.as_mut().expect("opened").1;
                 file.seek(SeekFrom::Start(pos - fs))
-                    .map_err(|e| format!("{}: {}", rel.display(), e.kind()))?;
+                    .map_err(|e| CheckFailure::unread(rel, &e))?;
                 Some(file)
             };
             let mut left = take;
@@ -324,7 +380,7 @@ fn verify_selected(root: &Path, layout: &Layout, selected: &[bool]) -> Result<()
                 match file.as_mut() {
                     Some(file) => file
                         .read_exact(&mut buf[..want])
-                        .map_err(|e| format!("{}: {}", rel.display(), e.kind()))?,
+                        .map_err(|e| CheckFailure::unread(rel, &e))?,
                     None => buf[..want].fill(0),
                 }
                 hasher.update(&buf[..want]);
@@ -337,7 +393,7 @@ fn verify_selected(root: &Path, layout: &Layout, selected: &[bool]) -> Result<()
         }
         let digest = hasher.finalize_reset();
         if digest.as_slice() != &layout.pieces[index * 20..index * 20 + 20] {
-            return Err(format!("piece {index} does not match its hash"));
+            return Err(format!("piece {index} does not match its hash").into());
         }
     }
     Ok(())
@@ -345,7 +401,7 @@ fn verify_selected(root: &Path, layout: &Layout, selected: &[bool]) -> Result<()
 
 /// Checks every piece of the files below `root` against its hash. Each file must be a
 /// regular file of exactly its length, reached without symlinks; padding entries are zeros.
-pub fn verify_pieces(root: &Path, layout: &Layout) -> Result<(), String> {
+pub fn verify_pieces(root: &Path, layout: &Layout) -> Result<(), CheckFailure> {
     use sha1::{Digest, Sha1};
     if let Some(selected) = &layout.selected {
         return verify_selected(root, layout, selected);
@@ -375,25 +431,21 @@ pub fn verify_pieces(root: &Path, layout: &Layout) -> Result<(), String> {
         } else {
             let path = root.join(rel);
             paths::check_no_symlinks(root, &path)?;
-            let meta = std::fs::symlink_metadata(&path)
-                .map_err(|e| format!("{}: {}", rel.display(), e.kind()))?;
+            let meta =
+                std::fs::symlink_metadata(&path).map_err(|e| CheckFailure::unread(rel, &e))?;
             if !meta.file_type().is_file() || meta.len() != *len {
-                return Err(format!(
-                    "{} is not a regular file of {len} bytes",
-                    rel.display()
-                ));
+                return Err(
+                    format!("{} is not a regular file of {len} bytes", rel.display()).into(),
+                );
             }
-            Box::new(
-                std::fs::File::open(&path)
-                    .map_err(|e| format!("{}: {}", rel.display(), e.kind()))?,
-            )
+            Box::new(std::fs::File::open(&path).map_err(|e| CheckFailure::unread(rel, &e))?)
         };
         let mut remaining = *len;
         while remaining > 0 {
             let want = (buf.len() as u64).min(remaining).min(piece - filled) as usize;
             reader
                 .read_exact(&mut buf[..want])
-                .map_err(|e| format!("{}: {}", rel.display(), e.kind()))?;
+                .map_err(|e| CheckFailure::unread(rel, &e))?;
             hasher.update(&buf[..want]);
             filled += want as u64;
             remaining -= want as u64;
@@ -642,6 +694,7 @@ impl Embedded {
             ops: tokio::sync::Mutex::new(()),
             seen: Mutex::new(HashMap::new()),
             verifying: Arc::new(Mutex::new(HashSet::new())),
+            unread: Arc::default(),
             checks: Mutex::new(vec![]),
             check_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             #[cfg(test)]
@@ -1266,6 +1319,7 @@ impl Embedded {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&t.hash);
+        self.forget_unread(&t.hash);
         let opts = AddTorrentOptions {
             paused: req.paused,
             output_folder: Some(output_s),
@@ -1394,6 +1448,7 @@ impl Embedded {
             })
             .await
             .map_err(db_failure)?;
+        self.forget_unread(hash);
         if was_stopped && h.is_paused() {
             session
                 .unpause(h)
@@ -1537,6 +1592,25 @@ impl Embedded {
         Ok(self.client_view(hash, h, &stats, row.as_ref(), paused_by_limit))
     }
 
+    fn forget_unread(&self, hash: &str) {
+        self.unread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(hash);
+    }
+
+    /// Why a finished download is not complete yet, when its files could not be read for the
+    /// piece check. The check runs again after a while.
+    pub fn check_trouble(&self, hash: &str) -> Option<String> {
+        let unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+        unread.get(&hash.to_ascii_lowercase()).map(|u| {
+            format!(
+                "the finished download could not be read to check it ({}); Arr tries again in a while",
+                u.why
+            )
+        })
+    }
+
     /// Starts the one full piece check of a completed torrent (one at a time per torrent;
     /// callers hold `ops`). Its token is issued and bound to the record here, before anything
     /// runs, so a check never binds itself later to a different lifecycle; the spawned task
@@ -1547,6 +1621,15 @@ impl Embedded {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(hash)
+        {
+            return;
+        }
+        if self
+            .unread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hash)
+            .is_some_and(|u| Instant::now() < u.again)
         {
             return;
         }
@@ -1561,9 +1644,10 @@ impl Embedded {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(hash.to_string());
-        let (store, set, hash, root, slots) = (
+        let (store, set, unread, hash, root, slots) = (
             self.store.clone(),
             self.verifying.clone(),
+            self.unread.clone(),
             hash.to_string(),
             PathBuf::from(output_folder),
             self.check_slots.clone(),
@@ -1580,8 +1664,45 @@ impl Embedded {
             {
                 let result = tokio::task::spawn_blocking(move || verify_pieces(&root, &layout))
                     .await
-                    .unwrap_or_else(|_| Err("the check did not finish".into()));
-                finish_check(&store, &hash, &token, result).await;
+                    .unwrap_or_else(|_| {
+                        Err(CheckFailure::Unread {
+                            why: "the check did not finish".into(),
+                            missing: false,
+                        })
+                    });
+                let result = match result {
+                    Ok(()) => Some(Ok(())),
+                    Err(CheckFailure::Wrong(why)) => Some(Err(why)),
+                    // Nothing is recorded against the download: it is checked again later.
+                    Err(CheckFailure::Unread { why, missing }) => {
+                        if check_is_current(&store, &hash, &token).await {
+                            tracing::warn!(
+                                "a finished download could not be read to check it ({why}); it is checked again later"
+                            );
+                            let mut unread = unread.lock().unwrap_or_else(|e| e.into_inner());
+                            let tries = unread.get(&hash).map_or(0, |u| u.tries + 1);
+                            let again = Instant::now() + Unread::wait(missing, tries);
+                            unread.insert(
+                                hash.clone(),
+                                Unread {
+                                    why,
+                                    missing,
+                                    tries,
+                                    again,
+                                },
+                            );
+                        }
+                        None
+                    }
+                };
+                if let Some(result) = result {
+                    // (before the result, so that no download is seen complete with its trouble)
+                    unread
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&hash);
+                    finish_check(&store, &hash, &token, result).await;
+                }
             }
             set.lock().unwrap_or_else(|e| e.into_inner()).remove(&hash);
         });
@@ -1664,6 +1785,16 @@ impl Embedded {
             TorrentStatsState::Initializing { .. } => "checkingDL",
             TorrentStatsState::Error => "error",
             _ if row.is_some_and(|r| r.verify_error.is_some()) => "error",
+            _ if unverified
+                && self
+                    .unread
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(hash)
+                    .is_some_and(|u| u.missing) =>
+            {
+                "missingFiles"
+            }
             _ if unverified => "checkingUP",
             _ if paused_by_limit => "pausedUP",
             TorrentStatsState::Paused if finished => "pausedUP",
@@ -1832,6 +1963,7 @@ impl Embedded {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&hash);
+        self.forget_unread(&hash);
         let hs = hash.clone();
         self.store
             .with(move |c| {
@@ -1915,6 +2047,13 @@ mod tests {
         assert_eq!((p.addr, p.dual_stack), (a("[::]:6881"), true));
     }
     use std::time::Duration;
+
+    /// The check, with what it says as text.
+    fn verify_pieces(root: &Path, layout: &Layout) -> Result<(), String> {
+        super::verify_pieces(root, layout).map_err(|e| match e {
+            CheckFailure::Wrong(why) | CheckFailure::Unread { why, .. } => why,
+        })
+    }
 
     #[cfg(unix)]
     fn layout(torrent: &[u8]) -> Layout {
@@ -2285,5 +2424,125 @@ mod tests {
         assert_eq!(check_of(&store, &hash), (None, false, None));
         assert!(bind_check(&store, &hash).await.is_none());
         e.shutdown().await;
+    }
+
+    /// A single-file torrent of `data`, complete on disk with an admitted record, added to the
+    /// engine and seen finished while `gate` holds its piece check back.
+    #[cfg(unix)]
+    async fn finished_unchecked(
+        e: &Embedded,
+        store: &Store,
+        cfg: &EmbeddedConfig,
+        name: &str,
+        data: &[u8],
+    ) -> String {
+        let t = crate::fixture::build_torrent(name, &[(name.into(), data.to_vec())]);
+        let (h, n, save) = (t.info_hash.clone(), name.to_string(), cfg.save_path.clone());
+        let out = cfg.download_dir.to_string_lossy().into_owned();
+        store
+            .blocking(|c| {
+                c.execute(
+                    "INSERT INTO embedded_torrents (info_hash, name, category, tags, save_path, output_folder, multi_file, ratio_limit, seeding_time_limit, admitted_at, added_at, updated_at)
+                     VALUES (?1, ?2, 'um-movies', 'unified-media', ?3, ?4, 0, -2.0, -2, 'x', 'x', 'x')",
+                    params![h, n, save, out],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        std::fs::write(cfg.download_dir.join(name), data).unwrap();
+        let req = AddRequest {
+            payload: Payload::Torrent(t.torrent.clone()),
+            save_path: cfg.save_path.clone(),
+            category: "um-movies".into(),
+            tags: "unified-media".into(),
+            paused: false,
+            ratio_limit: None,
+            seeding_time_limit_minutes: None,
+            sequential: false,
+            first_last_piece: false,
+            content_layout: None,
+            select: None,
+        };
+        assert!(e.add(&req).await.unwrap());
+        let started = Instant::now();
+        while state(e, &t.info_hash).await != "checkingUP" {
+            assert!(started.elapsed() < Duration::from_secs(30), "not finished");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        t.info_hash
+    }
+
+    #[cfg(unix)]
+    async fn state(e: &Embedded, hash: &str) -> String {
+        e.info(&[hash.to_string()]).await.unwrap()[0].state.clone()
+    }
+
+    /// Lets every check started so far finish.
+    #[cfg(unix)]
+    async fn checks_done(e: &Embedded) -> usize {
+        let pending = std::mem::take(&mut *e.checks.lock().unwrap());
+        let n = pending.len();
+        for h in pending {
+            h.await.unwrap();
+        }
+        n
+    }
+
+    #[cfg(unix)] // (a file the engine has open is removed)
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_is_checked_again_later_and_a_wrong_piece_is_final() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (e, store, cfg) = quiet_engine(tmp.path());
+        let name = "Lost.Drive.2025.1080p.WEB-DL.x264-UM.mkv";
+        let data: Vec<u8> = (0..60_000u32).map(|i| (i % 239) as u8).collect();
+        let gate = e.check_gate.clone().write_owned().await;
+        let hash = finished_unchecked(&e, &store, &cfg, name, &data).await;
+        // The drive goes away before the check, and the file with it.
+        std::fs::remove_file(cfg.download_dir.join(name)).unwrap();
+        drop(gate);
+        assert_eq!(checks_done(&e).await, 1);
+        let (_, verified, error) = check_of(&store, &hash);
+        assert!(!verified);
+        assert_eq!(error, None, "nothing is held against the download");
+        assert_eq!(state(&e, &hash).await, "missingFiles");
+        assert!(e.check_trouble(&hash).unwrap().contains("not found"));
+        // Observed again and again, the payload is not read at every poll.
+        for _ in 0..3 {
+            e.info(std::slice::from_ref(&hash)).await.unwrap();
+        }
+        assert_eq!(checks_done(&e).await, 0);
+        // The drive is back, and the wait over: the next check passes.
+        std::fs::write(cfg.download_dir.join(name), &data).unwrap();
+        e.unread.lock().unwrap().get_mut(&hash).unwrap().again = Instant::now();
+        e.info(std::slice::from_ref(&hash)).await.unwrap();
+        assert_eq!(checks_done(&e).await, 1);
+        assert!(check_of(&store, &hash).1, "verified");
+        assert_eq!(state(&e, &hash).await, "uploading");
+        assert_eq!(e.check_trouble(&hash), None);
+
+        // Data that can be read and is not the torrent's is the download's fault, for good.
+        let gate = e.check_gate.clone().write_owned().await;
+        let name = "Wrong.Piece.2025.1080p.WEB-DL.x264-UM.mkv";
+        let hash = finished_unchecked(&e, &store, &cfg, name, &data).await;
+        let mut wrong = data.clone();
+        wrong[40_000] ^= 0xff;
+        std::fs::write(cfg.download_dir.join(name), &wrong).unwrap();
+        drop(gate);
+        assert_eq!(checks_done(&e).await, 1);
+        let error = check_of(&store, &hash).2.unwrap();
+        assert!(error.contains("does not match its hash"), "{error}");
+        assert_eq!(state(&e, &hash).await, "error");
+        assert_eq!(checks_done(&e).await, 0, "not checked again");
+        e.shutdown().await;
+    }
+
+    #[test]
+    fn unreadable_downloads_are_checked_again_less_and_less_often() {
+        let mins = |missing, tries| Unread::wait(missing, tries).as_secs() / 60;
+        assert_eq!(
+            [0, 1, 2, 3, 4, 50].map(|n| mins(false, n)),
+            [5, 10, 20, 40, 60, 60]
+        );
+        assert_eq!([0, 5, 6].map(|n| mins(true, n)), [5, 5, 60]);
     }
 }

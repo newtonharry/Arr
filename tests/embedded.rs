@@ -2180,6 +2180,62 @@ async fn a_share_limit_holds_when_the_download_is_not_cleaned_up() {
     assert!(progress(&e, &t.info_hash).await.is_some());
 }
 
+/// A finished download whose files cannot be read for the piece check: the drive's trouble,
+/// not the release's.
+#[cfg(unix)] // Unix permissions
+#[tokio::test]
+async fn a_download_that_cannot_be_read_for_its_check_waits_and_is_not_blocklisted() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut e = start(Opts {
+        download_limit: Some(128 * 1024),
+        ..Default::default()
+    })
+    .await;
+    let title = "The.Matrix.1999.1080p.WEB-DL.x264-UM";
+    let video = mkv_sized(12, 1920, 1080);
+    let (t, r) = e
+        .publish(title, vec![(format!("{title}.mkv"), video)], 0.05, false)
+        .await;
+    e.search_results("The Matrix 1999", vec![r]);
+    let (_, v, text) = execute(&e, "movie:tmdb:603").await;
+    let id = v["plan"]["execution"]["grabs"][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("{text}"))
+        .to_string();
+    e.tick().await;
+    let file = e.downloads.join(format!("{title}.mkv"));
+    let mode =
+        |m: u32| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).unwrap();
+    // The engine has the file open already; the check opens it again.
+    mode(0o000);
+    if std::fs::File::open(&file).is_ok() {
+        return; // (root reads everything)
+    }
+    assert_eq!(e.grab(&id).state, "downloading", "not finished yet");
+    e.until(&id, "the check's trouble shown", |g| {
+        g.last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("permission denied"))
+    })
+    .await;
+    // However long it lasts, the release is not at fault.
+    let now = time::OffsetDateTime::now_utc();
+    for m in [0, 31, 62] {
+        e.tick_at(now + Duration::from_secs(m * 60)).await;
+    }
+    let g = e.grab(&id);
+    assert_eq!(g.state, "downloading", "{:?}", g.last_error);
+    assert_eq!(g.client_state.as_deref(), Some("checking"));
+    let (_, b, _) = e.json(e.get("/api/v1/blocklist")).await;
+    assert_eq!(b["items"], json!([]), "{b}");
+    // Readable again, a later check passes and the download is imported. (A new start checks
+    // at once; otherwise the next check comes after a while.)
+    mode(0o644);
+    e.restart(true).await;
+    e.until(&id, "imported", |g| g.state == "imported").await;
+    assert!(e.counters(&t.info_hash).4);
+}
+
 /// A peer that hands out `info` (a bencoded info dictionary) as the metadata of its hash to
 /// whoever connects, over the extension protocol. Raw BitTorrent wire protocol on loopback.
 async fn metadata_peer(info: Vec<u8>) -> SocketAddr {
