@@ -1798,7 +1798,6 @@ try {
 	$exes = 'arr.exe', 'arr-background.exe'
 	$swapped = @()
 	function Roll-Back {
-		try { Set-Content $failedFile $latest -Encoding ASCII } catch {}
 		Stop-ScheduledTask -TaskName 'Arr' -ErrorAction SilentlyContinue
 		foreach ($e in $swapped) {
 			$p = Join-Path $BinDir $e
@@ -1826,6 +1825,7 @@ try {
 	Restart-Arr
 	if (Healthy $latest) { Log "now running $latest"; Remove-Item $failedFile -Force -ErrorAction SilentlyContinue; Set-Status 'done' $current $latest; $script:Final = $true; exit 0 }
 	Log "$latest didn't start; going back to $current"
+	try { Set-Content $failedFile $latest -Encoding ASCII } catch {}
 	Roll-Back
 	if (-not (Healthy $current)) { Log "$current didn't start either; check $(Join-Path $StateDir 'arr.log')" }
 	# Told to Arr's developer only if the config says so (docs/PRIVACY.md).

@@ -6,7 +6,8 @@
 #     with what isn't Arr's, and everything of Arr's goes; a video among Arr's files stays too;
 #   - a folder whose config.toml isn't Arr's stays as it was;
 #   - the updater goes back from a release that never answers, skips it in the hourly runs, tries it
-#     again when asked, and keeps one failed copy of each program.
+#     again when asked, and keeps one failed copy of each program. One whose files couldn't be put
+#     in place was never tried, so the next hourly run tries it.
 #
 # Usage: powershell -File tests\installer\windows.ps1 path\to\arr.exe path\to\dist     (repository root)
 # where dist holds arr-x86_64-pc-windows-msvc.zip and its .sha256.
@@ -105,6 +106,11 @@ try {
 		return $said
 	}
 	$wentBack = "v99\.0\.0 didn't start; going back"
+	# Open in another program (a virus scanner, say), the second program can't be moved aside.
+	$held = [IO.File]::Open("$bin\arr-background.exe", 'Open', 'Read', 'Read')
+	try { $said = Update } finally { $held.Close() }
+	if ($said -notmatch "couldn't put v99\.0\.0 in place" -or -not (Test-Path "$bin\arr.exe")) { Fail 'the updater did not go back from files it could not swap' }
+	# The next run tries it: it never ran, so it isn't a release that doesn't start here.
 	$said = Update
 	if ($said -notmatch $wentBack) { Fail 'the updater did not go back' }
 	if ($said -match "didn't start either") { Fail 'the updater did not find Arr on its own address' }
