@@ -677,6 +677,8 @@ async fn the_app_has_its_sport_screens_and_promises_nothing_it_does_not_do() {
         "if (r && r.timedOut) loadFollowing();",
         "SF.rows = r.data.following || []; SF.state = 'ok';",
         "canHover()",
+        // A list that holds only the prelims says so.
+        "labelled = groups.length > 1 || groups[0] !== 'whole'",
     ] {
         assert!(js.contains(want), "app.js lacks {want}");
     }
