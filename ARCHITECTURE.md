@@ -614,7 +614,9 @@ A person picks a copy by hand; nothing is ever picked automatically.
     (`.`, `-`, `_`, space or none: `2026.01.01`, `01.2026.01`, `01-01-2026`, `20260101`,
     `01012026`), a two-digit year (`01.01.26`), and English month names or abbreviations as day,
     month, year or month, day, year (`Jan.01.2026`, `1 January 2026`). A season span (`2026-27`)
-    is never a date.
+    is never a date, and a number beside a date is not part of it (`Ligue.1.2026.05.09`,
+    `Round.5.2026.05.09`, the time in `09.05.2026.20.45`); where it is not clear which three
+    numbers are the date, each reading has to fit.
     Where day and month are ambiguous it contradicts only if no reading is within a day of the
     event (or outside the tournament, for golf). Not dates: a labelled checksum or id
     (`CRC32.20240101`), a hex run (`[ABCD1234]`), anything inside a resolution, codec or audio

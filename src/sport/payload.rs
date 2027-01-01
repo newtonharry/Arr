@@ -18,7 +18,9 @@
 //!   recognised). A season span (`2026-27`, `2026-2027`) is never a date. Where day and month
 //!   are ambiguous
 //!   the name contradicts only if NO reading falls within a day of the event (outside the
-//!   tournament, for golf). Not dates: a token labelled as a checksum or id (`CRC32.20240101`,
+//!   tournament, for golf). A number beside a date (`Ligue.1.2026.05.09`, `Round.5.2026.05.09`,
+//!   `09.05.2026.20.45`) is not part of it: see `dates_in`.
+//!   Not dates: a token labelled as a checksum or id (`CRC32.20240101`,
 //!   `[ABCD1234]`, a hex run), anything inside a resolution, codec or audio token, a lone year.
 //! - **Card numbers and serials** (fight cards): every `<league or series word> <number>` in the
 //!   name, not only the first (`UFC.334.UFC.333` contradicts), found in each path component alone
@@ -313,17 +315,114 @@ fn without_seasons(w: &[&str]) -> Vec<String> {
     out
 }
 
+/// Blanks the number a competition's name ends with ("Ligue 1", "Top 14"): never a day.
+fn without_league_numbers(w: &mut [String]) {
+    for alias in catalog::LEAGUES.iter().flat_map(|l| l.aliases) {
+        let a = crate::title::tokens(alias);
+        if a.len() < 2 || !a.last().is_some_and(|x| is_num(x, 1, 2)) {
+            continue;
+        }
+        for i in a.len()..=w.len() {
+            if w[i - a.len()..i] == a[..] {
+                w[i - 1].clear();
+            }
+        }
+    }
+}
+
+/// How three words in a row are written as a date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    YearFirst,
+    YearMiddle,
+    /// `09.05.2026`, or a month's name with a day and a year.
+    YearLast,
+    ShortYear,
+}
+
+/// One date of a name: where it starts, how it is written, and its valid readings.
+#[derive(Debug, Clone)]
+struct Written {
+    at: usize,
+    form: Form,
+    days: Vec<Date>,
+}
+
+/// Three numbers in a row can be read from more than one place ("Round 5 2026 05 09",
+/// "09 05 2026 20 45"). A reading is left out where one that shares words with it is clearly the
+/// date; where neither is, both stay and both have to fit the event.
+fn without_misreadings(w: &[&str], mut dates: Vec<Written>) -> Vec<Written> {
+    use Form::*;
+    // A number after one of these may be its own ("Round 5", "PFL 7") and not the day.
+    const NUMBERED: &[&str] = &[
+        "round",
+        "rd",
+        "matchweek",
+        "gameweek",
+        "gw",
+        "mw",
+        "matchday",
+        "md",
+        "week",
+        "wk",
+        "day",
+        "game",
+        "match",
+        "leg",
+        "night",
+        "ufc",
+        "pfl",
+    ];
+    let numbered = |d: &Written| d.at > 0 && NUMBERED.contains(&w[d.at - 1]);
+    let overlap = |a: &Written, b: &Written| a.at != b.at && a.at.abs_diff(b.at) < 3;
+    let same_year = |a: &Written, b: &Written| {
+        a.days
+            .iter()
+            .any(|x| b.days.iter().any(|y| x.year() == y.year()))
+    };
+    // The time after a date ("09 05 2026 12 30") is not a second date from the same year.
+    let all = dates.clone();
+    dates.retain(|c| {
+        c.form != YearFirst
+            || !all.iter().any(|d| {
+                d.form == YearLast
+                    && c.at == d.at + 2
+                    && !numbered(d)
+                    && !all
+                        .iter()
+                        .any(|e| e.form == YearFirst && e.at < d.at && overlap(e, d))
+            })
+    });
+    let all = dates.clone();
+    dates.retain(|c| {
+        !all.iter().filter(|d| overlap(c, d)).any(|d| {
+            let clear = matches!(d.form, YearFirst | YearLast);
+            match c.form {
+                YearMiddle => clear,
+                ShortYear if clear => !same_year(c, d),
+                ShortYear => d.form == ShortYear && numbered(c) && !numbered(d),
+                YearFirst | YearLast => false,
+            }
+        })
+    });
+    dates
+}
+
 /// Every date the words write, each as the list of its valid readings (ambiguous ones have more
 /// than one). Three numbers where one has four digits (the year, first, in the middle or last)
 /// and the other two are a day and a month in either order; the same with a two-digit year (and
 /// `YY MM DD`); eight digits in one word with the year first, in the middle or last (`YYYYMMDD`,
 /// `DDYYYYMM`, `DDMMYYYY` and the swapped day/month forms); and a month's name with a day and a
-/// four-digit year in either order. Season spans are removed first.
+/// four-digit year in either order. Season spans and the number in a competition's name are
+/// removed first, and a number that only stands beside a date is not read as part of it
+/// (`without_misreadings`).
 fn dates_in(w: &[&str]) -> Vec<Vec<Date>> {
-    let owned = without_seasons(w);
+    let mut owned = without_seasons(w);
+    without_league_numbers(&mut owned);
     let w: Vec<&str> = owned.iter().map(String::as_str).collect();
     let n = |s: &str| s.parse::<u32>().unwrap_or(0);
     let mut out: Vec<Vec<Date>> = vec![];
+    let mut written: Vec<Written> = vec![];
     for i in 0..w.len() {
         let x = w[i];
         let at = |k: usize| w.get(i + k).copied();
@@ -338,17 +437,29 @@ fn dates_in(w: &[&str]) -> Vec<Vec<Date>> {
             with_year(seg(0, 4), seg(4, 6), seg(6, 8)); // YYYYMMDD, YYYYDDMM
             with_year(seg(2, 6), seg(0, 2), seg(6, 8)); // DDYYYYMM, MMYYYYDD
             with_year(seg(4, 8), seg(0, 2), seg(2, 4)); // DDMMYYYY, MMDDYYYY
+            if !readings.is_empty() {
+                out.push(readings);
+            }
+            continue;
         }
+        let mut form = Form::YearLast;
         if let (true, Some(b), Some(c)) = (is_num(x, 1, 4), at(1), at(2))
             && is_num(b, 1, 4)
             && is_num(c, 1, 4)
         {
             let lens = (x.len(), b.len(), c.len());
             match lens {
-                (4, 1..=2, 1..=2) => with_year(n(x), n(b), n(c)),
-                (1..=2, 4, 1..=2) => with_year(n(b), n(x), n(c)),
+                (4, 1..=2, 1..=2) => {
+                    form = Form::YearFirst;
+                    with_year(n(x), n(b), n(c));
+                }
+                (1..=2, 4, 1..=2) => {
+                    form = Form::YearMiddle;
+                    with_year(n(b), n(x), n(c));
+                }
                 (1..=2, 1..=2, 4) => with_year(n(c), n(x), n(b)),
                 (1..=2, 1..=2, 2) => {
+                    form = Form::ShortYear;
                     let y = 2000 + n(c);
                     with_year(y, n(x), n(b));
                     // YY MM DD (the first two digits are the year)
@@ -375,9 +486,14 @@ fn dates_in(w: &[&str]) -> Vec<Vec<Date>> {
             readings.extend(date_of(n(y) as i32, u32::from(m), n(d)));
         }
         if !readings.is_empty() {
-            out.push(readings);
+            written.push(Written {
+                at: i,
+                form,
+                days: readings,
+            });
         }
     }
+    out.extend(without_misreadings(&w, written).into_iter().map(|d| d.days));
     out
 }
 
