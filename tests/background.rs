@@ -614,3 +614,43 @@ async fn a_season_without_listed_episodes_is_planned_as_before() {
     let listed: Vec<(u16, bool)> = s.seasons.iter().map(|x| (x.number, x.monitored)).collect();
     assert_eq!(listed, [(1, true), (2, true)]);
 }
+
+// ------------------------------------------------------------------ removed shows
+
+#[tokio::test]
+async fn monitoring_part_of_a_removed_show_changes_nothing() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (s, _, text) = e.json(e.delete("/api/v1/library/series:tvdb:372264")).await;
+    assert_eq!(s, 200, "{text}");
+    let flags = || {
+        e.state
+            .store
+            .blocking(|c| {
+                let all = |sql: &str| -> anyhow::Result<Vec<bool>> {
+                    Ok(c.prepare(sql)?
+                        .query_map([], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?)
+                };
+                Ok((
+                    all("SELECT monitored FROM media WHERE id = 'series:tvdb:372264'")?,
+                    all("SELECT monitored FROM seasons WHERE series_id = 'series:tvdb:372264' ORDER BY season")?,
+                    all("SELECT monitored FROM episodes WHERE series_id = 'series:tvdb:372264' ORDER BY season, number")?,
+                ))
+            })
+            .unwrap()
+    };
+    let before = flags();
+    for id in ["season:tvdb:372264:2", "episode:tvdb:372264:1:2"] {
+        for monitored in [false, true] {
+            let (s, v, text) = e
+                .json(
+                    e.patch(&format!("/api/v1/library/{id}"))
+                        .json(&json!({ "monitored": monitored })),
+                )
+                .await;
+            assert_eq!(s, 404, "{id}: {text}");
+            assert_eq!(v["error"]["code"], "not_managed", "{text}");
+            assert_eq!(flags(), before, "{id} to {monitored}");
+        }
+    }
+}

@@ -591,10 +591,10 @@ pub fn set_monitored(
                 params![sid, s, monitored],
             )?;
             tx.execute(
-                "UPDATE episodes SET monitored = ?3 WHERE series_id = ?1 AND season = ?2",
+                "UPDATE episodes SET monitored = ?3 WHERE series_id = ?1 AND season = ?2 AND EXISTS (SELECT 1 FROM media WHERE id = ?1 AND managed = 1)",
                 params![sid, s, monitored],
             )?;
-            if monitored {
+            if monitored && n > 0 {
                 tx.execute("UPDATE media SET monitored = 1 WHERE id = ?1", [&sid])?;
             }
             n
@@ -602,7 +602,7 @@ pub fn set_monitored(
         MediaId::Episode(k, s, e) => {
             let sid = MediaId::Series(k).to_string();
             let n = tx.execute(
-                "UPDATE episodes SET monitored = ?4 WHERE series_id = ?1 AND season = ?2 AND number = ?3",
+                "UPDATE episodes SET monitored = ?4 WHERE series_id = ?1 AND season = ?2 AND number = ?3 AND EXISTS (SELECT 1 FROM media WHERE id = ?1 AND managed = 1)",
                 params![sid, s, e, monitored],
             )?;
             if monitored && n > 0 {
