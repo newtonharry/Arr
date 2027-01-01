@@ -408,6 +408,60 @@ async fn a_search_gives_up_once_requests_would_too() {
     assert!(c["result"]["error"].is_string(), "{c}");
 }
 
+/// A series search that found season 2 and could not search season 1. Returns its id.
+async fn half_searched_series(e: &Exec, t0: OffsetDateTime) -> String {
+    season_two_pack(e);
+    e.mock.lock().unwrap().failing_queries = vec!["Slow Horses S01".into()];
+    let id = command(e, "search", Some("series:tvdb:372264")).await;
+    // Season 1 meets the outage first; the next try takes season 2 before it.
+    for m in [0, 1] {
+        e.tick_at(after(t0, m * MINUTE)).await;
+    }
+    let c = command_state(e, &id).await;
+    assert_eq!(c["state"], "queued", "{c}");
+    assert_eq!(c["result"]["results"][0]["state"], "download_queued", "{c}");
+    id
+}
+
+/// An expired search says what went wrong and what it had found, and nothing about a next try.
+fn assert_expired_with_its_results(c: &Value) {
+    assert_eq!(c["state"], "failed", "{c}");
+    let r = &c["result"];
+    assert!(r["error"].is_string(), "{c}");
+    assert_eq!(r["results"][0]["target"], "season:tvdb:372264:2", "{c}");
+    assert!(r["results"][0]["plan_id"].is_string(), "{c}");
+    assert_eq!(r["results"][0]["grabs"].as_array().unwrap().len(), 1, "{c}");
+    for k in ["retrying", "next_attempt_at", "put_off"] {
+        assert!(r.get(k).is_none(), "{k}: {c}");
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_search_past_its_time_is_not_tried_again() {
+    let e = start_exec(ExecOptions::default()).await;
+    let t0 = OffsetDateTime::now_utc();
+    let id = half_searched_series(&e, t0).await;
+    // The indexer is back, but the worker looks only after the search's time is over.
+    e.mock.lock().unwrap().failing_queries.clear();
+    let before = asked(&e, "Slow Horses S01");
+    e.tick_at(after(t0, 15 * 24 * HOUR)).await;
+    assert_eq!(asked(&e, "Slow Horses S01"), before, "{:?}", queries(&e));
+    assert_expired_with_its_results(&command_state(&e, &id).await);
+}
+
+#[tokio::test]
+async fn a_search_that_runs_out_of_time_in_an_outage_keeps_what_it_found() {
+    let e = start_exec(ExecOptions::default()).await;
+    let t0 = OffsetDateTime::now_utc();
+    let id = half_searched_series(&e, t0).await;
+    // Asked for again, so it is tried once more whatever its age.
+    command(&e, "search", Some("series:tvdb:372264")).await;
+    let before = asked(&e, "Slow Horses S01");
+    e.tick_at(after(t0, 15 * 24 * HOUR)).await;
+    assert!(asked(&e, "Slow Horses S01") > before, "{:?}", queries(&e));
+    assert_expired_with_its_results(&command_state(&e, &id).await);
+}
+
 #[tokio::test]
 async fn a_series_search_repeats_only_what_the_outage_cut_off() {
     let e = start_exec(ExecOptions::default()).await;

@@ -233,7 +233,7 @@ pub fn queue_command(
 }
 
 /// As `queue_command`, for a person who asks: a command that is waiting out an outage is tried
-/// again at the next pass.
+/// again at the next pass, as if for the first time.
 pub fn ask_command(
     c: &Connection,
     name: &str,
@@ -242,7 +242,7 @@ pub fn ask_command(
 ) -> Result<String> {
     let id = queue_command(c, name, media_id, now)?;
     c.execute(
-        "UPDATE commands SET next_attempt_at = NULL WHERE id = ?1 AND state = 'queued'",
+        "UPDATE commands SET next_attempt_at = NULL, outages = 0 WHERE id = ?1 AND state = 'queued'",
         [&id],
     )?;
     Ok(id)
@@ -787,6 +787,11 @@ pub(crate) enum CommandOutcome {
     Failed(String),
 }
 
+/// Whether an explicit request made when `cmd` was would have expired by now.
+fn expired(st: &AppState, cmd: &Command, now: OffsetDateTime) -> bool {
+    parse_ts(&cmd.created_at).is_some_and(|t| now >= t + st.cfg.automation.request_expiry)
+}
+
 async fn finish(
     st: &AppState,
     cmd: &Command,
@@ -796,8 +801,7 @@ async fn finish(
     let id = cmd.id.clone();
     let now_s = ts(now);
     let attempts = cmd.attempts;
-    let expired =
-        parse_ts(&cmd.created_at).is_some_and(|t| now >= t + st.cfg.automation.request_expiry);
+    let expired = expired(st, cmd, now);
     let before = cmd.outages;
     st.store
         .with(move |c| {
@@ -826,9 +830,20 @@ async fn finish(
                     "UPDATE commands SET state = 'queued', attempts = attempts + 1, result = ?2, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
                     params![id, json!({ "error": e, "retrying": true }).to_string()],
                 )?,
-                CommandOutcome::Retry(e)
-                | CommandOutcome::Wait { error: e, .. }
-                | CommandOutcome::Failed(e) => c.execute(
+                CommandOutcome::Wait { error, mut keep, .. } => {
+                    // What was searched so far stays; what only a next try needed goes.
+                    if let Some(result) = keep.as_object_mut() {
+                        for k in ["retrying", "next_attempt_at", "put_off"] {
+                            result.remove(k);
+                        }
+                    }
+                    keep["error"] = json!(error);
+                    c.execute(
+                        "UPDATE commands SET state = 'failed', finished_at = ?2, result = ?3, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
+                        params![id, now_s, keep.to_string()],
+                    )?
+                }
+                CommandOutcome::Retry(e) | CommandOutcome::Failed(e) => c.execute(
                     "UPDATE commands SET state = 'failed', finished_at = ?2, result = ?3, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
                     params![id, now_s, json!({ "error": e }).to_string()],
                 )?,
@@ -856,6 +871,15 @@ fn put_off(cmd: &Command) -> Vec<MediaId> {
 }
 
 async fn run_command(st: &AppState, cmd: &Command, now: OffsetDateTime) -> CommandOutcome {
+    // A search waiting out an outage whose time is over ends as it stands, without another try.
+    if cmd.outages > 0 && expired(st, cmd, now) {
+        let keep = cmd.result.clone().unwrap_or_default();
+        return CommandOutcome::Wait {
+            error: keep["error"].as_str().unwrap_or("expired").to_string(),
+            progressed: false,
+            keep,
+        };
+    }
     let media: Option<MediaId> = cmd.media_id.as_deref().and_then(|m| m.parse().ok());
     let r: Result<CommandOutcome> = async {
         Ok(match cmd.name.as_str() {
