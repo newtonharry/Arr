@@ -362,6 +362,12 @@ install_ngrok() {
 	NGROK="$BIN_DIR/ngrok"
 }
 have tar || die "tar is required"
+# Only Plex's address: one copied from Plex Web can hold the Plex token (X-Plex-Token=...), which
+# must not be printed, or sent anywhere but to Plex. What is refused is not shown.
+plex_address() {
+	case "$1" in *[@?\#]*) die "give only Plex's address, like http://127.0.0.1:32400, without a user name, ?query or #fragment (an address copied from Plex Web can hold your Plex token)" ;; esac
+}
+plex_address "$PLEX_URL"
 
 # ---------------------------------------------------------------- install the binary
 
@@ -669,6 +675,7 @@ configure() {
 step "Finding Plex"
 fetch -o /dev/null "$PLEX_URL/identity" 2>/dev/null ||
 	PLEX_URL=$(ask "Plex didn't answer at $PLEX_URL. Plex server address?" "$PLEX_URL")
+plex_address "$PLEX_URL"
 fetch -o /dev/null "$PLEX_URL/identity" || die "can't reach Plex at $PLEX_URL (use --plex-url)"
 say "Plex is at $PLEX_URL"
 
@@ -714,8 +721,11 @@ fi
 [ -n "$PLEX_TOKEN" ] || die "a Plex token is required (use --plex-token)"
 # Tokens go to curl through private header files, never on its command line (visible in ps).
 printf 'X-Plex-Token: %s\n' "$PLEX_TOKEN" >"$tmp/plex.header"
-fetch -H @"$tmp/plex.header" -o "$tmp/sections.xml" "$PLEX_URL/library/sections" ||
+# The token goes to this address only: a redirect is refused, not followed (curl would send the
+# header on to the other address).
+code=$(curl -fsS --retry 3 -H @"$tmp/plex.header" -o "$tmp/sections.xml" -w '%{http_code}' "$PLEX_URL/library/sections") ||
 	die "Plex refused the token"
+case "$code" in 3*) die "Plex at $PLEX_URL sent the request on to another address; give Plex's own address (use --plex-url)" ;; esac
 
 # One line per library location: <type> <section number> <path as Plex sees it>
 awk '
