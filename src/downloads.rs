@@ -2868,7 +2868,7 @@ pub async fn pause(st: &AppState, id: &str, pause: bool) -> Result<Grab, ActionE
     update(
         st,
         &g.id,
-        "UPDATE grabs SET user_paused = ?2, stalled_since = NULL, updated_at = ?3 WHERE id = ?1",
+        "UPDATE grabs SET user_paused = ?2, client_state = NULLIF(client_state, 'paused'), stalled_since = NULL, updated_at = ?3 WHERE id = ?1",
         vec![
             rusqlite::types::Value::Integer(pause.into()),
             text(ts(OffsetDateTime::now_utc())),

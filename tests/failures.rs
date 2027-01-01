@@ -905,14 +905,17 @@ async fn another_kind_of_client_problem_starts_its_own_half_hour() {
     );
 }
 
-#[tokio::test]
-async fn a_paused_download_lets_the_next_one_start() {
-    let e = start_exec(ExecOptions::default()).await;
-    // The engine's default: three at once.
-    let mut ids = vec![];
+/// Three downloads that are going: as many as the engine takes at once by default.
+async fn three_going(e: &Exec) -> Vec<(String, String)> {
+    let mut going = vec![];
     for ep in [2, 4, 5] {
-        ids.push(downloading_episode(&e, ep, "SLOT").await.0);
+        going.push(downloading_episode(e, ep, "SLOT").await);
     }
+    going
+}
+
+/// One more, after a worker pass.
+async fn one_more(e: &Exec) -> String {
     let title = "Slow.Horses.S01E06.1080p.WEB-DL.x264-SLOT";
     let (_, r) = e.publish(
         title,
@@ -928,16 +931,40 @@ async fn a_paused_download_lets_the_next_one_start() {
         ))
         .await;
     assert_eq!(s, 201, "{text}");
-    let next = v["plan"]["execution"]["grabs"][0]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = v["plan"]["execution"]["grabs"][0].as_str().unwrap();
     e.tick().await;
-    assert_eq!(e.grab_row(&next).state, "queued", "three are going");
+    id.to_string()
+}
+
+async fn act(e: &Exec, id: &str, action: &str) {
     let (s, _, text) = e
-        .json(e.post(&format!("/api/v1/queue/{}/pause", ids[0])))
+        .json(e.post(&format!("/api/v1/queue/{id}/{action}")))
         .await;
     assert_eq!(s, 200, "{text}");
+}
+
+#[tokio::test]
+async fn a_paused_download_lets_the_next_one_start() {
+    let e = start_exec(ExecOptions::default()).await;
+    let going = three_going(&e).await;
+    let next = one_more(&e).await;
+    assert_eq!(e.grab_row(&next).state, "queued", "three are going");
+    act(&e, &going[0].0, "pause").await;
     e.tick().await;
     assert_eq!(e.grab_row(&next).state, "downloading");
+}
+
+#[tokio::test]
+async fn a_resumed_download_counts_at_once() {
+    let e = start_exec(ExecOptions::default()).await;
+    let going = three_going(&e).await;
+    act(&e, &going[0].0, "pause").await;
+    e.tick().await;
+    assert_eq!(
+        e.grab_row(&going[0].0).client_state.as_deref(),
+        Some("paused")
+    );
+    act(&e, &going[0].0, "resume").await;
+    let next = one_more(&e).await;
+    assert_eq!(e.grab_row(&next).state, "queued", "three are going");
 }
