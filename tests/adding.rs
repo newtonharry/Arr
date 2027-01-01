@@ -8,8 +8,10 @@ use arr::api;
 use axum::body::Body;
 use common::*;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
+use tokio::sync::Notify;
 use tower::ServiceExt;
 
 const MATRIX: &str = "The.Matrix.1999.1080p.WEB-DL.x264-UM";
@@ -45,6 +47,16 @@ fn matrix(e: &Exec) -> String {
     hash
 }
 
+/// The first two episodes of Parity Partial S02 as separate copies, the show being here.
+fn two_episodes(e: &Exec) -> [String; 2] {
+    [1, 2].map(|n| {
+        let t = format!("Parity.Partial.S02E0{n}.1080p.WEB-DL.x264-UM");
+        let (hash, rel) = publish(e, &t, 0.05);
+        e.search_results(&format!("Parity Partial S02E0{n}"), vec![rel]);
+        hash
+    })
+}
+
 async fn wait_for(what: &str, ready: impl Fn() -> bool) {
     for _ in 0..6000 {
         if ready() {
@@ -53,6 +65,22 @@ async fn wait_for(what: &str, ready: impl Fn() -> bool) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("never happened: {what}");
+}
+
+fn hold_query(e: &Exec, query: &str) -> Arc<Notify> {
+    let gate = Arc::new(Notify::new());
+    e.mock
+        .lock()
+        .unwrap()
+        .held_queries
+        .push((query.into(), gate.clone()));
+    gate
+}
+
+fn hold_downloads(e: &Exec) -> Arc<Notify> {
+    let gate = Arc::new(Notify::new());
+    e.mock.lock().unwrap().download_gate = Some(gate.clone());
+    gate
 }
 
 fn searched(e: &Exec, query: &str) -> bool {
@@ -127,6 +155,43 @@ async fn shadow_plan(e: &Exec, media_id: &str) -> String {
         "{v}"
     );
     v["plan"]["id"].as_str().unwrap().to_string()
+}
+
+// ------------------------------------------------------------------ a caller that gives up
+
+#[tokio::test]
+async fn a_get_dropped_during_its_search_still_gets_the_movie() {
+    let e = patient().await;
+    matrix(&e);
+    let gate = hold_query(&e, MATRIX_SEARCH);
+    give_up(
+        &e,
+        "/api/v1/quick-add",
+        json!({ "media_id": "movie:tmdb:603" }),
+        || searched(&e, MATRIX_SEARCH),
+    )
+    .await;
+    gate.notify_one();
+    eventually("the download is queued", || async { queued(&e).await == 1 }).await;
+}
+
+#[tokio::test]
+async fn an_execution_dropped_between_two_downloads_finishes_both() {
+    let e = patient().await;
+    two_episodes(&e);
+    e.add("season:tvdb:999005:2").await;
+    let gate = hold_downloads(&e);
+    gate.notify_one();
+    let plan = json!({ "media_id": "season:tvdb:999005:2", "execute": true });
+    give_up(&e, "/api/v1/plans", plan, || fetched(&e) == 2).await;
+    gate.notify_one();
+    eventually("the plan says both are queued", || async {
+        let v = get(&e, "/api/v1/plans?target=season:tvdb:999005:2").await;
+        let p = &v["items"][0];
+        p["state"] == "download_queued" && p["execution"]["grabs"].as_array().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(queued(&e).await, 2);
 }
 
 #[tokio::test]

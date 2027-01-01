@@ -83,6 +83,10 @@ response bodies or credentials.
 
 ### Managed catalog
 
+A request that adds, gets, follows or executes something is finished even when its caller goes
+away or the server deadline passes (`503 request_timeout`): only the answer is lost. Repeating
+it creates no duplicate.
+
 - **`POST /api/v1/library`** adds a movie, a series, or a single season or episode, in one call:
   `{"media_id", "search"?: true, "monitored"?, "monitor"?: "all"|"future"|"none", "quality_profile"?, "root_folder"?, "metadata"?}`. Older clients may still send `native_handoff_confirmed` and
   `preserve_monitoring`: both are accepted and ignored.

@@ -546,6 +546,10 @@ pub(super) struct FollowBody {
 
 /// `POST /follow`: get a series' new episodes as they air, or stop doing that.
 pub(super) async fn follow(State(st): St, ApiJson(body): ApiJson<FollowBody>) -> ApiResult {
+    to_the_end("follow", follow_unit(st, body)).await
+}
+
+async fn follow_unit(st: Arc<AppState>, body: FollowBody) -> ApiResult {
     let _guard = st.library_lock.lock().await;
     let l = st.loaded()?;
     let id = parse_media_id(&body.media_id)?;

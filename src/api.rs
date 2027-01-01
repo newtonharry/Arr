@@ -2443,7 +2443,11 @@ fn not_listed(scope: MediaId) -> ApiError {
 }
 
 async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResult {
-    add_title(&st, body, None).await
+    to_the_end(
+        "library add",
+        async move { add_title(&st, body, None).await },
+    )
+    .await
 }
 
 /// `POST /library`. `level` is the quality profile a person picked for the title: unlike
@@ -3392,6 +3396,10 @@ async fn create_plan(
     headers: HeaderMap,
     ApiJson(body): ApiJson<CreatePlan>,
 ) -> ApiResult {
+    to_the_end("plan", create_plan_unit(st, headers, body)).await
+}
+
+async fn create_plan_unit(st: Arc<AppState>, headers: HeaderMap, body: CreatePlan) -> ApiResult {
     let requested = parse_media_id(&body.media_id)?;
     if let Some(p) = &body.quality_profile
         && (p.len() > 64 || !p.contains(':'))
@@ -3577,11 +3585,14 @@ async fn cancel_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> A
 
 async fn execute_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> ApiResult {
     let id = plan_id(p)?;
-    let plan = st.execute_plan(&id, "automatic").await?;
-    let (plan, _) = st
-        .settle_execution(plan, false, OffsetDateTime::now_utc())
-        .await?;
-    ok(json!({ "plan": plan }))
+    to_the_end("plan execution", async move {
+        let plan = st.execute_plan(&id, "automatic").await?;
+        let (plan, _) = st
+            .settle_execution(plan, false, OffsetDateTime::now_utc())
+            .await?;
+        ok(json!({ "plan": plan }))
+    })
+    .await
 }
 
 // ---------------------------------------------------------------- grabs and queue
@@ -5428,6 +5439,10 @@ fn quick_outcome(v: &Value) -> (&'static str, Option<String>, String) {
 
 /// One tap to get a movie, a show, a season or an episode: what a person means by "get me this".
 async fn quick_add(State(st): St, ApiJson(body): ApiJson<QuickAddBody>) -> ApiResult {
+    to_the_end("quick add", quick_add_unit(st, body)).await
+}
+
+async fn quick_add_unit(st: Arc<AppState>, body: QuickAddBody) -> ApiResult {
     st.loaded()?;
     let id = parse_media_id(&body.media_id)?;
     let profile = match &body.level {
