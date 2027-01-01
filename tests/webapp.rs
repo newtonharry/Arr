@@ -1915,6 +1915,64 @@ async fn the_google_callback_only_completes_in_the_browser_that_started_it() {
     assert_eq!(r.status(), 403);
 }
 
+#[tokio::test]
+async fn sign_ins_nobody_finishes_do_not_block_the_next_one() {
+    let (env, _google) = GoogleEnv::new(&[OWNER]).await;
+    for _ in 0..1001 {
+        let r = env.http.get(env.url("/app/signin")).send().await.unwrap();
+        assert_eq!(r.status(), 302);
+    }
+    assert_eq!(env.sign_in().await.status(), 303);
+}
+
+#[tokio::test]
+async fn a_web_sign_in_works_once_and_only_with_its_own_state() {
+    let (env, _google) = GoogleEnv::new(&[OWNER]).await;
+    let start = || async {
+        let r = env.http.get(env.url("/app/signin")).send().await.unwrap();
+        let cookie = r.headers()["set-cookie"].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_string();
+        let google = reqwest::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
+        let (_, state) = google.query_pairs().find(|(k, _)| k == "state").unwrap();
+        (cookie, state.into_owned())
+    };
+    let finish = |cookie: Option<String>, state: String| {
+        let mut url = reqwest::Url::parse(&env.url("/auth/callback")).unwrap();
+        url.query_pairs_mut()
+            .extend_pairs([("code", "google-code"), ("state", state.as_str())]);
+        let mut rb = env.http.get(url);
+        if let Some(c) = cookie {
+            rb = rb.header("cookie", c);
+        }
+        async move { rb.send().await.unwrap().status().as_u16() }
+    };
+    let (cookie, state) = start().await;
+    let (other_cookie, other_state) = start().await;
+    assert_ne!(state, other_state);
+    // No cookie, another sign-in's cookie, and a state that was changed or made up.
+    assert_eq!(finish(None, state.clone()).await, 400);
+    assert_eq!(finish(Some(other_cookie), state.clone()).await, 400);
+    let later = state.replacen(|c: char| c.is_ascii_digit(), "9", 1);
+    for forged in [
+        format!("{state}A"),
+        later,
+        "web.".into(),
+        "web.9999999999.".into(),
+        "nonsense".into(),
+    ] {
+        if forged != state {
+            assert_eq!(
+                finish(Some(cookie.clone()), forged.clone()).await,
+                400,
+                "{forged}"
+            );
+        }
+    }
+    // The right pair signs in, once.
+    assert_eq!(finish(Some(cookie.clone()), state.clone()).await, 303);
+    assert_eq!(finish(Some(cookie), state).await, 400);
+}
+
 // ------------------------------------------------------------------ posters
 
 impl Site {
