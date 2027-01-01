@@ -626,7 +626,8 @@ A person picks a copy by hand; nothing is ever picked automatically.
     of the next (`UFC/333/video.mkv`); one number is tolerated when the stored name has none, two
     different ones are not.
   - *Pairs*: `vs`, `v`, `versus`, `x`, a spaced hyphen. Each side alone, cleaned of league, series,
-    date, part, round and technical words at both ends: a club resolving to another team of the
+    date, part, round and technical words at both ends and cut at the next separator: a club
+    resolving to another team of the
     league contradicts even if the other side is right; a fighter does when the side's last word
     is the surname of a fighter in another stored event within a year and not of this event; a
     side that resolves to nobody (given names, initials) is tolerated. No shared words is never a

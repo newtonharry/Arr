@@ -982,3 +982,59 @@ fn a_number_beside_a_date_is_not_part_of_it() {
         );
     }
 }
+
+#[test]
+fn a_side_ends_at_the_next_separator() {
+    let (g, gk) = game();
+    for (name, contradicts) in [
+        ("EPL - Arsenal vs Everton", true),
+        ("EPL - Arsenal vs Everton - 1080p", true),
+        ("EPL - Chelsea vs Fulham - 1080p", true),
+        ("EPL - Arsenal - Everton - 1080p", true),
+        ("Premier League - Matchweek 11 - Fulham vs Everton", true),
+        ("Chelsea x Everton v Arsenal", true),
+        ("EPL - Chelsea vs Everton", false),
+        ("EPL - Chelsea vs Everton - 1080p", false),
+        ("EPL - Everton - Chelsea - 1080p", false),
+        ("EPL - Chelsea vs Everton - Stamford Bridge", false),
+        ("EPL - Chelsea vs Somebody Else - 1080p", false),
+    ] {
+        assert_eq!(
+            check(&g, &gk, name, Part::Whole).is_some(),
+            contradicts,
+            "{name}: {:?}",
+            check(&g, &gk, name, Part::Whole)
+        );
+    }
+    let (e, k) = (ufc(), fighters());
+    for (name, contradicts) in [
+        ("UFC 334 - Gane vs Lopes - 1080p", true),
+        ("UFC 334 - Oliveira vs Hokit - 1080p", true),
+        ("UFC 334 - Gane vs Hokit - 1080p", false),
+        ("UFC 334 - Ciryl Gane vs Josh Hokit - Main Card", false),
+    ] {
+        assert_eq!(
+            check(&e, &k, name, Part::Main).is_some(),
+            contradicts,
+            "{name}: {:?}",
+            check(&e, &k, name, Part::Main)
+        );
+    }
+    // A `v` that is a letter of a name does not end the side.
+    let mut ajax = ev(
+        "Stuttgart v Ajax",
+        "champions-league",
+        "2026-11-07T20:00:00Z",
+        None,
+    );
+    ajax.home_id = Some("1".into());
+    ajax.home_name = Some("Stuttgart".into());
+    ajax.away_id = Some("2".into());
+    ajax.away_name = Some("Ajax".into());
+    let k = Known {
+        teams: vec![team("1", "Stuttgart"), team("2", "Ajax"), team("3", "PSV")],
+        others: vec![],
+    };
+    assert!(check(&ajax, &k, "P.S.V. vs Ajax", Part::Whole).is_some());
+    assert!(check(&ajax, &k, "Stuttgart vs Ajax", Part::Whole).is_none());
+}

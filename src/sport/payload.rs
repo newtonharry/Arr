@@ -27,7 +27,8 @@
 //!   and across a boundary only where a component ends with a league or series word and the next
 //!   is a number and nothing else (`UFC/333/video.mkv`). A stored name without a number cannot be
 //!   compared, so one number is tolerated there; two different ones are not.
-//! - **Pairs.** `vs`, `v`, `versus`, `x` and a spaced hyphen between two name runs, judged side by
+//! - **Pairs.** `vs`, `v`, `versus`, `x` and a spaced hyphen between two name runs (a run ends at
+//!   the next separator), judged side by
 //!   side, each side first cleaned of league, series, date, part, round and technical words at
 //!   either end. A club that resolves to another team of the league contradicts, even if the
 //!   other side is right; a fighter does when the last word of the side is the surname (the last
@@ -695,27 +696,36 @@ fn clean_side(side: &[String], left_side: bool) -> Vec<String> {
 }
 
 /// The two sides of every pair separator in the words: up to five words each way, stopping at a
-/// technical word or a number (cleaned by `clean_side`).
+/// technical word, a number or the next separator (cleaned by `clean_side`).
 fn pairs_of(w: &[&str]) -> Vec<(Vec<String>, Vec<String>)> {
-    let stop = |x: &str| TECH.contains(&x) || x.bytes().all(|b| b.is_ascii_digit());
+    let separator = |x: &str| matches!(x, "vs" | "versus" | "v" | "x");
+    let single = |i: Option<usize>| {
+        i.and_then(|i| w.get(i))
+            .is_some_and(|x| x.len() == 1 && x.as_bytes()[0].is_ascii_alphabetic())
+    };
+    let stop = |i: usize| {
+        let x = w[i];
+        TECH.contains(&x)
+            || x.bytes().all(|b| b.is_ascii_digit())
+            // (a `v` or an `x` beside another letter may be an initial: "P.S.V.")
+            || separator(x) && (x.len() > 1 || !single(i.checked_sub(1)) && !single(Some(i + 1)))
+    };
     let mut out = vec![];
     for (i, x) in w.iter().enumerate() {
-        if !matches!(*x, "vs" | "versus" | "v" | "x") {
+        if !separator(x) {
             continue;
         }
-        let mut left: Vec<String> = w[..i]
-            .iter()
+        let mut left: Vec<String> = (0..i)
             .rev()
-            .take_while(|y| !stop(y))
+            .take_while(|j| !stop(*j))
             .take(5)
-            .map(|y| y.to_string())
+            .map(|j| w[j].to_string())
             .collect();
         left.reverse();
-        let right: Vec<String> = w[i + 1..]
-            .iter()
-            .take_while(|y| !stop(y))
+        let right: Vec<String> = (i + 1..w.len())
+            .take_while(|j| !stop(*j))
             .take(5)
-            .map(|y| y.to_string())
+            .map(|j| w[j].to_string())
             .collect();
         if !left.is_empty() && !right.is_empty() {
             out.push((left, right));
