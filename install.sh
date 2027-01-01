@@ -2029,11 +2029,13 @@ EOF
 		# At boot the hourly job is a daemon too: it runs as you, so it needs no password to
 		# run, and it still runs when nobody is logged in. Otherwise it is a login item. One
 		# from an older version is brought up to date like Arr's own (that takes an administrator).
+		# If launchd stops the old one but won't start the new one, its file goes too: the login
+		# item takes over, and a later run sees that the daemon is missing.
 		upd_d=$(mac_plist "$L_UPD" 1 "$upd_args" "$upd_keys")
 		mac_plist "$L_UPD" 0 "$upd_args" "$upd_keys" >"$tmp/upd.a.plist"
 		if [ "$BOOT_NOW" = 1 ] && printf '%s\n' "$upd_d" | cmp -s - "$udplist" 2>/dev/null; then
 			agent_remove "$L_UPD"
-		elif [ "$BOOT_NOW" = 1 ] && [ "$ELEV_OK" = 1 ] && mac_sudo && { el_start; el_add "$L_UPD" "$upd_d"; elevate; }; then
+		elif [ "$BOOT_NOW" = 1 ] && [ "$ELEV_OK" = 1 ] && mac_sudo && { el_start; el_add "$L_UPD" "$upd_d"; EL="$EL || { rm -f $(sq "$udplist"); exit 1; }"; elevate; }; then
 			agent_remove "$L_UPD"
 		elif [ "$BOOT_NOW" = 1 ] && [ -f "$udplist" ]; then
 			# The older daemon stays: it still runs the updater every hour.
