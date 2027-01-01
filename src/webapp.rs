@@ -1017,8 +1017,16 @@ fn annotate(
         return raw;
     };
     if adds {
-        // Turning following off is not an add.
-        if v["following"] != serde_json::Value::Bool(false)
+        // Turning following off is not an add, and neither is asking for a movie while movies
+        // are off or for what is in Plex already (a show is followed from now on all the same).
+        let made = match v["outcome"].as_str() {
+            Some("movies_off") => false,
+            Some("in_plex") => v["media_id"]
+                .as_str()
+                .is_some_and(|id| matches!(id.parse(), Ok(MediaId::Series(_)))),
+            _ => v["following"] != serde_json::Value::Bool(false),
+        };
+        if made
             && let (Some(name), Some(key)) = (
                 display_name(email),
                 v["media_id"].as_str().and_then(title_key),
@@ -1248,6 +1256,31 @@ mod tests {
             &s,
             &Method::POST,
             "/api/v1/quick-add",
+        // Nor does a request that was not made: movies are off, or it is in Plex already.
+        for (id, outcome) in [
+            ("movie:tmdb:11", "movies_off"),
+            ("movie:tmdb:12", "in_plex"),
+            ("season:tvdb:7:1", "in_plex"),
+            ("episode:tvdb:8:1:2", "in_plex"),
+        ] {
+            call(
+                &s,
+                Method::POST,
+                "/api/v1/quick-add",
+                Some("cy@x.org"),
+                json!({ "media_id": id, "outcome": outcome }),
+            );
+            assert_eq!(s.requester(&title_key(id).unwrap()), None, "{id} {outcome}");
+        }
+        // A show whose latest season is in Plex is still followed from now on: that is an add.
+        call(
+            &s,
+            Method::POST,
+            "/api/v1/quick-add",
+            Some("cy@x.org"),
+            json!({ "media_id": "series:tvdb:9", "outcome": "in_plex" }),
+        );
+        assert_eq!(s.requester("series:tvdb:9").as_deref(), Some("Cy"));
             Some("cy@x.org"),
             StatusCode::CONFLICT,
             Bytes::from(json!({ "media_id": "movie:tmdb:9" }).to_string()),
