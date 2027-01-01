@@ -494,10 +494,16 @@ fn downloading(e: &Exec) -> Vec<String> {
 
 /// RSS brings season 2's episode 3. Returns the download.
 async fn episode_from_rss(e: &Exec) -> String {
-    let item = offer(e, "Slow.Horses.S02E03.1080p.WEB-DL.x264-RSS");
+    let grab = from_rss(e, 3).await;
+    assert_eq!(downloading(e), [HELD]);
+    grab
+}
+
+/// RSS brings episode `n` of season 2, the only download then. Returns it.
+async fn from_rss(e: &Exec, n: u16) -> String {
+    let item = offer(e, &format!("Slow.Horses.S02E{n:02}.1080p.WEB-DL.x264-RSS"));
     let r = sync(e, &[item]).await;
     assert_eq!(r["grabbed"], 1, "{r}");
-    assert_eq!(downloading(e), [HELD]);
     e.state
         .store
         .blocking(|c| Ok(c.query_row("SELECT id FROM grabs WHERE active = 1", [], |r| r.get(0))?))
@@ -604,6 +610,62 @@ async fn asking_by_another_id_of_the_show_ends_a_hold_too() {
     command(&e, "search", Some(&format!("episode:tvmaze:{maze}:2:3"))).await;
     e.tick_at(t0).await;
     assert_eq!(downloading(&e), [HELD]);
+}
+
+#[tokio::test]
+async fn trying_a_failed_episode_again_leaves_out_a_cancelled_one() {
+    let e = start_exec(ExecOptions::default()).await;
+    season_two_releases(&e);
+    let grab = episode_from_rss(&e).await;
+    cancel(&e, &grab, false).await;
+    let other = from_rss(&e, 4).await;
+    e.state
+        .store
+        .blocking(|c| {
+            Ok(c.execute(
+                "UPDATE grabs SET state = 'failed', active = 0 WHERE active = 1",
+                [],
+            )?)
+        })
+        .unwrap();
+    e.state.reload_index().await.unwrap();
+    let (s, v, text) = e
+        .json(e.post(&format!("/api/v1/queue/{other}/retry")))
+        .await;
+    assert_eq!((s, &v["action"]), (200, &json!("search")), "{text}");
+    e.tick().await;
+    assert_eq!(downloading(&e), ["episode:tvdb:372264:2:4"]);
+}
+
+#[tokio::test]
+async fn choosing_a_copy_of_a_cancelled_download_ends_its_hold() {
+    let e = start_exec(ExecOptions::default()).await;
+    season_two_releases(&e);
+    let grab = episode_from_rss(&e).await;
+    cancel(&e, &grab, false).await;
+    let held = || {
+        let sql = "SELECT COUNT(*) FROM episodes WHERE next_search_at IS NOT NULL";
+        e.state
+            .store
+            .blocking(|c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
+    assert_eq!(held(), 1);
+    let (_, v, text) = e
+        .json(e.get(&format!("/api/v1/media/{HELD}/releases")))
+        .await;
+    let copy = v["releases"]
+        .as_array()
+        .and_then(|l| l.iter().find(|r| r["decision"]["approved"] == true))
+        .unwrap_or_else(|| panic!("{text}"));
+    let (s, _, text) = e
+        .json(
+            e.post("/api/v1/grabs")
+                .json(&json!({ "media_id": HELD, "release_ref": copy["release_ref"] })),
+        )
+        .await;
+    assert_eq!(s, 201, "{text}");
+    assert_eq!(held(), 0);
 }
 
 #[tokio::test]

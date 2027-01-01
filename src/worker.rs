@@ -241,10 +241,33 @@ pub fn ask_command(
     media_id: Option<MediaId>,
     now: &str,
 ) -> Result<String> {
-    let id = queue_command(c, name, media_id, now)?;
     if let ("search", Some(scope)) = (name, media_id) {
         library::end_hold(c, scope)?;
     }
+    hurry_command(c, name, media_id, now)
+}
+
+/// Queues a search of `scope` because a person wants another download of `units`: only their
+/// holds end, not those of whatever else `scope` covers.
+pub fn ask_for_another(
+    c: &Connection,
+    scope: MediaId,
+    units: &[MediaId],
+    now: &str,
+) -> Result<String> {
+    for unit in units {
+        library::end_hold(c, *unit)?;
+    }
+    hurry_command(c, "search", Some(scope), now)
+}
+
+fn hurry_command(
+    c: &Connection,
+    name: &str,
+    media_id: Option<MediaId>,
+    now: &str,
+) -> Result<String> {
+    let id = queue_command(c, name, media_id, now)?;
     c.execute(
         "UPDATE commands SET next_attempt_at = NULL, outages = 0 WHERE id = ?1 AND state = 'queued'",
         [&id],

@@ -3557,6 +3557,11 @@ async fn grab(State(st): St, ApiJson(body): ApiJson<GrabBody>) -> ApiResult {
     )
     .await
     .map_err(|e| enqueue_error(e, &provider))?;
+    let units = g.units();
+    st.store
+        .with(move |c| units.iter().try_for_each(|u| library::end_hold(c, *u)))
+        .await
+        .map_err(internal("hold"))?;
     created(json!({ "grab": grab_json(&st, &g).await }))
 }
 

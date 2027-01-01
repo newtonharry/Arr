@@ -366,6 +366,16 @@ pub struct Grab {
     pub replaced: Vec<String>,
 }
 
+impl Grab {
+    /// What it was grabbed for, each by itself (its target, when that is not known).
+    pub fn units(&self) -> Vec<MediaId> {
+        if self.targets.is_empty() {
+            return vec![self.target];
+        }
+        self.targets.iter().map(|t| t.target).collect()
+    }
+}
+
 const GRAB_COLUMNS: &str = "id, media_id, target, plan_id, release_ref, info_hash, title, indexer_id, size, quality, revision_version, revision_real, full_season, category, save_path, seed_ratio, seed_time_minutes, remove_completed, remove_failed, origin, state, active, attempts, next_attempt_at, progress, client_state, client_name, last_error, user_paused, stalled_since, problem_since, absent_since, last_progress, failure, retry, cleanup, cleanup_detail, cleanup_at, imported_files, created_at, updated_at, submitted_at, completed_at, imported_at, cleanup_files";
 
 fn grab_row(r: &rusqlite::Row) -> rusqlite::Result<Grab> {
@@ -2923,7 +2933,7 @@ pub async fn cancel_locked(st: &AppState, id: &str, o: CancelOptions) -> Result<
         g.title.clone(),
     );
     let targets: Vec<MediaId> = g.targets.iter().map(|t| t.target).collect();
-    let target = g.target;
+    let (target, units) = (g.target, g.units());
     let removal = o.removal;
     let detail2 = detail.clone();
     st.store
@@ -2947,7 +2957,7 @@ pub async fn cancel_locked(st: &AppState, id: &str, o: CancelOptions) -> Result<
             }
             if was_active {
                 if research {
-                    crate::worker::ask_command(&tx, "search", Some(target), &now_s)?;
+                    crate::worker::ask_for_another(&tx, target, &units, &now_s)?;
                 } else {
                     library::hold_search(&tx, &targets, now + CANCEL_COOLDOWN)?;
                 }
@@ -2989,10 +2999,10 @@ pub async fn retry(st: &AppState, id: &str) -> Result<(Grab, &'static str), Acti
         }
         ("failed" | "cancelled", _) => {
             let target = research_target(&st.index(), &g, OffsetDateTime::now_utc());
-            let now2 = now.clone();
+            let (now2, units) = (now.clone(), g.units());
             st.store
                 .with(move |c| {
-                    crate::worker::ask_command(c, "search", Some(target), &now2)?;
+                    crate::worker::ask_for_another(c, target, &units, &now2)?;
                     Ok(())
                 })
                 .await?;
