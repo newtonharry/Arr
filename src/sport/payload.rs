@@ -550,6 +550,11 @@ fn card_parts(w: &[&str]) -> Vec<Say> {
             "comain" | "bout" | "bouts" => (1, Say::Bout),
             "full" if at(1) == "fight" => (2, Say::Bout),
             "fight" if is_num(at(1), 1, 2) => (2, Say::Bout),
+            // (a picture size, not a part)
+            "full" if at(1) == "hd" => {
+                i += 2;
+                continue;
+            }
             "full" if matches!(at(1), "event" | "card") => (2, Say::Part(Part::Whole)),
             "full" | "complete" => (1, Say::Part(Part::Whole)),
             "whole" if at(1) == "event" => (2, Say::Part(Part::Whole)),

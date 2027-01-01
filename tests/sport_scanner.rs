@@ -1088,3 +1088,26 @@ fn liv_is_liverpool_only_beside_the_other_team_of_its_game() {
         assert!(check(&other, &k, name, Part::Whole).is_some(), "{name}");
     }
 }
+
+#[test]
+fn full_hd_is_a_picture_and_not_the_full_event() {
+    let (e, k) = (ufc(), fighters());
+    for (name, part, contradicts) in [
+        ("UFC.334.Main.Card.Full.HD", Part::Main, false),
+        ("UFC.334.Full.HD", Part::Main, false),
+        ("UFC.334.Full.HD", Part::Whole, false),
+        ("UFC.334.Full.Event.Full.HD", Part::Whole, false),
+        ("UFC.334.Prelims.Full.HD", Part::Main, true),
+        ("UFC.334.Main.Card.Full.HD", Part::Whole, true),
+        ("UFC.334.Full.Event.Full.HD", Part::Main, true),
+        ("UFC.334.Full.HD.Full.Card", Part::Main, true),
+        ("UFC.334.Full.1080p", Part::Main, true),
+    ] {
+        assert_eq!(
+            check(&e, &k, name, part).is_some(),
+            contradicts,
+            "{name}: {:?}",
+            check(&e, &k, name, part)
+        );
+    }
+}

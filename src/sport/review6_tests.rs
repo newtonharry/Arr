@@ -3,6 +3,7 @@
 //! refused (a "Junior" in a fighter's name, a "1." in a club's name, a rematch numeral read as a
 //! card number). The last test is the table of real titles that must match.
 
+use super::Part;
 use super::catalog;
 use super::data::{EventRow, TeamRow};
 use super::match_tests::{at, event, judge_with, known_spans};
@@ -2161,6 +2162,34 @@ fn another_fighter_of_the_same_surname_is_not_this_one() {
         );
         assert!(sure(&v), "{who}: {v:?}");
     }
+}
+
+#[test]
+fn full_hd_says_nothing_about_the_part() {
+    let name = "UFC 333: Volkanovski vs. Evloev";
+    let of = |part: &str| {
+        fight(
+            name,
+            &format!("UFC 333 Volkanovski vs Evloev {part} 1080p WEB-DL H264-DARKSPORT"),
+        )
+    };
+    let part = |v: &Verdict| v.matched().map(|m| m.part);
+    let v = of("Main Card Full HD");
+    assert_eq!((sure(&v), part(&v)), (true, Some(Part::Main)), "{v:?}");
+    let v = of("Prelims Full HD");
+    assert_eq!((sure(&v), part(&v)), (true, Some(Part::Prelims)), "{v:?}");
+    let v = of("Full Event Full HD");
+    assert_eq!((sure(&v), part(&v)), (true, Some(Part::Whole)), "{v:?}");
+    let v = of("Full Event");
+    assert_eq!((sure(&v), part(&v)), (true, Some(Part::Whole)), "{v:?}");
+    // With no part word it is not the whole event, and not sure.
+    let v = of("Full HD");
+    assert_eq!(reason(&v), Some("unlabelled_main"), "{v:?}");
+    let v = fight(
+        name,
+        "UFC 333 Volkanovski vs Evloev 1080p WEB-DL H264-DARKSPORT [Full HD]",
+    );
+    assert_eq!(reason(&v), Some("unlabelled_main"), "{v:?}");
 }
 
 #[test]
