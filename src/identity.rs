@@ -20,8 +20,9 @@ pub struct Identity {
     pub label: String,
     keys: Vec<String>,
     years: Vec<u16>,
-    /// A later year than these may still be this series: none of its air dates are known.
-    later_years: bool,
+    /// The seasons whose every listed episode has an air date: of any other, a later year than
+    /// these may be the one it airs in.
+    dated_seasons: BTreeSet<u16>,
     movie: bool,
 }
 
@@ -46,7 +47,7 @@ impl Identity {
             },
             keys: movie_title_keys(m),
             years: m.year.into_iter().chain(m.secondary_year).collect(),
-            later_years: false,
+            dated_seasons: BTreeSet::new(),
             movie: true,
         }
     }
@@ -54,30 +55,52 @@ impl Identity {
     pub fn series(s: &Series) -> Self {
         let first = s.year.or(title::split_trailing_year(&s.title).1);
         // Later seasons are sometimes named with the year they aired.
-        let aired: BTreeSet<u16> = s
-            .episodes
-            .iter()
-            .flatten()
-            .filter_map(|e| e.air_date_utc.as_deref()?.get(..4)?.parse().ok())
-            .collect();
+        let (mut aired, mut dated, mut undated) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for e in s.episodes.iter().flatten() {
+            let date = e.air_date_utc.as_deref().unwrap_or("");
+            let Some(year) = date.get(..4).and_then(|y| y.parse::<u16>().ok()) else {
+                undated.insert(e.season);
+                continue;
+            };
+            dated.insert(e.season);
+            aired.insert(year);
+            // The dates are in UTC: where it aired it can be the day before or after.
+            match date.get(4..10) {
+                Some("-12-31") => aired.insert(year + 1),
+                Some("-01-01") => aired.insert(year.saturating_sub(1)),
+                _ => false,
+            };
+        }
         Identity {
             label: s.title.clone(),
             keys: series_title_keys(s, None),
-            later_years: aired.is_empty(),
+            dated_seasons: &dated - &undated,
             // (without the year it began there is nothing to tell a reboot by)
             years: first.map_or(vec![], |y| std::iter::once(y).chain(aired).collect()),
             movie: false,
         }
     }
 
-    /// Whether a name with this title and `year` is another movie or series.
-    fn other_year(&self, year: u16) -> bool {
+    /// Whether a name with this title, `year` and `numbering` is another movie or series.
+    fn other_year(&self, year: u16, numbering: &Numbering) -> bool {
+        let dated = |s: &u16| self.dated_seasons.contains(s);
+        let all_dated = match numbering {
+            Numbering::Season { season }
+            | Numbering::PartialSeason { season }
+            | Numbering::Episodes { season, .. } => dated(season),
+            Numbering::Seasons { seasons } => seasons.iter().all(dated),
+            Numbering::None
+            | Numbering::CompleteSeries
+            | Numbering::Daily
+            | Numbering::Ambiguous => false,
+        };
         !self.years.contains(&year)
             && self
                 .years
                 .iter()
                 .min()
-                .is_some_and(|first| !(self.later_years && year > *first))
+                .is_some_and(|first| self.movie || year < *first || all_dated)
     }
 
     /// Judges one name (a torrent name, a folder, or a file name with its extension).
@@ -110,7 +133,7 @@ impl Identity {
         let titled_with_year = key_b.is_some_and(|k| self.keys.contains(&k));
         if self.keys.contains(&key_a) {
             if let Some(y) = p.year
-                && self.other_year(y)
+                && self.other_year(y, &p.numbering)
                 && (self.movie || !titled_with_year)
             {
                 return Check::Contradicts(if self.movie {
@@ -175,7 +198,7 @@ mod tests {
             label: title.into(),
             keys: crate::catalog::title_keys(title, aliases),
             years: vec![],
-            later_years: false,
+            dated_seasons: BTreeSet::new(),
             movie: false,
         }
     }
@@ -189,7 +212,7 @@ mod tests {
             label: format!("{title} ({year})"),
             keys: crate::catalog::title_keys(title, aliases),
             years: vec![year],
-            later_years: false,
+            dated_seasons: BTreeSet::new(),
             movie: true,
         }
     }
@@ -347,5 +370,79 @@ mod tests {
             &show("Space 1999", Some(1975), &[None]),
             "Space.1999.S01E02.mkv",
         );
+    }
+
+    fn dated(seasons: &[(u16, &[Option<&str>])]) -> Identity {
+        let eps: Vec<_> = seasons
+            .iter()
+            .flat_map(|(season, dates)| {
+                dates.iter().enumerate().map(move |(i, d)| {
+                    serde_json::json!({ "season": season, "number": i + 1, "air_date_utc": d, "has_file": false, "monitored": true })
+                })
+            })
+            .collect();
+        let s: Series = serde_json::from_value(serde_json::json!({
+            "id": "series:tvdb:1", "tvdb_id": 1, "title": "Parity", "alternate_titles": [], "year": 2005,
+            "series_type": "standard", "scene_numbering": false, "monitored": true, "seasons": [],
+            "episodes": eps, "identity_conflict": false,
+            "provenance": { "source_app": "arr", "native_id": 1, "import_id": "", "observed_at": "" },
+        }))
+        .unwrap();
+        Identity::series(&s)
+    }
+
+    #[test]
+    fn around_new_year_an_episode_has_both_years() {
+        let wrong = |s: &Identity, n: &str| matches!(s.check(n), Check::Contradicts(_));
+        // January 1 where it aired, still December 31 in UTC; and the other way round.
+        let east = dated(&[(
+            1,
+            &[Some("2005-03-01T00:00:00Z"), Some("2007-12-31T15:00:00Z")],
+        )]);
+        assert!(!wrong(&east, "Parity.2008.S01E02.mkv"));
+        assert!(!wrong(&east, "Parity.2007.S01E02.mkv"));
+        assert!(wrong(&east, "Parity.2006.S01E02.mkv"));
+        assert!(wrong(&east, "Parity.2009.S01E02.mkv"));
+        let west = dated(&[(
+            1,
+            &[Some("2005-03-01T00:00:00Z"), Some("2008-01-01T01:00:00Z")],
+        )]);
+        assert!(!wrong(&west, "Parity.2007.S01E02.mkv"));
+        assert!(!wrong(&west, "Parity.2008.S01E02.mkv"));
+        let inside = dated(&[(
+            1,
+            &[Some("2005-03-01T00:00:00Z"), Some("2007-12-30T15:00:00Z")],
+        )]);
+        assert!(wrong(&inside, "Parity.2008.S01E02.mkv"));
+    }
+
+    #[test]
+    fn a_later_year_contradicts_only_for_a_season_with_its_dates() {
+        let s = dated(&[
+            (1, &[Some("2005-03-01T00:00:00Z")]),
+            (2, &[Some("2006-03-01T00:00:00Z"), None]),
+            (3, &[None]),
+        ]);
+        let wrong = |n: &str| matches!(s.check(n), Check::Contradicts(_));
+        assert!(wrong("Parity.2019.S01E01.mkv"));
+        assert!(wrong("Parity.2019.S01.1080p"));
+        // Not all dated yet, not dated at all, not listed at all, or no season named.
+        for n in [
+            "Parity.2007.S02E02.mkv",
+            "Parity.2019.S03E01.mkv",
+            "Parity.2019.S04E01.mkv",
+            "Parity.2019.S01-S04.1080p",
+            "Parity (2019)",
+        ] {
+            assert!(!wrong(n), "{n}");
+        }
+        // A year before the first is another series whatever the season.
+        for n in [
+            "Parity.1963.S04E01.mkv",
+            "Parity.1963.S02E01.mkv",
+            "Parity (1963)",
+        ] {
+            assert!(wrong(n), "{n}");
+        }
     }
 }

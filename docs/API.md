@@ -54,7 +54,7 @@ checks that every route is documented.
 | `blocklisted` / `duplicate_torrent` | 409 | the release is blocklisted for the item / the torrent is already tracked |
 | `invalid_payload` / `no_download_link` | 409 | the downloaded torrent is invalid or its hash differs from the search result / no link |
 | `release_not_found` | 404 | no approved release with that ref for that target (search first; links expire after 7 days) |
-| `wrong_payload` | 409 | the downloaded torrent's own names contradict the item (another title, or another year: for a series, one it did not air in); the release is blocklisted |
+| `wrong_payload` | 409 | the downloaded torrent's own names contradict the item (another title, or another year: for a series, one before it began, or one it did not air in when the dates of the season named are known); the release is blocklisted |
 | `grab_state` | 409 | the download cannot do that in its current state |
 | `seed_criteria_unmet` | 409 | explicit data removal while the seed goal is unmet (pass `ignore_seed_criteria`) |
 | `cleanup_blocked` | 409 | data removal refused: not ours, moved, symlinked or library file changed |
