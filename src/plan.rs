@@ -867,7 +867,7 @@ async fn season_plan(
                 .queries
                 .iter()
                 .filter(|q| own.contains(&q.query))
-                .all(|q| q.status == "failed");
+                .all(search::QueryView::unanswered);
             if all_failed {
                 let u = units.get_mut(n).expect("unit");
                 u.status = UnitStatus::SearchFailed;

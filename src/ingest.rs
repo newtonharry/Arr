@@ -282,7 +282,7 @@ pub fn titles_of(s: &crate::catalog::Series) -> Titles {
         .collect()
 }
 
-fn title_in<'a>(titles: &'a Titles) -> impl Fn(u16, u16) -> Option<&'a str> {
+pub(crate) fn title_in<'a>(titles: &'a Titles) -> impl Fn(u16, u16) -> Option<&'a str> {
     move |season, n| titles.get(&(season, n)).map(String::as_str)
 }
 
@@ -1583,7 +1583,7 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
             .filter(|(_, e)| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
             .map(|(s, _)| s)
             .unwrap_or(base);
-        let parsed = release::parse(stem);
+        let parsed = release::parse_titled(stem, title_in(&item.titles));
         (parsed.quality_basis == release::QualityBasis::Parsed).then_some(parsed.quality)
     };
     let client_name = g.client_name.clone().unwrap_or_default();

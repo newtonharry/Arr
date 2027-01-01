@@ -632,7 +632,7 @@ async fn titled_episodes() -> Exec {
         ..ExecOptions::default()
     })
     .await;
-    let eps: Vec<Value> = ["Pilot", "The French Connection", "The Interview", "French", "The Sample"]
+    let eps: Vec<Value> = ["Pilot", "The French Connection", "The Interview", "French", "The Sample", "The Hidden Cam"]
         .iter()
         .enumerate()
         .map(|(i, name)| json!({ "season": 1, "number": i + 1, "name": name, "type": "regular", "airstamp": "2026-02-01T02:00:00+00:00", "runtime": 60 }))
@@ -815,6 +815,39 @@ async fn an_episode_called_the_sample_is_imported_and_scanned() {
         .await
         .unwrap();
     assert_eq!(present(), paths);
+}
+
+#[tokio::test]
+async fn a_source_in_the_episodes_own_title_is_not_the_files() {
+    let e = titled_episodes().await;
+    let name = "WAR.S01E06.The.Hidden.Cam.1080p.WEB-DL.x264-A";
+    let g = grab_and_import(
+        &e,
+        "episode:tvdb:467092:1:6",
+        "WAR 2026 S01E06",
+        name,
+        &[&format!("{name}.mkv")],
+    )
+    .await;
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+    // Found again by a library scan, it has the same quality.
+    e.state
+        .store
+        .blocking(|c| Ok(c.execute_batch("DELETE FROM file_targets; DELETE FROM files")?))
+        .unwrap();
+    arr::scan::scan(&e.state, time::OffsetDateTime::now_utc(), true)
+        .await
+        .unwrap();
+    let quality: Option<String> = e
+        .state
+        .store
+        .blocking(|c| {
+            let sql =
+                "SELECT quality FROM files WHERE present = 1 AND media_id = 'series:tvdb:467092'";
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(quality.as_deref(), Some("webdl_1080p"));
 }
 
 #[tokio::test]

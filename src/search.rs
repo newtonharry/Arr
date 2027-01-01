@@ -55,6 +55,13 @@ pub struct QueryView {
     pub empty: Option<String>,
 }
 
+impl QueryView {
+    /// Whether the indexer gave no answer at all.
+    pub fn unanswered(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "unavailable")
+    }
+}
+
 pub struct Candidate {
     pub release: ProwlarrRelease,
     pub parsed: ParsedRelease,
@@ -717,9 +724,7 @@ pub async fn fetch(
         }
     }
     if let Some((e, label)) = first_error
-        && queries
-            .iter()
-            .all(|q| matches!(q.status.as_str(), "failed" | "unavailable"))
+        && queries.iter().all(QueryView::unanswered)
     {
         return Err(e.into_api(&label));
     }

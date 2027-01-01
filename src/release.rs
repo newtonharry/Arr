@@ -336,8 +336,10 @@ fn is_release_word(t: &str) -> bool {
         AUDIO,
         r"^(?:aac|ac3|eac3|dd|ddp|ddpa|dts|dtshd|dtsx|truehd|flac|opus|atmos|mp3|pcm|lpcm)\d?$"
     );
+    re!(REVISION, r"^(?:proper|repack|rerip|v)\d$");
     STRONG_MARKERS.contains(&t)
         || RELEASE_WORDS.contains(&t)
+        || REVISION.is_match(t)
         || crate::identity::VIDEO_EXTENSIONS.contains(&t)
         || SOURCE_TOKENS.iter().any(|(tok, _)| *tok == t)
         || LANGUAGE_TOKENS.iter().any(|(tok, _)| *tok == t)
@@ -387,12 +389,21 @@ fn after_dash(toks: &[Tok], i: usize, eps: &[u16]) -> AfterDash {
             })
             .map(|w| w.text.as_str())
     };
+    let ordinary = |w: &str| !is_release_word(w);
     let title_follows = match word(i + 1) {
+        // "10-GRP", but "10-Minute Workout" could be either.
+        None if toks
+            .get(i + 1)
+            .is_some_and(|w| w.sep == "-" && ordinary(&w.text))
+            && word(i + 2).is_some_and(ordinary) =>
+        {
+            return AfterDash::Unclear;
+        }
         None => false,
-        Some(w) if !is_release_word(w) => true,
+        Some(w) if ordinary(w) => true,
         Some(w) if STRONG_MARKERS.contains(&w) || RES.is_match(w) => false,
         // "12 END 1080p", but "12 End Street" and "12 French Hens" could be either.
-        Some(_) if word(i + 2).is_some_and(|next| !is_release_word(next)) => {
+        Some(_) if word(i + 2).is_some_and(ordinary) => {
             return AfterDash::Unclear;
         }
         Some(_) => false,
@@ -1522,6 +1533,9 @@ mod tests {
             "Blu-ray 1080p",
             "MP3 x264",
             "VP9 1080p",
+            "REPACK2 1080p WEB-DL",
+            "v2 1080p",
+            "-GRP",
         ] {
             let name = format!("Show S01E01 - 12 {after}");
             assert_eq!(n(&name), eps(1, &twelve), "{name}");
@@ -1531,6 +1545,8 @@ mod tests {
             let name = format!("Show - S01E01 - 12 {after}.mkv");
             assert_eq!(n(&name), Ambiguous, "{name}");
         }
+        assert_eq!(n("Show - S01E01 - 12-Minute Workout.mkv"), Ambiguous);
+        assert_eq!(n("Show - S01E01 - 12-GRP.mkv"), eps(1, &twelve));
         assert_eq!(n("Show - S01E01 - 12 Hens.mkv"), eps(1, &[1]));
     }
 
