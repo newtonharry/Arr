@@ -141,8 +141,9 @@ while [ $# -gt 0 ]; do
 	--google-client-secret) GOOGLE_SECRET="$2"; REMOTE=1; shift ;;
 	--allow-email) ALLOW_EMAILS="$ALLOW_EMAILS${ALLOW_EMAILS:+,}$2"; REMOTE=1; shift ;;
 	-h | --help) usage; exit 0 ;;
-	# Without what follows "=": it may be a token.
-	*) echo "Unknown option: ${1%%=*} (see --help)" >&2; exit 2 ;;
+	# Without what follows "=", and nothing that isn't an option: it may be a token.
+	-*) echo "Unknown option: ${1%%=*} (see --help)" >&2; exit 2 ;;
+	*) echo "Unexpected argument; is the value of an option missing? (see --help)" >&2; exit 2 ;;
 	esac
 	shift
 done
@@ -730,8 +731,9 @@ fi
 # Tokens go to curl through private header files, never on its command line (visible in ps).
 printf 'X-Plex-Token: %s\n' "$PLEX_TOKEN" >"$tmp/plex.header"
 # The token goes to this address only: a redirect is refused, not followed (curl would send the
-# header on to the other address), also when the person's .curlrc says to follow them.
-code=$(curl -fsS --no-location --retry 3 -H @"$tmp/plex.header" -o "$tmp/sections.xml" -w '%{http_code}' "$PLEX_URL/library/sections") ||
+# header on to the other address), also when the person's .curlrc says to follow them. Nor is the
+# header shown when it says to be verbose.
+code=$(curl -fsS --no-location --no-verbose --retry 3 -H @"$tmp/plex.header" -o "$tmp/sections.xml" -w '%{http_code}' "$PLEX_URL/library/sections") ||
 	die "Plex refused the token"
 case "$code" in 3*) die "Plex at $PLEX_URL sent the request on to another address; give Plex's own address (use --plex-url)" ;; esac
 

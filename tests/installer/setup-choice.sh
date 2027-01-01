@@ -254,6 +254,8 @@ grep -q "give only Plex's address" "$out" || { cat "$out"; fail "the address was
 if unattended --yes "--plex-url=$noplex/?X-Plex-Token=ci-plex-token"; then cat "$out"; fail "--plex-url=... was accepted"; fi
 grep -qF 'Unknown option: --plex-url (see --help)' "$out" || { cat "$out"; fail "the unknown option wasn't named"; }
 ! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token in an unknown option was shown"; }
+if unattended --yes --plex-url --plex-token ci-plex-token; then cat "$out"; fail "--plex-url without an address was accepted"; fi
+! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token after an option without its value was shown"; }
 
 echo "== a Plex address that redirects: the token isn't sent on, also with \"location\" in .curlrc"
 rport=$(freeport)
@@ -261,11 +263,12 @@ python3 "$repo/tests/installer/redirplex.py" "$rport" "$(freeport)" "$w/redir.lo
 redir=$!
 i=0
 until curl -fsS -o /dev/null "http://127.0.0.1:$rport/identity" 2>/dev/null; do i=$((i + 1)); [ "$i" -lt 30 ] || fail "the redirecting stand-in didn't start"; sleep 0.2; done
-for curlrc in "" location location-trusted; do
+for curlrc in "" location location-trusted verbose; do
 	fresh
 	echo "$curlrc" >"$HOME/.curlrc"
 	if unattended --yes --plex-url "http://127.0.0.1:$rport" --plex-token ci-plex-token --port "$port"; then cat "$out"; fail "a redirecting Plex address was accepted (.curlrc: $curlrc)"; fi
 	[ ! -e "$w/redir.log" ] || { cat "$w/redir.log"; fail "the request with the token followed the redirect (.curlrc: $curlrc)"; }
+	! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token was shown (.curlrc: $curlrc)"; }
 	grep -q 'sent the request on to another address' "$out" || { cat "$out"; fail "the redirect wasn't explained (.curlrc: $curlrc)"; }
 done
 kill "$redir"; redir=""

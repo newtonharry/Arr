@@ -166,9 +166,10 @@ function Uninstall-Arr {
 		$binGone = $true
 		if (Test-Path $BinDir) {
 			if (-not $DryRun) { Start-Sleep -Milliseconds 500 }
+			$hex = '[0-9a-f]' * 8 # what Arr's own names end in, not a copy you named yourself
 			$own = @('arr-update.ps1', 'arr-update.lock', 'arr-update.failed')
 			foreach ($e in 'arr.exe', 'arr-background.exe', 'ngrok.exe') {
-				$own += @($e, "$e.new", "$e.previous", "$e.old-*", "$e.previous.old-*", "$e.failed-*")
+				$own += @($e, "$e.new", "$e.previous", "$e.old-$hex", "$e.previous.old-$hex", "$e.failed-$hex")
 			}
 			# Arr installs ngrok next to itself; in a folder shared with other programs it may be yours.
 			$others = @(Get-ChildItem -LiteralPath $BinDir -Force | Where-Object { $name = $_.Name; -not @($own | Where-Object { $name -like $_ }) })

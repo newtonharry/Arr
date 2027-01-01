@@ -50,7 +50,7 @@ try {
 	Write-Host '== folders that hold other things stay, with those things'
 	Fill-Bin; Fill-State
 	New-Item -ItemType Directory "$bin\tools", "$state\my films" | Out-Null
-	Set-Content "$bin\other.exe" 'mine'; Set-Content "$bin\tools\a.txt" 'mine'
+	Set-Content "$bin\other.exe" 'mine'; Set-Content "$bin\arr.exe.old-working" 'mine'; Set-Content "$bin\tools\a.txt" 'mine'
 	Set-Content "$state\my films\film.txt" 'mine'; Set-Content "$state\imports\imp-1\film.mkv" 'mine'
 	$mine = '.notes.tmp-old', 'oauth.sqlite-copy', 'state.sqlite.backup', 'web.sqlite.old'
 	foreach ($f in $mine) { Set-Content "$state\$f" 'mine' }
@@ -60,7 +60,7 @@ try {
 	if (-not (Test-Path "$bin\arr.exe") -or -not (Test-Path "$state\config.toml")) { Fail 'a dry run deleted something' }
 	Uninstall
 	$left = @(Get-ChildItem $bin | ForEach-Object { $_.Name } | Sort-Object) -join ', '
-	if ($left -ne 'ngrok.exe, other.exe, tools') { Fail "the shared program folder holds: $left" }
+	if ($left -ne 'arr.exe.old-working, ngrok.exe, other.exe, tools') { Fail "the shared program folder holds: $left" }
 	if (-not (Test-Path "$bin\tools\a.txt")) { Fail 'a file in a folder next to Arr was deleted' }
 	$left = @(Get-ChildItem $state | ForEach-Object { $_.Name } | Sort-Object) -join ', '
 	if ($left -ne ((@('imports', 'my films') + $mine | Sort-Object) -join ', ')) { Fail "Arr's folder holds: $left" }

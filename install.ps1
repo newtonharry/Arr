@@ -1448,7 +1448,8 @@ function Stop-Arr($background) {
 # Windows can rename a running program, just not overwrite it. The copy goes next to $dst
 # first, so a failed copy leaves $dst as it was. -Keep keeps the old file as $dst.previous.
 function Replace-File($src, $dst, [switch]$Keep) {
-	Get-ChildItem "$dst*.old-*", "$dst.failed-*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+	$hex = '[0-9a-f]' * 8 # the names made here and by the updater, not a copy you named yourself
+	Get-ChildItem "$dst*.old-$hex", "$dst.failed-$hex" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 	Copy-Item $src "$dst.new" -Force
 	if (Test-Path $dst) {
 		$old = if ($Keep) { Remove-Aside "$dst.previous"; "$dst.previous" } else { Old-Name $dst }
@@ -1802,7 +1803,7 @@ try {
 		foreach ($e in $swapped) {
 			$p = Join-Path $BinDir $e
 			# One failed copy of each is enough (this one may still be stopping, so it can't be deleted yet).
-			Get-ChildItem "$p.failed-*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+			Get-ChildItem "$p.failed-$('[0-9a-f]' * 8)" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 			if (Test-Path $p) { Move-Item $p "$p.failed-$([guid]::NewGuid().ToString('N').Substring(0, 8))" -Force }
 			Move-Item "$p.previous" $p -Force
 		}
