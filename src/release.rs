@@ -272,12 +272,17 @@ fn has_dash(sep: &str) -> bool {
 
 const MAX_RANGE: u16 = 100;
 
-/// Words that follow an episode range in a release name, besides the source, resolution and
-/// language markers. After a number, any other word is taken for an episode title.
+/// Words that follow an episode range in a release name, besides the markers `parse` reads
+/// (source, resolution, language, subtitles, 3D). After a number, any other word is taken for
+/// an episode title.
 const RELEASE_WORDS: &[&str] = &[
     "web",
-    "webhd",
-    "dvd",
+    "dl",
+    "rip",
+    "hdrip",
+    "raw",
+    "ray",
+    "bdiso",
     "bd",
     "brd",
     "blu",
@@ -294,13 +299,18 @@ const RELEASE_WORDS: &[&str] = &[
     "avc",
     "h",
     "x",
-    "multi",
-    "dual",
-    "dubbed",
-    "dub",
-    "subbed",
-    "sub",
-    "subs",
+    "vp9",
+    "vc1",
+    "mpeg2",
+    "audio",
+    "multisub",
+    "multisubs",
+    "softsub",
+    "softsubs",
+    "half",
+    "end",
+    "fin",
+    "final",
     "complete",
     "of",
     "batch",
@@ -324,12 +334,17 @@ const RELEASE_WORDS: &[&str] = &[
 fn is_release_word(t: &str) -> bool {
     re!(
         AUDIO,
-        r"^(?:aac|ac3|eac3|dd|ddp|ddpa|dts|dtshd|truehd|flac|opus|atmos)\d?$"
+        r"^(?:aac|ac3|eac3|dd|ddp|ddpa|dts|dtshd|dtsx|truehd|flac|opus|atmos|mp3|pcm|lpcm)\d?$"
     );
     STRONG_MARKERS.contains(&t)
         || RELEASE_WORDS.contains(&t)
         || crate::identity::VIDEO_EXTENSIONS.contains(&t)
+        || SOURCE_TOKENS.iter().any(|(tok, _)| *tok == t)
         || LANGUAGE_TOKENS.iter().any(|(tok, _)| *tok == t)
+        || [MULTI_TOKENS, DUB_TOKENS, SUBTITLE_TOKENS, THREE_D_TOKENS]
+            .iter()
+            .any(|tokens| tokens.contains(&t))
+        || is_hardcoded_sub_token(t)
         || RES.is_match(t)
         || DIMENSIONS.is_match(t)
         || YEAR.is_match(t)
@@ -362,12 +377,26 @@ fn after_dash(toks: &[Tok], i: usize, eps: &[u16]) -> AfterDash {
         return AfterDash::RangeEnd;
     }
     let next_in_line = n == last.saturating_add(1);
-    let title_follows = toks.get(i + 1).is_some_and(|w| {
-        !has_dash(&w.sep)
-            && !w.sep.contains(['(', '[', '{'])
-            && w.text.chars().any(char::is_alphabetic)
-            && !is_release_word(&w.text)
-    });
+    // A word that goes on from the one before it: no group, bracketed note or number.
+    let word = |j: usize| {
+        toks.get(j)
+            .filter(|w| {
+                !has_dash(&w.sep)
+                    && !w.sep.contains(['(', '[', '{'])
+                    && w.text.chars().any(char::is_alphabetic)
+            })
+            .map(|w| w.text.as_str())
+    };
+    let title_follows = match word(i + 1) {
+        None => false,
+        Some(w) if !is_release_word(w) => true,
+        Some(w) if STRONG_MARKERS.contains(&w) || RES.is_match(w) => false,
+        // "12 END 1080p", but "12 End Street" and "12 French Hens" could be either.
+        Some(_) if word(i + 2).is_some_and(|next| !is_release_word(next)) => {
+            return AfterDash::Unclear;
+        }
+        Some(_) => false,
+    };
     match (title_follows, next_in_line) {
         // "S01E09 - 10 The End" could be either.
         (true, true) => AfterDash::Unclear,
@@ -668,6 +697,55 @@ enum Source {
     Regional,
 }
 
+const SOURCE_TOKENS: &[(&str, Source)] = &[
+    ("bluray", Source::Bluray),
+    ("bdrip", Source::Bluray),
+    ("brrip", Source::Bluray),
+    ("bdremux", Source::Bluray),
+    ("uhdbluray", Source::Bluray),
+    ("webdl", Source::Webdl),
+    ("webhd", Source::Webdl),
+    ("webrip", Source::Webrip),
+    ("webhdrip", Source::Webrip),
+    ("hdtv", Source::Tv),
+    ("pdtv", Source::Tv),
+    ("sdtv", Source::Tv),
+    ("dsr", Source::Tv),
+    ("dsrip", Source::Tv),
+    ("tvrip", Source::Tv),
+    ("hdtvrip", Source::Tv),
+    ("satrip", Source::Tv),
+    ("dvdr", Source::Dvdr),
+    ("dvd9", Source::Dvdr),
+    ("dvd5", Source::Dvdr),
+    ("dvdrip", Source::Dvd),
+    ("dvd", Source::Dvd),
+    ("cam", Source::Cam),
+    ("camrip", Source::Cam),
+    ("hdcam", Source::Cam),
+    ("hqcam", Source::Cam),
+    ("ts", Source::Telesync),
+    ("telesync", Source::Telesync),
+    ("hdts", Source::Telesync),
+    ("tsrip", Source::Telesync),
+    ("hdtsrip", Source::Telesync),
+    ("pdvd", Source::Telesync),
+    ("tc", Source::Telecine),
+    ("telecine", Source::Telecine),
+    ("hdtc", Source::Telecine),
+    ("workprint", Source::Workprint),
+    ("wp", Source::Workprint),
+    ("dvdscr", Source::Screener),
+    ("dvdscreener", Source::Screener),
+    ("screener", Source::Screener),
+    ("scr", Source::Screener),
+    ("bdscr", Source::Screener),
+    ("webscr", Source::Screener),
+    ("r5", Source::Regional),
+    ("r6", Source::Regional),
+    ("regional", Source::Regional),
+];
+
 fn quality(post: &[Tok]) -> (Quality, QualityBasis) {
     use Quality::*;
     let has = |t: &str| post.iter().any(|x| x.text == t);
@@ -703,52 +781,25 @@ fn quality(post: &[Tok]) -> (Quality, QualityBasis) {
             sources.push(s);
         }
     };
-    if any(&["bluray", "bdrip", "brrip", "bdremux", "uhdbluray"]) || adjacent(post, "blu", "ray") {
+    for (token, source) in SOURCE_TOKENS {
+        if has(token) {
+            add(*source);
+        }
+    }
+    if adjacent(post, "blu", "ray") {
         add(Source::Bluray);
     }
-    if any(&["webdl", "webhd"]) || adjacent(post, "web", "dl") {
-        add(Source::Webdl);
-    }
-    if any(&["webrip", "webhdrip"]) || adjacent(post, "web", "rip") {
+    if adjacent(post, "web", "rip") {
         add(Source::Webrip);
     }
-    if has("web") && !adjacent(post, "web", "dl") && !adjacent(post, "web", "rip") {
+    if adjacent(post, "web", "dl") || (has("web") && !adjacent(post, "web", "rip")) {
         add(Source::Webdl);
     }
-    if any(&[
-        "hdtv", "pdtv", "sdtv", "dsr", "dsrip", "tvrip", "hdtvrip", "satrip",
-    ]) {
-        add(Source::Tv);
-    }
-    if any(&["dvdr", "dvd9", "dvd5"]) || adjacent(post, "dvd", "r") {
+    if adjacent(post, "dvd", "r") {
         add(Source::Dvdr);
-    } else if any(&["dvdrip", "dvd"]) {
-        add(Source::Dvd);
     }
-    if any(&["cam", "camrip", "hdcam", "hqcam"]) {
-        add(Source::Cam);
-    }
-    if any(&["ts", "telesync", "hdts", "tsrip", "hdtsrip", "pdvd"]) {
-        add(Source::Telesync);
-    }
-    if any(&["tc", "telecine", "hdtc"]) {
-        add(Source::Telecine);
-    }
-    if any(&["workprint", "wp"]) {
-        add(Source::Workprint);
-    }
-    if any(&[
-        "dvdscr",
-        "dvdscreener",
-        "screener",
-        "scr",
-        "bdscr",
-        "webscr",
-    ]) {
-        add(Source::Screener);
-    }
-    if any(&["r5", "r6", "regional"]) {
-        add(Source::Regional);
+    if sources.contains(&Source::Dvdr) {
+        sources.retain(|s| *s != Source::Dvd);
     }
     let remux = any(&["remux", "bdremux"]);
 
@@ -806,6 +857,11 @@ fn quality(post: &[Tok]) -> (Quality, QualityBasis) {
         _ => (Unknown, QualityBasis::Unknown),
     }
 }
+
+const MULTI_TOKENS: &[&str] = &["multi", "multilang", "multilanguage", "nordic", "dual"];
+const DUB_TOKENS: &[&str] = &["dubbed", "dub"];
+const SUBTITLE_TOKENS: &[&str] = &["sub", "subs", "subbed", "subtitle", "subtitles", "srt"];
+const THREE_D_TOKENS: &[&str] = &["3d", "hsbs", "sbs", "hou", "htab"];
 
 const LANGUAGE_TOKENS: &[(&str, &str)] = &[
     ("english", "english"),
@@ -979,12 +1035,9 @@ pub fn parse_episode(raw_title: &str, titles: &[&str]) -> ParsedRelease {
     let mut languages: Vec<&'static str> = Vec::new();
     for (i, t) in post.iter().enumerate() {
         // "ENG SUBS" names a subtitle language, not the audio.
-        let subtitle = post.get(i + 1).is_some_and(|n| {
-            matches!(
-                n.text.as_str(),
-                "sub" | "subs" | "subbed" | "subtitle" | "subtitles" | "srt"
-            )
-        });
+        let subtitle = post
+            .get(i + 1)
+            .is_some_and(|n| SUBTITLE_TOKENS.contains(&n.text.as_str()));
         if let Some((_, lang)) = LANGUAGE_TOKENS.iter().find(|(tok, _)| *tok == t.text)
             && !subtitle
             && !languages.contains(lang)
@@ -992,18 +1045,10 @@ pub fn parse_episode(raw_title: &str, titles: &[&str]) -> ParsedRelease {
             languages.push(lang);
         }
     }
-    let multi_language = post.iter().any(|t| {
-        matches!(
-            t.text.as_str(),
-            "multi" | "multilang" | "multilanguage" | "nordic" | "dual"
-        )
-    });
-    let dubbed = post
-        .iter()
-        .any(|t| matches!(t.text.as_str(), "dubbed" | "dub"));
-    let three_d = post
-        .iter()
-        .any(|t| matches!(t.text.as_str(), "3d" | "hsbs" | "sbs" | "hou" | "htab"));
+    let any = |tokens: &[&str]| post.iter().any(|t| tokens.contains(&t.text.as_str()));
+    let multi_language = any(MULTI_TOKENS);
+    let dubbed = any(DUB_TOKENS);
+    let three_d = any(THREE_D_TOKENS);
     let hardcoded_subs = post.iter().any(|t| is_hardcoded_sub_token(&t.text));
 
     let mut extra_markers: Vec<String> = toks
@@ -1432,5 +1477,62 @@ mod tests {
         ] {
             assert_eq!(parse(name).quality, want, "{name}");
         }
+    }
+
+    #[test]
+    fn a_pack_ending_or_a_marker_after_a_range_is_not_an_episode_title() {
+        let twelve: Vec<u16> = (1..=12).collect();
+        for after in [
+            "END 1080p",
+            "END",
+            "FiN 1080p WEB",
+            "Final 1080p",
+            "Complete 1080p",
+            "of 12 1080p",
+            "MULTILANG 1080p",
+            "MULTiLANGUAGE 1080p",
+            "NORDiC 1080p",
+            "DUAL AUDIO 1080p",
+            "VOSTFR 1080p",
+            "KORSUB 1080p",
+            "HC 1080p",
+            "MultiSubs 1080p",
+            "3D HSBS 1080p",
+            "HDRip x264",
+            "SATRip",
+            "DVDR",
+            "WEBSCR",
+            "Blu-ray 1080p",
+            "MP3 x264",
+            "VP9 1080p",
+        ] {
+            let name = format!("Show S01E01 - 12 {after}");
+            assert_eq!(n(&name), eps(1, &twelve), "{name}");
+        }
+        // The same words can start a title: refused rather than guessed.
+        for after in ["End Street", "French Hens 1080p", "Final Girls"] {
+            let name = format!("Show - S01E01 - 12 {after}.mkv");
+            assert_eq!(n(&name), Ambiguous, "{name}");
+        }
+        assert_eq!(n("Show - S01E01 - 12 Hens.mkv"), eps(1, &[1]));
+    }
+
+    #[test]
+    fn an_episode_title_that_is_only_a_marker_stays_a_marker() {
+        let p = parse_episode("Show.S01E02.3D.1080p.BluRay.x264", &["3D"]);
+        assert!(p.three_d);
+        let p = parse_episode("Show.S01E02.HC.1080p.WEB-DL.x264", &["HC"]);
+        assert!(p.hardcoded_subs);
+        let p = parse_episode("Show.S01E02.KORSUB.1080p.WEB-DL.x264", &["Korsub"]);
+        assert!(p.hardcoded_subs);
+        let p = parse_episode("Show.S01E02.MULTiLANG.1080p.WEB-DL.x264", &["Multilang"]);
+        assert!(p.multi_language);
+        let p = parse_episode("Show.S01E02.SCREENER.720p.x264", &["Screener"]);
+        assert_eq!(p.quality, Quality::Dvdscr);
+        let p = parse_episode("Show.S01E02.Blu-Ray.1080p.x264", &["Blu Ray"]);
+        assert_eq!(p.quality, Quality::Bluray1080);
+        // With any other word it is the title.
+        let p = parse_episode("Show.S01E02.Life.in.3D.1080p.WEB-DL.x264", &["Life in 3D"]);
+        assert!(!p.three_d);
     }
 }
