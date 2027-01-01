@@ -316,7 +316,8 @@ For each completed grab, and only from its own torrent:
    `import_blocked`.
 1. Map the reported save path into `local_path`.
 2. Select video files with plain relative names. Skip extras and sample folders, sample
-   names, unwanted and incomplete files, and containers ffprobe cannot read.
+   names, unwanted and incomplete files, and containers ffprobe cannot read. For a movie, also
+   skip a video under 1% of the largest one's size (a release group's intro clip).
 3. Map each file to the grab's exact targets. Multi-episode files own all of their
    episodes; two files claiming one episode block the import. The torrent, folder and file
    names must not contradict the item. A contradiction fails the grab (`wrong_payload`):
@@ -883,6 +884,6 @@ stored history older than yesterday.
 - Cardigann definitions other than `thepiratebay` (keep them behind a Torznab endpoint);
 - OAuth for remote MCP (static bearer token only);
 - specials;
-- multi-file movie imports (more than one non-sample video blocks the import);
+- multi-file movie imports (more than one video that is not a sample or an intro clip blocks the import);
 - partial replacement of multi-episode files (fail closed).
 
