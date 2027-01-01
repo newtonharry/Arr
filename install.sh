@@ -1582,6 +1582,8 @@ Wants=network-online.target
 ExecStart=$(sd_exe "$ARR") serve --config $(sd "$CONFIG")
 Restart=on-failure
 RestartSec=5
+# Stopping, Arr finishes what it is doing first (up to two minutes); systemd's own limit is 90 s.
+TimeoutStopSec=150
 UMask=0002
 "
 	tunnel="[Unit]

@@ -81,9 +81,11 @@ grep -qx 'Unit=arr-update.service' "$unit" || fail "the path unit starts the wro
 grep -qx 'WantedBy=paths.target' "$unit" || fail "the path unit isn't wanted by paths.target"
 grep -q 'systemctl --user enable --now arr-update.path' "$calls" || { cat "$calls"; fail "the path unit wasn't enabled"; }
 grep -q 'systemctl --user enable --now arr-update.timer' "$calls" || fail "the timer wasn't enabled"
+# Stopping, a busy Arr may take two minutes; systemd would kill it after 90 s.
+grep -qx 'TimeoutStopSec=150' "$units/arr.service" || fail "systemd doesn't give Arr time to stop"
 grep -q 'arr-update-trigger' "$bin/arr-update" || fail "the updater doesn't know the request file"
 if command -v systemd-analyze >/dev/null 2>&1; then
-	systemd-analyze verify --user "$unit" "$units/arr-update.service" 2>"$w/verify" || { cat "$w/verify"; fail "systemd finds a problem with the path unit"; }
+	systemd-analyze verify --user "$unit" "$units/arr-update.service" "$units/arr.service" 2>"$w/verify" || { cat "$w/verify"; fail "systemd finds a problem with the path unit"; }
 fi
 
 run_updater() { # run_updater RELEASES_URL
