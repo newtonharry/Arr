@@ -7,6 +7,8 @@ mod common;
 use arr::api;
 use common::*;
 use serde_json::{Value, json};
+use std::time::Duration;
+use time::OffsetDateTime;
 
 /// A server whose indexer and requests may be held for as long as a test needs.
 async fn patient() -> Exec {
@@ -130,4 +132,46 @@ async fn dates_at_the_end_of_time_are_answered() {
         "{v}"
     );
     get(&e, "/api/v1/wanted").await;
+}
+
+// ------------------------------------------------------------------ ending requests
+
+#[tokio::test]
+async fn stopping_or_removing_ends_a_request_behind_hundreds_of_others() {
+    let e = patient().await;
+    let now = OffsetDateTime::now_utc();
+    let day = Duration::from_secs(86_400);
+    e.state
+        .store
+        .blocking(|c| {
+            let tx = c.transaction()?;
+            let remember = |id: u32, wait| {
+                let m = format!("movie:tmdb:{id}").parse().unwrap();
+                arr::worker::remember_request(&tx, m, m, "nothing found", now, wait, 9 * day)
+            };
+            for other in 100_000..100_600 {
+                remember(other, day / 24)?;
+            }
+            remember(603, day)?;
+            remember(194, day)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    for (path, id) in [("stop", "movie:tmdb:603"), ("remove", "movie:tmdb:194")] {
+        let (s, v) = post(&e, &format!("/api/v1/{path}"), json!({ "media_id": id })).await;
+        assert_eq!(s, 200, "{v}");
+        let state: String = e
+            .state
+            .store
+            .blocking(|c| {
+                Ok(
+                    c.query_row("SELECT state FROM requests WHERE target = ?1", [id], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(state, "cancelled", "{path}");
+    }
 }

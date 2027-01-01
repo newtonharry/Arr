@@ -1094,6 +1094,25 @@ pub fn settle_request(
     Ok(())
 }
 
+/// Ends every active request for something `ended` accepts.
+pub fn cancel_requests(
+    c: &Connection,
+    ended: impl Fn(MediaId) -> bool,
+    why: &str,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let mut stmt = c.prepare("SELECT target FROM requests WHERE state = 'active'")?;
+    let targets: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for t in targets.iter().filter_map(|t| t.parse().ok()) {
+        if ended(t) {
+            settle_request(c, t, "cancelled", why, now)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn list_requests(c: &Connection, active_only: bool) -> Result<Vec<Value>> {
     let mut stmt = c.prepare(
         "SELECT target, media_id, state, created_at, updated_at, attempts, next_attempt_at, last_result, expires_at FROM requests WHERE (?1 = 0 OR state = 'active') ORDER BY next_attempt_at LIMIT 500",

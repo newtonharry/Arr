@@ -709,14 +709,7 @@ pub(super) async fn stop_scope(st: &Arc<AppState>, media_id: &str, cancel: bool)
         // A request that was still retrying is over too.
         st.store
             .with(move |c| {
-                for r in worker::list_requests(c, true)? {
-                    if let Some(t) = r["target"].as_str().and_then(|t| t.parse::<MediaId>().ok())
-                        && within(scope, t)
-                    {
-                        worker::settle_request(c, t, "cancelled", "stopped by a person", now)?;
-                    }
-                }
-                Ok(())
+                worker::cancel_requests(c, |t| within(scope, t), "stopped by a person", now)
             })
             .await
             .map_err(internal("requests"))?;
@@ -806,16 +799,7 @@ pub(super) async fn remove_title(st: &Arc<AppState>, media_id: &str, cancel: boo
         ));
     }
     st.store
-        .with(move |c| {
-            for r in worker::list_requests(c, true)? {
-                if let Some(t) = r["target"].as_str().and_then(|t| t.parse::<MediaId>().ok())
-                    && mine(t)
-                {
-                    worker::settle_request(c, t, "cancelled", "removed by a person", now)?;
-                }
-            }
-            Ok(())
-        })
+        .with(move |c| worker::cancel_requests(c, mine, "removed by a person", now))
         .await
         .map_err(internal("requests"))?;
     let (mut cancelled, mut finishing) = (0, 0);
