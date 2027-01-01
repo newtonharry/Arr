@@ -675,11 +675,11 @@ fn quality(post: &[Tok]) -> (Quality, QualityBasis) {
         if DIMENSIONS.is_match(&t.text) {
             return t.text.split('x').nth(1).and_then(num::<u16>);
         }
-        match t.text.as_str() {
-            "4k" | "uhd" => Some(2160),
-            _ => None,
-        }
+        None
     });
+    // "UHD" and "4K" also name the disc a smaller encode was made from, so a stated
+    // resolution wins over them.
+    let res = res.or_else(|| any(&["4k", "uhd"]).then_some(2160));
     let res = res.map(|r| match r {
         540 | 360 => 480,
         r => r,
@@ -1369,5 +1369,20 @@ mod tests {
             eps(1, &[264]),
             "a real episode number"
         );
+    }
+
+    #[test]
+    fn a_stated_resolution_beats_uhd() {
+        use Quality::*;
+        for (name, want) in [
+            ("Movie.2020.UHD.BluRay.1080p.x265", Bluray1080),
+            ("Movie.2020.4K.Remastered.1080p.BluRay", Bluray1080),
+            ("Movie.2020.UHD.BluRay.720p", Bluray720),
+            ("Movie.2020.UHD.BluRay.2160p.REMUX", Remux2160),
+            ("Movie.2020.UHD.BluRay.REMUX.HEVC", Remux2160),
+            ("Movie.2020.4K.WEB-DL", Webdl2160),
+        ] {
+            assert_eq!(parse(name).quality, want, "{name}");
+        }
     }
 }
