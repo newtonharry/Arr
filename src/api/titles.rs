@@ -812,23 +812,32 @@ pub(super) async fn remove_title(st: &Arc<AppState>, media_id: &str, cancel: boo
         .with(move |c| worker::cancel_requests(c, mine, "removed by a person", now))
         .await
         .map_err(internal("requests"))?;
-    let (mut cancelled, mut finishing) = (0, 0);
-    if cancel {
-        let pid = id.to_string();
-        let grabs = st
-            .store
-            .with(move |c| downloads::select(c, "media_id = ?1 AND active = 1", &[&pid]))
-            .await
-            .map_err(internal("downloads"))?;
-        (cancelled, finishing) = cancel_unfinished(st, grabs, mine).await?;
-    }
-    if finishing > 0 {
-        return Err(ApiError::conflict(
-            ErrorCode::ActiveDownloads,
-            "A download is nearly done and is being added to Plex. Try again in a minute.",
-        ));
-    }
-    let resp = super::library_remove(State(st.clone()), Ok(Path(id.to_string()))).await?;
+    let mut cancelled = 0;
+    let mut tries = 0;
+    let resp = loop {
+        if cancel {
+            let pid = id.to_string();
+            let grabs = st
+                .store
+                .with(move |c| downloads::select(c, "media_id = ?1 AND active = 1", &[&pid]))
+                .await
+                .map_err(internal("downloads"))?;
+            let (n, finishing) = cancel_unfinished(st, grabs, mine).await?;
+            cancelled += n;
+            if finishing > 0 {
+                return Err(ApiError::conflict(
+                    ErrorCode::ActiveDownloads,
+                    "A download is nearly done and is being added to Plex. Try again in a minute.",
+                ));
+            }
+        }
+        tries += 1;
+        match super::library_remove(State(st.clone()), Ok(Path(id.to_string()))).await {
+            // A search that was running queued a download since: that one goes too.
+            Err(e) if cancel && tries < 3 && e.code == ErrorCode::ActiveDownloads => {}
+            r => break r?,
+        }
+    };
     let _ = axum::body::to_bytes(resp.into_body(), 64 * 1024).await;
     // (a search that ended before the title left may have registered a retry)
     st.store

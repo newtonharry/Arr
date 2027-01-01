@@ -786,9 +786,15 @@ impl Store {
             if !plan.state.is_active() {
                 return Ok(Some(Err(plan.state)));
             }
+            // (until an execution is recorded its plan is a shadow plan: then a download of it
+            // that is over already counts too)
+            let executing = matches!(
+                plan.state,
+                PlanState::ShadowPlanned | PlanState::ShadowPartial
+            );
             let queued = tx
-                .prepare("SELECT 1 FROM grabs WHERE plan_id = ?1 AND active = 1")?
-                .exists([&id])?;
+                .prepare("SELECT 1 FROM grabs WHERE plan_id = ?1 AND (active = 1 OR ?2)")?
+                .exists(params![id, executing])?;
             if queued {
                 return Ok(Some(Err(PlanState::DownloadQueued)));
             }

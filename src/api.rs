@@ -361,7 +361,7 @@ impl AppState {
     }
 
     /// The lock serialising library mutations.
-    pub(crate) fn library_lock(&self) -> &tokio::sync::Mutex<()> {
+    pub fn library_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.library_lock
     }
 

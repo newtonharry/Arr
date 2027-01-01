@@ -491,6 +491,48 @@ async fn a_plan_ended_during_the_search_for_a_replacement_is_not_replaced() {
 }
 
 #[tokio::test]
+async fn a_download_queued_while_its_title_is_removed_goes_too() {
+    let e = patient().await;
+    matrix(&e);
+    e.add("movie:tmdb:603").await;
+    let id = shadow_plan(&e, "movie:tmdb:603").await;
+    // The remove has found nothing to cancel, and waits to take the title out of the library.
+    let held = e.state.library_lock().lock().await;
+    let movie = json!({ "media_id": "movie:tmdb:603" });
+    let run = tokio::spawn(e.post("/api/v1/remove").json(&movie).send());
+    wait_for("the remove", || e.state.running.receiver_count() > 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (s, v) = post(&e, &format!("/api/v1/plans/{id}/execute"), Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    drop(held);
+    let r = run.await.unwrap().unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let queue = get(&e, "/api/v1/queue?all=true").await;
+    assert_eq!(queue["items"][0]["state"], "cancelled", "{queue}");
+    assert!(e.state.index().movie(603).is_none_or(|m| !m.monitored));
+}
+
+#[tokio::test]
+async fn a_plan_whose_first_download_is_over_already_cannot_be_cancelled_while_it_runs() {
+    let e = patient_for_two().await;
+    two_episodes(&e);
+    e.add("season:tvdb:999005:2").await;
+    let id = shadow_plan(&e, "season:tvdb:999005:2").await;
+    let gate = hold_downloads(&e);
+    gate.notify_one();
+    let run = tokio::spawn(e.post(&format!("/api/v1/plans/{id}/execute")).send());
+    wait_for("the second fetch", || fetched(&e) == 2).await;
+    let over = "UPDATE grabs SET state = 'imported', active = 0";
+    let n = e.state.store.blocking(|c| Ok(c.execute(over, [])?));
+    assert_eq!(n.unwrap(), 1);
+    let (s, v) = post(&e, &format!("/api/v1/plans/{id}/cancel"), Value::Null).await;
+    assert_eq!(s, 409, "{v}");
+    gate.notify_one();
+    let v: Value = run.await.unwrap().unwrap().json().await.unwrap();
+    assert_ne!(v["plan"]["state"], "cancelled", "{v}");
+}
+
+#[tokio::test]
 async fn a_wrong_download_is_asked_for_again_when_the_search_for_another_fails() {
     let e = patient().await;
     wrong_matrix_first(&e);
