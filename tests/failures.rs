@@ -839,3 +839,43 @@ async fn a_slow_pass_still_gives_a_late_add_its_full_grace_period() {
         "the late torrent is removed once the client lists it"
     );
 }
+
+#[tokio::test]
+async fn a_client_error_that_went_away_does_not_count_against_a_later_one() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (id, hash) = downloading_episode(&e, 2, "BLIP").await;
+    let t0 = OffsetDateTime::now_utc();
+    let min = |m: u64| t0 + Duration::from_secs(m * 60);
+    e.set_state(&hash, "error", 0.2);
+    e.tick_at(min(0)).await;
+    assert!(e.grab_row(&id).problem_since.is_some());
+    // The error clears, but nothing arrives for a while (no peers): no trouble of the client's.
+    e.set_state(&hash, "stalledDL", 0.2);
+    e.tick_at(min(1)).await;
+    e.tick_at(min(40)).await;
+    let g = e.grab_row(&id);
+    assert_eq!(
+        (g.state.as_str(), g.problem_since),
+        ("downloading", None),
+        "{:?}",
+        g.last_error
+    );
+    // A later error starts its own half hour.
+    e.set_state(&hash, "error", 0.2);
+    e.tick_at(min(41)).await;
+    assert_eq!(e.grab_row(&id).state, "downloading");
+    // Time in which the client did not answer is not part of it.
+    e.fake.lock().unwrap().down = true;
+    e.tick_at(min(42)).await;
+    e.fake.lock().unwrap().down = false;
+    e.tick_at(min(100)).await;
+    assert_eq!(e.grab_row(&id).state, "downloading");
+    e.tick_at(min(131)).await;
+    let g = e.grab_row(&id);
+    assert_eq!(
+        (g.state.as_str(), g.failure.as_deref()),
+        ("failed", Some("client_error"))
+    );
+}
+
+}

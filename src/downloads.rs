@@ -2588,14 +2588,20 @@ pub async fn poll(
         }
         // Progress since the previous poll (the first observation has no baseline).
         let progressed = g.last_progress.is_some_and(|p| t.progress > p + 1e-9);
-        let mut stalled_since = g.stalled_since.clone();
-        if !unobserved.is_zero() {
-            stalled_since = stalled_since
+        // (time without an answer counts neither as no progress nor as a lasting problem)
+        let observed = |since: &Option<String>| {
+            if unobserved.is_zero() {
+                return since.clone();
+            }
+            since
                 .as_deref()
                 .and_then(parse_ts)
-                .map(|t| ts((t + unobserved).min(now)));
-        }
-        let mut problem_since = g.problem_since.clone();
+                .map(|t| ts((t + unobserved).min(now)))
+        };
+        let mut stalled_since = observed(&g.stalled_since);
+        // (a problem that went away starts from zero the next time)
+        let mut problem_since = observed(&g.problem_since)
+            .filter(|_| matches!(state, ClientState::Error | ClientState::MissingFiles));
         match state {
             // No progress while downloading, whatever the label: connected peers that deliver
             // no data (or none that completes a piece) are not progress. Pause, queueing,
@@ -2608,10 +2614,7 @@ pub async fn poll(
             ClientState::Error | ClientState::MissingFiles => {
                 problem_since.get_or_insert_with(|| ts(now));
             }
-            _ => {
-                stalled_since = None;
-                problem_since = None;
-            }
+            _ => stalled_since = None,
         }
         if progressed {
             stalled_since = None;
