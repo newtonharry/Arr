@@ -818,24 +818,29 @@ async fn season_plan(
         .iter()
         .map(|n| Scope::Episode(s.season, *n))
         .collect();
+    let mut out_of_time = false;
     let episode_run = if scopes.is_empty() {
         None
     } else {
-        let run = tokio::time::timeout_at(
-            inputs.episode_deadline,
-            search::run(&inputs.search, target, profile, &scopes, season_scope),
+        let budget = inputs
+            .episode_deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        let run = search::run_within(
+            &inputs.search,
+            target,
+            profile,
+            &scopes,
+            season_scope,
+            Some(budget),
         )
-        .await
-        .unwrap_or_else(|_| {
-            Err(ApiError::new(
-                axum::http::StatusCode::GATEWAY_TIMEOUT,
-                ErrorCode::UpstreamTimeout,
-                "plan time budget exhausted before the episode searches finished",
-            ))
-        });
+        .await;
+        out_of_time = tokio::time::Instant::now() >= inputs.episode_deadline;
         match run {
             Ok(run) => Some(run),
-            Err(e) if is_upstream(e.code) => {
+            Err(mut e) if is_upstream(e.code) => {
+                if out_of_time {
+                    e.message = OUT_OF_TIME.into();
+                }
                 for n in to_query.iter().filter(|n| wanted_set.contains(n)) {
                     let u = units.get_mut(n).expect("unit");
                     u.status = UnitStatus::SearchFailed;
@@ -866,7 +871,11 @@ async fn season_plan(
             if all_failed {
                 let u = units.get_mut(n).expect("unit");
                 u.status = UnitStatus::SearchFailed;
-                u.reason = "episode query failed".into();
+                u.reason = if out_of_time {
+                    format!("episode search failed: {OUT_OF_TIME}")
+                } else {
+                    "episode query failed".into()
+                };
             }
         }
     }
@@ -959,7 +968,11 @@ async fn season_plan(
     if !failed.is_empty() && !plan.blockers.iter().any(|b| b.code == "search_failed") {
         plan.blockers.push(blocker(
             "search_failed",
-            format!("episode queries failed for {failed:?}"),
+            if out_of_time {
+                format!("{OUT_OF_TIME}: no answer for {failed:?}")
+            } else {
+                format!("episode queries failed for {failed:?}")
+            },
         ));
     }
     let skipped = with_status(UnitStatus::NotSearched);
@@ -1077,6 +1090,8 @@ fn pick<'a>(
         }
     }
 }
+
+const OUT_OF_TIME: &str = "plan time budget exhausted before the episode searches finished";
 
 fn is_upstream(code: ErrorCode) -> bool {
     matches!(

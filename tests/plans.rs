@@ -764,7 +764,7 @@ async fn episode_search_budget_records_a_partial_plan() {
                 .push((q.into(), std::time::Duration::from_millis(1900)));
         }
     }
-    // request deadline 4 s -> episode budget 3 s; three 1.9 s queries at concurrency 2 exceed it.
+    // request deadline 4 s -> episode budget 3 s; three 1.9 s queries, one at a time, exceed it.
     let base = app.base.clone();
     let resp = reqwest::Client::new()
         .post(format!("{base}/api/v1/plans"))
@@ -792,10 +792,11 @@ async fn episode_search_budget_records_a_partial_plan() {
             "owned",
             "planned",
             "owned",
-            "search_failed",
+            "planned",
             "search_failed",
             "search_failed"
-        ]
+        ],
+        "the episode search that answered in time counts"
     );
     assert!(
         plan["blockers"][0]["message"]

@@ -741,6 +741,18 @@ pub async fn run(
     query_scopes: &[Scope],
     eval_scope: Scope,
 ) -> Result<SearchRun, ApiError> {
+    run_within(inputs, target, profile, query_scopes, eval_scope, None).await
+}
+
+/// `run`, giving up the requests still unanswered when `budget` runs out (see [`fetch`]).
+pub async fn run_within(
+    inputs: &SearchInputs<'_>,
+    target: &Target,
+    profile: (Option<&Profile>, Option<String>),
+    query_scopes: &[Scope],
+    eval_scope: Scope,
+    budget: Option<std::time::Duration>,
+) -> Result<SearchRun, ApiError> {
     let media = target.media();
     let mut texts: Vec<String> = vec![];
     for scope in query_scopes {
@@ -758,7 +770,7 @@ pub async fn run(
         inputs.automatic,
         inputs.refresh,
         &texts,
-        None,
+        budget,
     )
     .await?;
     let backend = inputs
