@@ -1986,14 +1986,18 @@ EOF
 		# there is one.
 		mkdir -p "$STATE_DIR/update-queue"
 		# At boot the hourly job is a daemon too: it runs as you, so it needs no password to
-		# run, and it still runs when nobody is logged in. Otherwise it is a login item.
+		# run, and it still runs when nobody is logged in. Otherwise it is a login item. One
+		# from an older version is brought up to date like Arr's own (that takes an administrator).
 		upd_d=$(mac_plist "$L_UPD" 1 "$upd_args" "$upd_keys")
 		mac_plist "$L_UPD" 0 "$upd_args" "$upd_keys" >"$tmp/upd.a.plist"
-		if [ "$BOOT_NOW" = 1 ] && [ -f "$udplist" ]; then
-			# Already a daemon; it stays (changing it would take an administrator).
+		if [ "$BOOT_NOW" = 1 ] && printf '%s\n' "$upd_d" | cmp -s - "$udplist" 2>/dev/null; then
 			agent_remove "$L_UPD"
 		elif [ "$BOOT_NOW" = 1 ] && [ "$ELEV_OK" = 1 ] && mac_sudo && { el_start; el_add "$L_UPD" "$upd_d"; elevate; }; then
 			agent_remove "$L_UPD"
+		elif [ "$BOOT_NOW" = 1 ] && [ -f "$udplist" ]; then
+			# The older daemon stays: it still runs the updater every hour.
+			agent_remove "$L_UPD"
+			say "Note: the hourly update job was set up by an older version, so the web app may not offer \"Update now\"; run this again at a terminal to bring it up to date (it needs an administrator)."
 		else
 			[ "$BOOT_NOW" != 1 ] ||
 				say "Note: automatic updates run while you're logged in; to run them at boot too, run this again at a terminal (it needs an administrator)."

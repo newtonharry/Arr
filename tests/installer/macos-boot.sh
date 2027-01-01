@@ -306,6 +306,25 @@ retry 30 healthy || fail "Arr was left stopped by the rollback"
 new=$(arr_pid)
 [ -n "$new" ] && [ "$new" != "$old" ] || fail "the updater never restarted Arr"
 
+echo "== an update daemon from before \"Update now\": kept without an administrator, renewed with one"
+upd="$daemons/io.github.newtonharry.arr-update.plist"
+sed -i '/QueueDirectories/d' "$upd"
+cksum "$upd" >"$w/sum"
+: >"$calls"
+install_sh --yes --auto-update >"$w/out" 2>&1 || { cat "$w/out"; fail "an unattended re-run with an older update daemon failed"; }
+[ "$(sudo_calls)" = 0 ] || { cat "$calls"; fail "an unattended re-run called sudo"; }
+cksum "$upd" | cmp -s - "$w/sum" || fail "an unattended re-run changed the update daemon"
+no_agents "with an older update daemon"
+grep -q 'the hourly update job was set up by an older version' "$w/out" || { cat "$w/out"; fail "the older update daemon isn't mentioned"; }
+install_sh --yes --at-boot --auto-update >"$w/out" 2>&1 || { cat "$w/out"; fail "renewing the update daemon failed"; }
+grep -q '<key>QueueDirectories</key>' "$upd" || { cat "$w/out"; fail "an older update daemon wasn't renewed"; }
+[ -e "$w/fake/state/job.system.io.github.newtonharry.arr-update" ] || fail "the renewed update daemon isn't loaded"
+no_agents "after renewing the update daemon"
+retry 30 healthy || fail "Arr doesn't answer after renewing the update daemon"
+: >"$calls"
+install_sh --yes --at-boot --auto-update >"$w/out" 2>&1 || { cat "$w/out"; fail "a re-run failed"; }
+! grep -q '^sudo /bin/sh -s' "$calls" || { cat "$calls"; fail "an up to date update daemon was installed again"; }
+
 echo "== a busy Arr: SIGTERM returns long before it exits; the restarts must wait for it"
 # The stand-in answers as the old version, then stops answering on SIGTERM and exits 33 s later
 # (longer than the 30 s health check). Without the wait, the health check would end before
