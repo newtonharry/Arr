@@ -857,3 +857,75 @@ async fn a_failed_copy_needs_nobody_once_its_part_is_filed() {
     let (_, v, body) = e.json(e.get("/api/v1/attention")).await;
     assert_eq!(v["items"].as_array().map(Vec::len), Some(0), "{body}");
 }
+
+#[tokio::test]
+async fn a_whole_event_listed_for_a_part_can_be_picked_for_it() {
+    let (e, start) = setup().await;
+    let full = "UFC.334.Gane.vs.Hokit.Full.Event.1080p.WEB-DL.H264-DARKSPORT";
+    let prelims = "UFC.334.Gane.vs.Hokit.Prelims.1080p.WEB-DL.H264-DARKSPORT";
+    let stocked: Vec<Value> = [full, prelims]
+        .iter()
+        .map(|t| publish(&e, start, t, vec![(format!("{t}.mkv"), mkv(3))]).1)
+        .collect();
+    stock(&e, stocked);
+    let all = copies(&e).await;
+    let id = |part: &str| {
+        all["copies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["part"] == part)
+            .unwrap()["id"]
+            .clone()
+    };
+    let (_, v, body) = e
+        .json(e.get(&format!("/api/v1/sport/event/{EVENT}:main/copies")))
+        .await;
+    assert_eq!(v["copies"][0]["id"], id("whole"), "{body}");
+    let get = |part: &str| {
+        e.json(
+            e.post(&format!("/api/v1/sport/event/{EVENT}:main/get"))
+                .json(&json!({ "id": id(part), "confirm": true })),
+        )
+    };
+    // Another part is still another part.
+    let (s, _, body) = get("prelims").await;
+    assert_eq!(s, 400, "{body}");
+    let (s, v, body) = get("whole").await;
+    assert_eq!(s, 201, "{body}");
+    assert_eq!(
+        v["grab"]["target"], EVENT,
+        "filed as the whole event: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_does_not_say_it_is_whole_answers_for_no_part() {
+    let (e, start) = setup().await;
+    // Beside an explicit main card of the same uploader, the one without a part word is taken
+    // for the whole event, which is a guess.
+    let titles = [
+        main_title(""),
+        format!("UFC.334.Gane.vs.Hokit.720p.WEB-DL.H264-{TAG}"),
+    ];
+    let stocked: Vec<Value> = titles
+        .iter()
+        .map(|t| publish(&e, start, t, vec![(format!("{t}.mkv"), mkv(3))]).1)
+        .collect();
+    stock(&e, stocked);
+    let v = copies(&e).await;
+    let c = v["copies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["part"] == "whole")
+        .unwrap();
+    assert_eq!(c["caution"]["reason"], "unlabelled_full", "{v}");
+    let (s, _, body) = e
+        .json(
+            e.post(&format!("/api/v1/sport/event/{EVENT}:main/get"))
+                .json(&json!({ "id": c["id"], "confirm": true })),
+        )
+        .await;
+    assert_eq!(s, 400, "{body}");
+}

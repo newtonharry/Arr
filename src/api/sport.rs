@@ -938,8 +938,14 @@ pub(super) async fn event_get(
             "this copy is not listed for this event (or its listing is more than a week old); look for copies again",
         )
     })?;
+    // (a file that says it is the whole event is listed for each of its parts: `Found::for_part`)
+    let says_whole = !listed
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with("unlabelled"));
     if let (Some(a), crate::ids::MediaId::Event(t)) = (id_part, listed.link.target)
         && a != t.part
+        && !(t.part == sport::Part::Whole && says_whole)
     {
         return Err(ApiError::bad_request(
             ErrorCode::InvalidRequest,
