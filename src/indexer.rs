@@ -411,6 +411,35 @@ pub struct Mapping {
     pub reason: Option<String>,
 }
 
+/// An indexer's configured grab limit, counted from the outbox.
+#[derive(Clone)]
+pub struct GrabLimit {
+    id: u32,
+    label: String,
+    limit: u32,
+    window: Duration,
+}
+
+impl GrabLimit {
+    /// Why no more grabs are allowed now (`None`: one more is).
+    pub fn used_up(&self, c: &rusqlite::Connection) -> anyhow::Result<Option<String>> {
+        let since = rfc3339(OffsetDateTime::now_utc() - self.window);
+        let used: i64 = c.query_row(
+            "SELECT COUNT(*) FROM grabs WHERE indexer_id = ?1 AND created_at > ?2",
+            params![self.id, since],
+            |r| r.get(0),
+        )?;
+        Ok((used >= i64::from(self.limit)).then(|| {
+            format!(
+                "{}: the configured grab limit ({} per {}) is used up",
+                self.label,
+                self.limit,
+                window_name(self.window)
+            )
+        }))
+    }
+}
+
 /// Every configured native indexer.
 pub struct Registry {
     indexers: BTreeMap<u32, Arc<Indexer>>,
@@ -492,35 +521,15 @@ impl Registry {
             .collect()
     }
 
-    /// Grabs this indexer allows now (its configured grab limit), counted from the outbox.
-    pub async fn admit_grab(&self, id: u32) -> Result<(), String> {
-        let Some(ix) = self.indexers.get(&id) else {
-            return Ok(());
-        };
-        let Some(limit) = ix.cfg.grab_limit else {
-            return Ok(());
-        };
-        let window = ix.cfg.limits_window;
-        let since = rfc3339(OffsetDateTime::now_utc() - window);
-        let used: i64 = ix
-            .store
-            .with(move |c| {
-                Ok(c.query_row(
-                    "SELECT COUNT(*) FROM grabs WHERE indexer_id = ?1 AND created_at > ?2",
-                    params![id, since],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .map_err(|e| format!("grab limit accounting failed: {e:#}"))?;
-        if used >= i64::from(limit) {
-            return Err(format!(
-                "{}: the configured grab limit ({limit} per {}) is used up",
-                ix.label(),
-                window_name(window)
-            ));
-        }
-        Ok(())
+    /// The configured grab limit of indexer `id`, if it has one.
+    pub fn grab_limit(&self, id: u32) -> Option<GrabLimit> {
+        let ix = self.indexers.get(&id)?;
+        Some(GrabLimit {
+            id,
+            label: ix.label(),
+            limit: ix.cfg.grab_limit?,
+            window: ix.cfg.limits_window,
+        })
     }
 
     pub fn status(&self, settings: Option<&Settings>) -> Value {

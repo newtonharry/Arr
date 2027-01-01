@@ -260,7 +260,8 @@ targets) until it is imported, failed, cancelled or released.
   origins, never its key elsewhere), or from the configured Prowlarr's download proxy. With the
   embedded engine, a payload that could find no peer (no usable tracker, DHT off or a private
   torrent, no initial peers) is refused (`no_peer_discovery`), never queued. A native
-  indexer's grab limit is checked before the payload is fetched. Link fields are classified by content, not by
+  indexer's grab limit is checked before the payload is fetched, and again in the transaction
+  that records the grab. Link fields are classified by content, not by
   name: Prowlarr's search API can put the HTTP proxy in `magnetUrl` with no `downloadUrl`.
   A valid magnet (from `magnetUrl`, else `downloadUrl`) is used without a fetch. Otherwise
   each HTTP link is fetched, `downloadUrl` first, through the proxy rules: same origin,

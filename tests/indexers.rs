@@ -522,6 +522,43 @@ async fn a_feed_without_dates_leaves_no_false_gap() {
     assert!(gap(&sync(&e).await));
 }
 
+#[tokio::test]
+async fn grabs_at_the_same_time_stay_within_the_indexers_limit() {
+    let (e, addr, second) = two_indexers("grab_limit = 1\nmax_concurrent = 2\n", "").await;
+    let mut posts = vec![];
+    for ep in [2, 4] {
+        let title = format!("Slow.Horses.S01E{ep:02}.1080p.WEB-DL.x264-TWO");
+        let (h, _) = publish(&e, &second, &title);
+        second.lock().unwrap().items = vec![xml(&Item {
+            title: &title,
+            hash: &h,
+            link: Some(format!("http://{addr}/dl/{h}")),
+            ..Item::default()
+        })];
+        let id = format!("episode:tvdb:372264:1:{ep}");
+        let (s, v, text) = e.json(e.get(&format!("/api/v1/media/{id}/releases"))).await;
+        assert_eq!(s, 200, "{text}");
+        assert_eq!(v["releases"][0]["decision"]["approved"], true, "{text}");
+        posts.push(
+            e.post("/api/v1/grabs")
+                .json(&json!({ "media_id": id, "release_ref": v["releases"][0]["release_ref"] })),
+        );
+    }
+    // Both fetch their torrent before either is recorded.
+    second.lock().unwrap().hold = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let b = posts.pop().unwrap();
+    let a = posts.pop().unwrap();
+    let (a, b) = tokio::join!(e.json(a), e.json(b));
+    let mut codes = [a.0, b.0];
+    codes.sort_unstable();
+    assert_eq!(codes, [201, 409], "{} / {}", a.2, b.2);
+    let refused = if a.0 == 409 { &a.1 } else { &b.1 };
+    assert_eq!(
+        refused["error"]["code"], "indexer_limit_reached",
+        "{refused}"
+    );
+}
+
 // ---- an episode's own title
 
 /// A show with an English-only profile whose episodes have titles that look like markers.
