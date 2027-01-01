@@ -495,13 +495,26 @@ impl AppState {
     ) -> Result<Acquired, ApiError> {
         let lock = self.title_lock(requested);
         let _one = lock.lock().await;
-        let mut last = self
-            .acquire_once(failed, requested, revisions, execute, origin, now)
-            .await?;
+        let executed = execute && self.cfg.execution_enabled;
+        let first = self
+            .acquire_once(failed.clone(), requested, revisions, execute, origin, now)
+            .await;
+        let mut last = match (first, failed) {
+            (Ok(a), _) => a,
+            // Nothing took the place of `failed`: what it did not get is still to be retried.
+            (Err(e), Some(failed)) if executed => {
+                if let Some(plan) = self.store.get(failed).await.map_err(internal("plan get"))? {
+                    self.track_request(&plan, now)
+                        .await
+                        .map_err(internal("request"))?;
+                }
+                return Err(e);
+            }
+            (Err(e), _) => return Err(e),
+        };
         // A candidate whose payload contradicted the item was blocklisted at submission:
         // search again for a valid alternative (bounded). A retry is registered only when that
         // is over: the plan may be cancelled, or another one made, during the search.
-        let executed = execute && self.cfg.execution_enabled;
         let mut failure = None;
         for _ in 0..3 {
             if !(executed && wants_replacement(&last.plan)) {

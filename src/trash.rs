@@ -336,8 +336,12 @@ pub fn put_back(root: &Path, delete_id: &str, files: &[BinFile]) -> Restored {
         prune_empty(&bin, &src);
         out.restored.push(f.clone());
     }
-    if test_point(root, "hold_after_restore") {
-        std::thread::sleep(std::time::Duration::from_secs(3));
+    // (until the test takes the point away again)
+    for _ in 0..3000 {
+        if !test_point(root, "hold_after_restore") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     out
 }

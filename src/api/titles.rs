@@ -673,7 +673,10 @@ pub(super) async fn cancel_unfinished(
 /// `POST /stop`: Arr stops looking for a movie, season or episode, and cancels its
 /// downloads that have not finished. Files already in the library are never touched.
 pub(super) async fn stop(State(st): St, ApiJson(body): ApiJson<StopBody>) -> ApiResult {
-    stop_scope(&st, &body.media_id, true).await
+    to_the_end(&st.clone(), "stop", async move {
+        stop_scope(&st, &body.media_id, true).await
+    })
+    .await
 }
 
 /// `stop`, with or without cancelling the downloads (a delete decides those itself).
@@ -764,7 +767,10 @@ pub(super) struct RemoveBody {
 /// cancelled and a retrying request ends; then the title leaves management exactly as
 /// `DELETE /library/{media_id}` does it. Files already in the library are never touched.
 pub(super) async fn remove(State(st): St, ApiJson(body): ApiJson<RemoveBody>) -> ApiResult {
-    remove_title(&st, &body.media_id, true).await
+    to_the_end(&st.clone(), "remove", async move {
+        remove_title(&st, &body.media_id, true).await
+    })
+    .await
 }
 
 /// `remove`, with or without cancelling the downloads (a delete decides those itself).

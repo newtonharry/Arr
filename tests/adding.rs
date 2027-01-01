@@ -252,13 +252,34 @@ async fn a_restore_dropped_after_the_files_moved_still_records_them() {
         || original.exists(),
     )
     .await;
+    arr::trash::TEST_AT.lock().unwrap().retain(|p| *p != point);
     eventually("the bin is empty and the movie owned", || async {
         let bin = get(&e, "/api/v1/bin").await;
         let lib = get(&e, "/api/v1/library/movies?q=reloaded").await;
         bin["entries"] == json!([]) && lib["items"][0]["has_file"] == true
     })
     .await;
-    arr::trash::TEST_AT.lock().unwrap().retain(|p| *p != point);
+}
+
+#[tokio::test]
+async fn a_stop_or_a_remove_dropped_halfway_still_cancels_the_download() {
+    for path in ["/api/v1/stop", "/api/v1/remove"] {
+        let e = patient().await;
+        matrix(&e);
+        let movie = json!({ "media_id": "movie:tmdb:603" });
+        let (s, v) = post(&e, "/api/v1/quick-add", movie.clone()).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(queued(&e).await, 1);
+        // It waits to cancel the download when its caller goes.
+        let held = e.state.worker.grabs.lock().await;
+        give_up(&e, path, movie, || e.state.running.receiver_count() > 0).await;
+        drop(held);
+        e.state.running.closed().await;
+        let queue = get(&e, "/api/v1/queue?all=true").await;
+        assert_eq!(queue["items"][0]["state"], "cancelled", "{path}: {queue}");
+        let index = e.state.index();
+        assert!(index.movie(603).is_none_or(|m| !m.monitored), "{path}");
+    }
 }
 
 /// A server that stops waits for a delete, a restore and an emptying whose caller has gone.
@@ -467,6 +488,23 @@ async fn a_plan_ended_during_the_search_for_a_replacement_is_not_replaced() {
         assert_eq!(queued(&e).await, 0);
         assert_eq!(active_requests(&e).await, Vec::<String>::new());
     }
+}
+
+#[tokio::test]
+async fn a_wrong_download_is_asked_for_again_when_the_search_for_another_fails() {
+    let e = patient().await;
+    wrong_matrix_first(&e);
+    let id = shadow_plan(&e, "movie:tmdb:603").await;
+    let gate = hold_downloads(&e);
+    let run = tokio::spawn(e.post(&format!("/api/v1/plans/{id}/execute")).send());
+    wait_for("the fetch", || fetched(&e) == 1).await;
+    let query = MATRIX_SEARCH.to_string();
+    e.mock.lock().unwrap().failing_queries.push(query);
+    gate.notify_one();
+    run.await.unwrap().unwrap();
+    assert!(searches(&e, MATRIX_SEARCH) > 1, "it looked for another");
+    assert_eq!(queued(&e).await, 0);
+    assert_eq!(active_requests(&e).await, ["movie:tmdb:603"]);
 }
 
 // ------------------------------------------------------------------ during someone's search
