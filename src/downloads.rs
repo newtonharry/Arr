@@ -2017,8 +2017,9 @@ const OTHER_USE: &str =
 /// Whether another download needs `g`'s torrent: one torrent can serve several items (a season
 /// pack grabbed again for other episodes, the parts of a sport event). One that is going always
 /// does. A finished one does while its clean-up is off, blocked or was declined, and while its
-/// own share limit and seed goal are not known to be met. `t` is the torrent as the client
-/// reports it, `None` when the client no longer has it (then nothing is left to seed).
+/// own share limit and seed goal are not known to be met; one that failed (its import) or was
+/// replaced owes that seeding too, unless the torrent is incomplete. `t` is the torrent as the
+/// client reports it, `None` when the client no longer has it (then nothing is left to seed).
 async fn other_use(
     st: &AppState,
     g: &Grab,
@@ -2031,7 +2032,7 @@ async fn other_use(
         .with(move |c| {
             select(
                 c,
-                "info_hash = ?1 AND id != ?2 AND (active = 1 OR (state = 'imported' AND cleanup IN ('seeding', 'disabled', 'blocked', 'kept'))) ORDER BY active DESC",
+                "info_hash = ?1 AND id != ?2 AND (active = 1 OR cleanup = 'seeding' OR (state = 'imported' AND cleanup IN ('disabled', 'blocked', 'kept'))) ORDER BY active DESC",
                 &[&hash, &gid],
             )
         })
@@ -2046,7 +2047,9 @@ async fn other_use(
         if o.cleanup != "seeding" {
             return Ok(Some(OtherUse::Finished));
         }
-        if let Some(t) = t {
+        if let Some(t) = t
+            && (o.state == "imported" || t.progress >= 1.0)
+        {
             let secs = seeding_secs(st, t).await;
             let goal = (o.seed_ratio, o.seed_time_minutes);
             if !matches!(
