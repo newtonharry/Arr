@@ -1320,8 +1320,8 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
     // now, so this download never adds a second copy. Covered targets are then skipped, or
     // the grab waits as import_blocked; revision replacements still see the owned file.
     let unseen = match crate::scan::scan_item(st, g.media_id, now).await {
-        // (part of the folder could not be looked at: what it holds is not known)
-        Ok(v) if v["status"] == "incomplete" => {
+        // (the folder, or part of it, could not be looked at: what it holds is not known)
+        Ok(v) if v["status"] == "incomplete" || v["status"] == "unavailable" => {
             Some(v["detail"].as_str().unwrap_or("incomplete").to_string())
         }
         Ok(_) => None,
