@@ -1835,6 +1835,21 @@ async fn an_ffprobe_that_does_not_work_never_blames_the_release() {
         assert!(g.last_error.unwrap().contains("ffprobe"), "{what}");
         assert_eq!(blocklisted(&e).await, 0, "{what}");
     }
+    for why in [
+        "Stale file handle",
+        "No such device",
+        "No such device or address",
+        "Transport endpoint is not connected",
+        "Host is down",
+        "Connection timed out",
+    ] {
+        write_ffprobe(&script, &format!("echo 'file:/x.mkv: {why}' >&2; exit 1"));
+        e.tick_at(hours(at)).await;
+        at += 7;
+        let g = e.grab_row(&id);
+        assert_eq!(g.state, "import_blocked", "{why}: {:?}", g.failure);
+        assert!(g.last_error.unwrap().contains(why));
+    }
     write_ffprobe(&script, "");
     e.tick_at(hours(at)).await;
     let g = e.grab_row(&id);

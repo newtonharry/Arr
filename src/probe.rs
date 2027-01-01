@@ -69,6 +69,12 @@ const NOT_THE_MEDIA: &[&str] = &[
     "No such file or directory",
     "Permission denied",
     "Resource temporarily unavailable",
+    "Stale file handle",
+    "No such device",
+    "No such device or address",
+    "Transport endpoint is not connected",
+    "Host is down",
+    "Connection timed out",
 ];
 
 /// Preflight for the media-validation dependency: runs `ffprobe -version` (bounded, empty
