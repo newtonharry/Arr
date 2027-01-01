@@ -272,6 +272,113 @@ fn has_dash(sep: &str) -> bool {
 
 const MAX_RANGE: u16 = 100;
 
+/// Words that follow an episode range in a release name, besides the source, resolution and
+/// language markers. After a number, any other word is taken for an episode title.
+const RELEASE_WORDS: &[&str] = &[
+    "web",
+    "webhd",
+    "dvd",
+    "bd",
+    "brd",
+    "blu",
+    "uhd",
+    "fhd",
+    "hd",
+    "sd",
+    "hdr",
+    "hdr10",
+    "dv",
+    "sdr",
+    "10bit",
+    "8bit",
+    "avc",
+    "h",
+    "x",
+    "multi",
+    "dual",
+    "dubbed",
+    "dub",
+    "subbed",
+    "sub",
+    "subs",
+    "complete",
+    "of",
+    "batch",
+    "uncut",
+    "uncensored",
+    "remastered",
+    "extended",
+    "internal",
+    "nf",
+    "amzn",
+    "atvp",
+    "dsnp",
+    "hmax",
+    "hulu",
+    "pcok",
+    "pmtp",
+    "stan",
+    "itv",
+];
+
+fn is_release_word(t: &str) -> bool {
+    re!(
+        AUDIO,
+        r"^(?:aac|ac3|eac3|dd|ddp|ddpa|dts|dtshd|truehd|flac|opus|atmos)\d?$"
+    );
+    STRONG_MARKERS.contains(&t)
+        || RELEASE_WORDS.contains(&t)
+        || crate::identity::VIDEO_EXTENSIONS.contains(&t)
+        || LANGUAGE_TOKENS.iter().any(|(tok, _)| *tok == t)
+        || RES.is_match(t)
+        || DIMENSIONS.is_match(t)
+        || YEAR.is_match(t)
+        || AUDIO.is_match(t)
+}
+
+enum AfterDash {
+    RangeEnd,
+    Title,
+    Unclear,
+}
+
+/// What a number after an episode and a dash is: the end of a range ("S01E01-03",
+/// "S01E01 - 10 1080p") or the start of the episode's title ("S01E03 - 10 Things"). A dash
+/// that joins the two, or an explicit `E`, makes a range; after a dash set off by spaces or
+/// dots, what follows the number decides.
+fn after_dash(toks: &[Tok], i: usize, eps: &[u16]) -> AfterDash {
+    let t = &toks[i];
+    let set_off = t
+        .sep
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '.' | '_'));
+    let (Some(first), Some(last), true, Some(n)) =
+        (eps.first(), eps.last(), set_off, num::<u16>(&t.text))
+    else {
+        return AfterDash::RangeEnd;
+    };
+    // "S01E04 - 06": written like an episode number.
+    if t.text.len() == 2 && t.text.starts_with('0') {
+        return AfterDash::RangeEnd;
+    }
+    let next_in_line = n == last.saturating_add(1);
+    let title_follows = toks.get(i + 1).is_some_and(|w| {
+        !has_dash(&w.sep)
+            && !w.sep.contains(['(', '[', '{'])
+            && w.text.chars().any(char::is_alphabetic)
+            && !is_release_word(&w.text)
+    });
+    match (title_follows, next_in_line) {
+        // "S01E09 - 10 The End" could be either.
+        (true, true) => AfterDash::Unclear,
+        (true, false) => AfterDash::Title,
+        (false, true) => AfterDash::RangeEnd,
+        // "S01E01 - 10" is how packs are named; "S01E03 - 24" is as likely a title.
+        (false, false) if *first == 1 => AfterDash::RangeEnd,
+        (false, false) => AfterDash::Unclear,
+    }
+}
+
 /// Extends an episode list from `toks[i..]`; returns the next unconsumed index.
 fn extend_episodes(toks: &[Tok], mut i: usize, eps: &mut Vec<u16>, cont: &Regex) -> Option<usize> {
     while i < toks.len() {
@@ -281,6 +388,11 @@ fn extend_episodes(toks: &[Tok], mut i: usize, eps: &mut Vec<u16>, cont: &Regex)
             let Some(c) = cont.captures(&t.text) else {
                 break;
             };
+            match after_dash(toks, i, eps) {
+                AfterDash::RangeEnd => {}
+                AfterDash::Title => break,
+                AfterDash::Unclear => return None,
+            }
             let end: u16 = num(&c[1])?;
             if end <= last || end - last > MAX_RANGE {
                 return None;
@@ -1164,5 +1276,47 @@ mod tests {
         assert!(p.bundle_markers.contains(&"year range".to_string()));
         let p = parse("The Matrix 1999 1080p WEB-DL.exe");
         assert!(p.dangerous_file_type);
+    }
+
+    fn eps(season: u16, episodes: &[u16]) -> Numbering {
+        Episodes {
+            season,
+            episodes: episodes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn an_episode_title_that_starts_with_a_number_is_not_a_range() {
+        for (name, want) in [
+            ("Show - S01E03 - 10 Things.mkv", eps(1, &[3])),
+            ("Show - S01E03 - 10 Things WEBDL-1080p.mkv", eps(1, &[3])),
+            ("Show.S01E03.-.10.Things.1080p.WEB", eps(1, &[3])),
+            ("Show - 1x03 - 10 Things.mkv", eps(1, &[3])),
+            ("Show Season 1 Episode 3 - 10 Things 720p", eps(1, &[3])),
+            ("Show - S02E05 - 3 Men.mkv", eps(2, &[5])),
+            ("Show - S02E05 - 1984 Again.mkv", eps(2, &[5])),
+            ("Show - S01E01-02 - 10 Things.mkv", eps(1, &[1, 2])),
+            // Ranges keep their meaning: joined, marked, padded, next in line, or from the start.
+            ("Show S01E01-03 1080p", eps(1, &[1, 2, 3])),
+            ("Show S01E01 - E03 1080p", eps(1, &[1, 2, 3])),
+            ("Show S01E04 - 06 1080p", eps(1, &[4, 5, 6])),
+            ("Show S01E04 - 06 - Title.mkv", eps(1, &[4, 5, 6])),
+            ("Show S01E09 - 10 1080p WEB", eps(1, &[9, 10])),
+            (
+                "Show S01E01 - 10 1080p WEB",
+                eps(1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            ),
+            (
+                "Show S01E01 - 10 of 10 1080p",
+                eps(1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            ),
+            ("Show 1x01 - 1x03 1080p", eps(1, &[1, 2, 3])),
+            // Could be either: refused rather than guessed.
+            ("Show - S01E03 - 24 WEBDL-1080p.mkv", Ambiguous),
+            ("Show - S01E03 - 24.mkv", Ambiguous),
+            ("Show - S01E09 - 10 Things.mkv", Ambiguous),
+        ] {
+            assert_eq!(n(name), want, "{name}");
+        }
     }
 }

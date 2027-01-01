@@ -28,7 +28,7 @@ pub enum Check {
     Contradicts(String),
 }
 
-const VIDEO_EXTENSIONS: &[&str] = &[
+pub(crate) const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mk3d", "webm", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "mpg", "mpeg", "wmv", "asf",
     "iso", "img", "vob",
 ];
