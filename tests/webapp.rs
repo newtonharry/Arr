@@ -2327,6 +2327,35 @@ async fn notification_routes_need_a_sign_in_and_check_their_input() {
         .await;
     assert_eq!(s, 204);
     assert_eq!(count(), 0);
+
+    // Signing out forgets this device at once, and no other.
+    let other = site.sign_in(&e).await;
+    for (who, endpoint) in [(&cookie, "one"), (&other, "two")] {
+        let (s, _) = site
+            .json(
+                site.app(
+                    Method::POST,
+                    "/app/api/v1/notifications/subscribe",
+                    Some(who),
+                )
+                .json(&subscription(&format!(
+                    "https://fcm.googleapis.com/fcm/send/{endpoint}"
+                ))),
+            )
+            .await;
+        assert_eq!(s, 204);
+    }
+    assert_eq!(count(), 2);
+    let (s, _) = site
+        .json(site.app(Method::POST, "/app/api/signout", c))
+        .await;
+    assert_eq!(s, 204);
+    assert_eq!(count(), 1);
+    let left: String = rusqlite::Connection::open(e.state.cfg.state_dir.join("web.sqlite"))
+        .unwrap()
+        .query_row("SELECT endpoint FROM push_subs", [], |r| r.get(0))
+        .unwrap();
+    assert!(left.ends_with("/two"), "{left}");
 }
 
 /// The body of a top-level function of app.js. There is no JavaScript runtime in the tests, so
@@ -2356,6 +2385,25 @@ async fn the_sign_in_screen_is_never_behind_an_open_title() {
     for want in ["P.shown = false", "P.confirm = false", "P.del = null"] {
         assert!(close.contains(want), "{want}");
     }
+}
+
+#[tokio::test]
+async fn the_app_keeps_its_subscription_in_step_with_the_sign_in() {
+    let e = exec().await;
+    let site = serve(e.state.clone()).await;
+    // Every start hands Arr the subscription the browser has, for the sign-in in use...
+    assert!(js_function(&site, "start").await.contains("keepPush();"));
+    let keep = js_function(&site, "keepPush").await;
+    assert!(keep.contains("pushSub()"), "{keep}");
+    assert!(keep.contains("'/v1/notifications/subscribe'"), "{keep}");
+    // ...and never makes one: that is the person's choice.
+    for name in ["keepPush", "pushSub"] {
+        let body = js_function(&site, name).await;
+        assert!(!body.contains(".subscribe("), "{body}");
+        assert!(!body.contains("requestPermission"), "{body}");
+    }
+    // Signing out ends it in the browser too.
+    assert!(js_function(&site, "signOut").await.contains("dropPush()"));
 }
 
 #[tokio::test]

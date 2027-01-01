@@ -6,9 +6,16 @@
 //! Arr ignores the file). Subscriptions and the record of what was already announced live in
 //! `web.sqlite`, in tables an older Arr never reads. A pass runs every minute, reads the web
 //! app's own feed, and sends the items that are new since the last pass; the first pass only
-//! records what is there, so turning this on never announces old items.
+//! records what is there, so turning this on never announces old items. A message that could
+//! not be sent waits in `push_queue` and is tried again a few times.
+//!
+//! A subscription belongs to the sign-in it was made with and ends with it: signing out, an
+//! expired session or an address taken off `allowed_emails` stops that device's notifications.
+//! The web app sends the browser's subscription again at each start, which ties it to the
+//! sign-in then in use.
 
 use crate::fsutil;
+use crate::webapp::session_allowed;
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Body;
@@ -17,9 +24,10 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ring::rand::SecureRandom;
 use ring::{aead, agreement, hkdf, rand, signature};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,6 +43,8 @@ const RECORD_SIZE: u32 = 4096;
 const VAPID_SUBJECT: &str = "https://github.com/newtonharry/Arr";
 const INIT_MARK: &str = "__init";
 const KEEP_SENT: i64 = 30 * 86_400;
+/// The wait after each failed try of a message, in seconds. The try after the last wait is final.
+const RETRY_AFTER: [i64; 6] = [60, 300, 900, 3600, 3 * 3600, 6 * 3600];
 
 fn now() -> i64 {
     SystemTime::now()
@@ -441,6 +451,39 @@ pub struct Sub {
     pub auth: String,
 }
 
+/// A queued message to one device (`id` is its row).
+struct Message {
+    id: i64,
+    sub: Sub,
+    body: String,
+    url: String,
+}
+
+/// Forgets a device, and what was waiting for it.
+fn forget(db: &rusqlite::Connection, endpoint: &str) -> Result<()> {
+    db.execute("DELETE FROM push_queue WHERE endpoint = ?1", [endpoint])?;
+    db.execute("DELETE FROM push_subs WHERE endpoint = ?1", [endpoint])?;
+    Ok(())
+}
+
+/// Forgets the devices whose sign-in is over (see `webapp::session_allowed`).
+fn forget_signed_out(db: &rusqlite::Connection, allowed_emails: &[String]) -> Result<()> {
+    let mut st = db.prepare(
+        "SELECT p.endpoint, s.kind, s.email FROM push_subs p
+         LEFT JOIN sessions s ON s.hash = p.session AND s.expires_at > ?1",
+    )?;
+    let rows = st
+        .query_map([now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<(String, Option<String>, Option<String>)>>>()?;
+    for (endpoint, kind, email) in rows {
+        let live = kind.is_some_and(|k| session_allowed(&k, email.as_deref(), allowed_emails));
+        if !live {
+            forget(db, &endpoint)?;
+        }
+    }
+    Ok(())
+}
+
 /// Why a subscription was refused.
 pub fn check_keys(p256dh: &str, auth: &str) -> Result<(), &'static str> {
     let k = B64.decode(p256dh).map_err(|_| "p256dh is not base64url")?;
@@ -457,28 +500,26 @@ pub fn check_keys(p256dh: &str, auth: &str) -> Result<(), &'static str> {
 pub struct Push {
     db: Arc<Mutex<rusqlite::Connection>>,
     vapid: Vapid,
+    allowed_emails: Arc<[String]>,
 }
 
 impl Push {
-    pub fn open(state_dir: &Path) -> Result<Self> {
-        let path = state_dir.join("web.sqlite");
-        if path.exists() {
-            fsutil::check_private_file(&path)?;
-        } else {
-            fsutil::write_new_private_file(&path, b"")?;
-        }
-        let db = rusqlite::Connection::open(&path).context("open web.sqlite")?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        db.pragma_update(None, "cache_size", -256)?;
+    /// `allowed_emails` are the Google accounts that may sign in (none without Google sign-in).
+    pub fn open(state_dir: &Path, allowed_emails: Vec<String>) -> Result<Self> {
+        let db = crate::webapp::open_db(state_dir)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS push_subs (
                 endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
                 session TEXT, created INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS push_sent (item TEXT PRIMARY KEY, at INTEGER);",
+             CREATE TABLE IF NOT EXISTS push_sent (item TEXT PRIMARY KEY, at INTEGER);
+             CREATE TABLE IF NOT EXISTS push_queue (
+                endpoint TEXT NOT NULL, item TEXT NOT NULL, body TEXT NOT NULL, url TEXT NOT NULL,
+                tries INTEGER NOT NULL, next_at INTEGER NOT NULL, PRIMARY KEY (endpoint, item));",
         )?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             vapid: Vapid::load_or_create(state_dir)?,
+            allowed_emails: allowed_emails.into(),
         })
     }
 
@@ -486,21 +527,23 @@ impl Push {
         self.vapid.public_key()
     }
 
-    /// Runs `f` on the connection on a blocking thread. web.sqlite is shared with the web
-    /// app's sessions and `arr app-link`, so a call can wait on its lock.
+    /// Runs `f` on the connection (and the allowed addresses) on a blocking thread. web.sqlite
+    /// is shared with the web app's sessions and `arr app-link`, so a call can wait on its lock.
     async fn with<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
+        f: impl FnOnce(&rusqlite::Connection, &[String]) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let db = self.db.clone();
-        tokio::task::spawn_blocking(move || f(&db.lock().unwrap_or_else(PoisonError::into_inner)))
-            .await
-            .context("database task failed")?
+        let (db, allowed) = (self.db.clone(), self.allowed_emails.clone());
+        tokio::task::spawn_blocking(move || {
+            f(&db.lock().unwrap_or_else(PoisonError::into_inner), &allowed)
+        })
+        .await
+        .context("database task failed")?
     }
 
     /// Adds (or refreshes) a device. False when there are already too many devices.
     pub async fn subscribe(&self, sub: Sub, session: Option<String>) -> Result<bool> {
-        self.with(move |db| {
+        self.with(move |db, _| {
             let known: i64 = db.query_row(
                 "SELECT COUNT(*) FROM push_subs WHERE endpoint != ?1",
                 [&sub.endpoint],
@@ -520,103 +563,145 @@ impl Push {
     }
 
     pub async fn unsubscribe(&self, endpoint: String) -> Result<()> {
-        self.with(move |db| {
-            db.execute("DELETE FROM push_subs WHERE endpoint = ?1", [endpoint])?;
-            Ok(())
-        })
-        .await
+        self.with(move |db, _| forget(db, &endpoint)).await
     }
 
-    async fn subs(&self) -> Vec<Sub> {
-        self.with(|db| {
-            let Ok(mut st) = db.prepare("SELECT endpoint, p256dh, auth FROM push_subs") else {
-                return Ok(vec![]);
-            };
-            Ok(st
-                .query_map([], |r| {
-                    Ok(Sub {
-                        endpoint: r.get(0)?,
-                        p256dh: r.get(1)?,
-                        auth: r.get(2)?,
-                    })
-                })
-                .map(|rows| rows.flatten().collect())
-                .unwrap_or_default())
-        })
-        .await
-        .unwrap_or_default()
+    /// Forgets the devices whose sign-in is over now, without waiting for the next pass.
+    pub async fn forget_signed_out(&self) -> Result<()> {
+        self.with(forget_signed_out).await
     }
 
-    /// Records the items as announced; returns the keys seen before and whether any pass has run.
-    async fn seen(&self) -> Result<(HashSet<String>, bool)> {
-        self.with(|db| {
-            db.execute(
+    /// Remembers what a feed reply shows and, for each item not seen before, queues a message
+    /// to every device (nothing on the very first pass). One transaction, so an item is never
+    /// recorded as announced without its messages. Returns how many new items there were.
+    async fn queue(&self, items: Vec<Item>) -> Result<usize> {
+        self.with(move |db, allowed| {
+            let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+            forget_signed_out(&tx, allowed)?;
+            tx.execute(
                 "DELETE FROM push_sent WHERE item != ?1 AND at < ?2",
                 rusqlite::params![INIT_MARK, now() - KEEP_SENT],
             )?;
-            let mut st = db.prepare("SELECT item FROM push_sent")?;
-            let all: HashSet<String> = st
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<Result<_, _>>()?;
-            let started = all.contains(INIT_MARK);
-            Ok((all, started))
-        })
-        .await
-    }
-
-    async fn record(&self, keys: Vec<String>) -> Result<()> {
-        self.with(move |db| {
-            for k in keys {
-                db.execute(
+            let keys = |sql| -> Result<Vec<String>> {
+                let mut st = tx.prepare(sql)?;
+                let all = st.query_map([], |r| r.get(0))?;
+                Ok(all.collect::<rusqlite::Result<_>>()?)
+            };
+            let seen = keys("SELECT item FROM push_sent")?
+                .into_iter()
+                .collect::<HashSet<_>>();
+            let started = seen.contains(INIT_MARK);
+            let new = fresh(&seen, started, &items);
+            for i in &new {
+                tx.execute(
+                    "INSERT OR REPLACE INTO push_queue (endpoint, item, body, url, tries, next_at)
+                     SELECT endpoint, ?1, ?2, ?3, 0, 0 FROM push_subs",
+                    [&i.key, &i.body, &i.url],
+                )?;
+            }
+            // What the feed no longer shows is not worth a late message.
+            for key in keys("SELECT DISTINCT item FROM push_queue")? {
+                if !items.iter().any(|i| i.key == key) {
+                    tx.execute("DELETE FROM push_queue WHERE item = ?1", [key])?;
+                }
+            }
+            let shown = items.iter().map(|i| i.key.as_str());
+            for k in shown.chain((!started).then_some(INIT_MARK)) {
+                tx.execute(
                     "INSERT OR IGNORE INTO push_sent (item, at) VALUES (?1, ?2)",
                     rusqlite::params![k, now()],
                 )?;
             }
-            Ok(())
+            let n = new.len();
+            tx.commit()?;
+            Ok(n)
         })
         .await
     }
 
-    /// One pass over a feed reply: announce what is new to every device (nothing is sent when
-    /// there are none), remember everything shown. Returns how many new items there were.
-    pub async fn pass(&self, feed: &Value) -> Result<usize> {
-        let items = items_from_feed(feed);
-        let (seen, started) = self.seen().await?;
-        let new: Vec<Item> = fresh(&seen, started, &items).into_iter().cloned().collect();
-        self.record(
-            items
-                .iter()
-                .map(|i| i.key.clone())
-                .chain((!started).then(|| INIT_MARK.to_string()))
-                .collect(),
-        )
-        .await?;
-        if new.is_empty() {
-            return Ok(0);
-        }
-        let subs = self.subs().await;
-        for item in &new {
-            let payload = json!({ "title": "Arr", "body": item.body, "url": item.url }).to_string();
-            for sub in &subs {
-                self.send(sub, payload.as_bytes()).await;
+    /// The next message due at `due`, to a device that is still signed in. The try is counted
+    /// before it is made (the last one takes the message off the queue), so whatever goes
+    /// wrong afterwards, a message is sent a limited number of times.
+    async fn next_due(&self, due: i64) -> Result<Option<Message>> {
+        self.with(move |db, allowed| {
+            let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+            forget_signed_out(&tx, allowed)?;
+            // New messages first: a device that is out of reach does not hold them up.
+            let next = tx
+                .query_row(
+                    "SELECT q.rowid, q.tries, q.body, q.url, s.endpoint, s.p256dh, s.auth
+                     FROM push_queue q JOIN push_subs s ON s.endpoint = q.endpoint
+                     WHERE q.next_at <= ?1 ORDER BY q.tries, q.rowid LIMIT 1",
+                    [due],
+                    |r| {
+                        let m = Message {
+                            id: r.get(0)?,
+                            body: r.get(2)?,
+                            url: r.get(3)?,
+                            sub: Sub {
+                                endpoint: r.get(4)?,
+                                p256dh: r.get(5)?,
+                                auth: r.get(6)?,
+                            },
+                        };
+                        Ok((m, r.get::<_, u32>(1)? as usize))
+                    },
+                )
+                .optional()?;
+            if let Some((m, tries)) = &next {
+                match RETRY_AFTER.get(*tries) {
+                    Some(wait) => tx.execute(
+                        "UPDATE push_queue SET tries = tries + 1, next_at = ?2 WHERE rowid = ?1",
+                        [m.id, due + wait],
+                    )?,
+                    None => tx.execute("DELETE FROM push_queue WHERE rowid = ?1", [m.id])?,
+                };
             }
-        }
-        Ok(new.len())
+            tx.commit()?;
+            Ok(next.map(|(m, _)| m))
+        })
+        .await
     }
 
-    /// Sends one message; forgets the device when its push service says it is gone.
-    async fn send(&self, sub: &Sub, payload: &[u8]) {
-        match self.try_send(sub, payload).await {
-            Ok(status) if status == 404 || status == 410 => {
-                let _ = self.unsubscribe(sub.endpoint.clone()).await;
+    /// One pass over a feed reply: announce what is new to every device, and try again what
+    /// could not be sent before. Returns how many new items there were.
+    pub async fn pass(&self, feed: &Value) -> Result<usize> {
+        let new = self.queue(items_from_feed(feed)).await?;
+        let due = now();
+        while let Some(m) = self.next_due(due).await? {
+            self.send(m).await?;
+        }
+        Ok(new)
+    }
+
+    /// Sends one message. It stays queued when the push service could not be reached or was
+    /// not able to take it; the device is forgotten when its push service says it is gone.
+    async fn send(&self, m: Message) -> Result<()> {
+        let payload = json!({ "title": "Arr", "body": m.body, "url": m.url }).to_string();
+        match self.try_send(&m.sub, payload.as_bytes()).await {
+            Ok(404 | 410) => {
+                self.unsubscribe(m.sub.endpoint).await?;
                 tracing::info!("a notification device is gone; forgot it");
+                return Ok(());
+            }
+            Ok(status) if status == 408 || status == 429 || status >= 500 => {
+                tracing::warn!(status, "a push service could not take a notification");
+                return Ok(());
             }
             Ok(status) if status >= 400 => {
                 tracing::warn!(status, "a push service refused a notification");
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!(error = %e, "could not send a notification"),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not send a notification");
+                return Ok(());
+            }
         }
+        self.with(move |db, _| {
+            db.execute("DELETE FROM push_queue WHERE rowid = ?1", [m.id])?;
+            Ok(())
+        })
+        .await
     }
 
     async fn try_send(&self, sub: &Sub, payload: &[u8]) -> Result<u16> {
@@ -628,16 +713,15 @@ impl Push {
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
+            // Shared between the addresses, so one that never answers leaves time for the next.
+            .connect_timeout(Duration::from_secs(10))
             // A proxy would resolve the name itself and bypass the checked address below.
             .no_proxy();
         // Resolve once, check every address, and connect to what was checked.
         if let Some(url::Host::Domain(d)) = url.host() {
             let port = url.port_or_known_default().unwrap_or(443);
             let addrs: Vec<_> = tokio::net::lookup_host((d, port)).await?.collect();
-            if addrs.is_empty() || !addrs.iter().all(|a| address_ok(a.ip())) {
-                bail!("the push service's address is not public");
-            }
-            client = client.resolve(d, addrs[0]);
+            client = pin(client, d, &addrs, address_ok)?;
         }
         // Errors never carry the endpoint: its path is the device's subscription token.
         let resp = client
@@ -655,6 +739,19 @@ impl Push {
             .map_err(reqwest::Error::without_url)?;
         Ok(resp.status().as_u16())
     }
+}
+
+/// Makes `client` connect to `host` at `addrs` only. Every one of them must be allowed.
+fn pin(
+    client: reqwest::ClientBuilder,
+    host: &str,
+    addrs: &[SocketAddr],
+    allowed: fn(IpAddr) -> bool,
+) -> Result<reqwest::ClientBuilder> {
+    if addrs.is_empty() || !addrs.iter().all(|a| allowed(a.ip())) {
+        bail!("the push service's address is not public");
+    }
+    Ok(client.resolve_to_addrs(host, addrs))
 }
 
 /// The feed as the web app sees it, read in-process with the API token.
@@ -808,6 +905,43 @@ mod tests {
         assert!(validate_endpoint(&long).is_err());
     }
 
+    /// A service whose first address doesn't answer (often IPv6 on a network without it) is
+    /// reached at the next one.
+    #[tokio::test]
+    async fn every_checked_address_of_a_push_service_is_tried() {
+        // Bound but not listening: a connection is refused, and nothing else can take the port.
+        let dead = tokio::net::TcpSocket::new_v4().unwrap();
+        dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addrs = [dead.local_addr().unwrap(), live.local_addr().unwrap()];
+        let app = Router::new().fallback(|| async { "here" });
+        tokio::spawn(async move { axum::serve(live, app).await.unwrap() });
+        let builder = || reqwest::Client::builder().no_proxy();
+        let client = pin(builder(), "push.example.com", &addrs, |_| true).unwrap();
+        let reply = client.build().unwrap().get("http://push.example.com/");
+        assert_eq!(reply.send().await.unwrap().status(), 200);
+    }
+
+    #[test]
+    fn one_private_address_among_public_ones_is_refused() {
+        let refused = |addrs: &[&str]| {
+            let addrs: Vec<SocketAddr> = addrs.iter().map(|a| a.parse().unwrap()).collect();
+            let builder = reqwest::Client::builder();
+            pin(builder, "push.example.com", &addrs, address_ok).is_err()
+        };
+        assert!(!refused(&["8.8.8.8:443", "[2606:4700::1]:443"]));
+        for private in [
+            "10.0.0.5:443",
+            "127.0.0.1:443",
+            "[fd00::1]:443",
+            "[::1]:443",
+        ] {
+            assert!(refused(&["8.8.8.8:443", private]), "{private}");
+            assert!(refused(&[private, "8.8.8.8:443"]), "{private}");
+        }
+        assert!(refused(&[]));
+    }
+
     #[test]
     fn subscription_keys_are_checked() {
         let k = B64.encode([&[4u8][..], &[1u8; 64][..]].concat());
@@ -880,10 +1014,10 @@ mod tests {
     #[tokio::test]
     async fn a_restart_does_not_resend_and_a_first_run_only_records() {
         let dir = tempfile::tempdir().unwrap();
-        let push = Push::open(dir.path()).unwrap();
+        let push = Push::open(dir.path(), vec![]).unwrap();
         assert_eq!(push.pass(&feed()).await.unwrap(), 0, "first run");
         drop(push);
-        let push = Push::open(dir.path()).unwrap();
+        let push = Push::open(dir.path(), vec![]).unwrap();
         assert_eq!(push.pass(&feed()).await.unwrap(), 0, "restart");
         let mut more = feed();
         more["arrived"].as_array_mut().unwrap().push(

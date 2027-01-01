@@ -2518,6 +2518,24 @@ async function turnOff() {
   }
   return 'off';
 }
+// The subscription this browser has, if any. Never asks for one.
+async function pushSub() {
+  if (!canPush()) return null;
+  const reg = await navigator.serviceWorker.getRegistration(SW_SCOPE);
+  return reg ? reg.pushManager.getSubscription() : null;
+}
+// Arr sends a device notifications only while the sign-in they were turned on with lasts, and the
+// browser keeps its subscription for longer. So each start hands it over again, for this sign-in.
+async function keepPush() {
+  try {
+    const sub = await pushSub();
+    if (sub) await api('/v1/notifications/subscribe', { method: 'POST', body: sub.toJSON() });
+  } catch { /* the next start does it */ }
+}
+// Signed out: whoever signs in next on this device chooses for themselves.
+async function dropPush() {
+  try { const sub = await pushSub(); if (sub) await sub.unsubscribe(); } catch { /* Arr has forgotten it already */ }
+}
 const NOTIFY_TEXT = {
   on: 'On', off: 'Off',
   blocked: 'Blocked in your browser settings',
@@ -2850,6 +2868,7 @@ function Footer() {
 async function signOut() {
   authGen++; dropFeed();
   try { await api('/signout', { method: 'POST' }); } catch { /* signed out anyway */ }
+  await Promise.race([dropPush(), new Promise((ok) => setTimeout(ok, 3000))]); // the push service may not answer
   location.hash = ''; location.reload();
 }
 
@@ -2968,6 +2987,7 @@ function start() {
   // The feed also says whether TMDB is used, which the footer credit needs on every screen.
   if (!onHome()) loadFeed();
   if (!U.checkedAt) loadUpdate();
+  keepPush();
 }
 async function boot2() {
   try {
