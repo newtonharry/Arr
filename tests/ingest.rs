@@ -776,10 +776,10 @@ async fn crash_at(e: &mut Exec, grab: &str, hash: &str, point: &'static str) -> 
     e.restart().await
 }
 
-fn library_files(root: &Path) -> Vec<String> {
+fn library_files(root: &Path) -> Vec<std::path::PathBuf> {
     let mut v = walk(root);
     v.sort();
-    v
+    v.into_iter().map(Into::into).collect()
 }
 
 #[tokio::test]
@@ -791,7 +791,7 @@ async fn a_movie_crash_after_the_commit_is_finished_not_blocked_by_its_own_file(
         let folder = e.movies.join("The Matrix (1999)");
         let dest = folder.join(format!("{MATRIX}.mkv"));
         let before = library_files(&folder);
-        assert_eq!(before, [dest.display().to_string()], "{point}");
+        assert_eq!(before, std::slice::from_ref(&dest), "{point}");
         let bytes = std::fs::read(&dest).unwrap();
         assert_eq!(e.grab_row(&id).state, "completed", "{point}");
         e.tick().await;
@@ -1527,7 +1527,7 @@ async fn a_crash_at_any_point_is_undone_without_hard_links_or_stable_file_number
         let recovery = e.restart().await;
         assert_eq!(
             library_files(&e.tv.join("Parity Show")),
-            [old.display().to_string()],
+            std::slice::from_ref(&old),
             "{point}: {recovery}"
         );
         assert_eq!(std::fs::read(&old).unwrap(), original, "{point}");
@@ -1536,10 +1536,7 @@ async fn a_crash_at_any_point_is_undone_without_hard_links_or_stable_file_number
         assert_eq!(g.state, "imported", "{point}: {:?}", g.last_error);
         assert_eq!(
             library_files(&e.tv.join("Parity Show")),
-            [e.tv
-                .join(format!("Parity Show/Season 1/{proper}.mkv"))
-                .display()
-                .to_string()],
+            [e.tv.join(format!("Parity Show/Season 1/{proper}.mkv"))],
             "{point}"
         );
     }
