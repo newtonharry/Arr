@@ -145,11 +145,11 @@ impl Movie {
             self.in_cinemas
                 .as_deref()
                 .and_then(parse_date)
-                .map(|d| d + time::Duration::days(90))
+                .map(|d| d.saturating_add(time::Duration::days(90)))
         });
         match release {
             Some(d) => {
-                let at = d + time::Duration::days(delay_days.max(0));
+                let at = d.saturating_add(time::Duration::days(delay_days.max(0)));
                 if now >= at {
                     Availability::Available
                 } else {

@@ -2711,12 +2711,16 @@ async fn calendar(State(st): St, ApiQuery(q): ApiQuery<CalendarQuery>) -> ApiRes
     let parse = |s: Option<&str>, default: OffsetDateTime| -> Result<OffsetDateTime, ApiError> {
         match s {
             None => Ok(default),
-            Some(s) => OffsetDateTime::parse(s, &Rfc3339).map_err(|_| {
-                ApiError::bad_request(
-                    ErrorCode::InvalidQuery,
-                    "start/end must be RFC 3339 timestamps",
-                )
-            }),
+            Some(s) => OffsetDateTime::parse(s, &Rfc3339)
+                .ok()
+                // (an offset can push a time past the last year that exists)
+                .and_then(|t| t.checked_to_offset(time::UtcOffset::UTC))
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        ErrorCode::InvalidQuery,
+                        "start/end must be RFC 3339 timestamps",
+                    )
+                }),
         }
     };
     let start = parse(q.start.as_deref(), now - Duration::from_secs(86_400))?;

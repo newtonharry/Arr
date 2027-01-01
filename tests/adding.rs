@@ -25,6 +25,11 @@ async fn get(e: &Exec, path: &str) -> Value {
     v
 }
 
+async fn post(e: &Exec, path: &str, body: Value) -> (u16, Value) {
+    let (s, v, _) = e.json(e.post(path).json(&body)).await;
+    (s, v)
+}
+
 // ------------------------------------------------------------------ shows without a TVDB id
 
 #[tokio::test]
@@ -59,4 +64,32 @@ async fn a_show_without_a_tvdb_id_does_not_stand_for_every_other_one() {
         .into(),
         "{v}"
     );
+}
+
+// ------------------------------------------------------------------ dates at the edge
+
+#[tokio::test]
+async fn dates_at_the_end_of_time_are_answered() {
+    let e = patient().await;
+    let range = "start=9999-12-31T00:00:00Z&end=9999-12-31T23:59:59-23:59";
+    let (s, v, _) = e.json(e.get(&format!("/api/v1/calendar?{range}"))).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (400, Some("invalid_query")),
+        "{v}"
+    );
+    let (s, v) = post(
+        &e,
+        "/api/v1/library",
+        json!({ "media_id": "movie:tmdb:42", "metadata": {
+            "title": "Some Day", "year": 2100, "runtime_minutes": 90,
+            "original_language": "english", "in_cinemas": "9999-12-31" } }),
+    )
+    .await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(
+        v["acquisition_blockers"][0]["code"], "not_released_yet",
+        "{v}"
+    );
+    get(&e, "/api/v1/wanted").await;
 }
