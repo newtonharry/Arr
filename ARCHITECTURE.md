@@ -725,7 +725,9 @@ own title carries, and a wrong file under an event is the failure it exists to a
   only `likely` (one uploader and two cards are all the evidence): beside a prelims file of the
   same uploader it is sure, beside an explicit "Main Card" file it is the whole event. A rematch
   numeral ("Walker 2") that the schedule does not state is `likely`, unless the store holds an
-  earlier meeting of the pair. With neither number nor names, only a date in the title and no
+  earlier meeting of the pair. A given name written as an initial ("A. Pereira") has to be the
+  first letter of the stored one, and is `likely` then.
+  With neither number nor names, only a date in the title and no
   other card within a day, or the card's place ("PFL Tampa"), give a `likely`.
 - **A golf tournament** needs its name (all of the title's name words are the event's) and a day
   inside it (the source's end date is early by an evening, so the last day is allowed), and `Day N`

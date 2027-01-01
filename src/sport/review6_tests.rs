@@ -2123,3 +2123,42 @@ fn c48_youth_and_reserve_markers_written_as_letters_and_digits() {
         }
     }
 }
+
+// ------------------------------------------------------------------------------ G4
+
+fn fight(stored_name: &str, title: &str) -> Verdict {
+    let ev = stored("event:ufc:7003", stored_name, "2026-10-24T22:00:00Z");
+    judge_with(title, Some("2026-10-25T09:00:00Z"), &ev, false)
+}
+
+#[test]
+fn another_fighter_of_the_same_surname_is_not_this_one() {
+    let michel = "UFC Fight Night: Michel Pereira vs. Jones";
+    let alex = "UFC Fight Night: Alex Pereira vs. Jones";
+    for who in ["A. Pereira", "L. Pereira", "A Pereira", "Alex Pereira"] {
+        let v = fight(
+            michel,
+            &format!("UFC Fight Night {who} vs Jones Main Card 1080p WEB-DL H264-DARKSPORT"),
+        );
+        assert_eq!(
+            v.refusal(),
+            Some(RefusalCode::FightersMismatch),
+            "{who}: {v:?}"
+        );
+    }
+    // The right initial fits, and is only a letter: a person is asked.
+    let v = fight(
+        alex,
+        "UFC Fight Night A. Pereira vs Jones Main Card 1080p WEB-DL H264-DARKSPORT",
+    );
+    assert_eq!(reason(&v), Some("unverified_text"), "{v:?}");
+    assert!(!sure(&v));
+    // Names in full, and the surname alone, are as sure as they were.
+    for who in ["Alex Pereira", "Pereira"] {
+        let v = fight(
+            alex,
+            &format!("UFC Fight Night {who} vs Jones Main Card 1080p WEB-DL H264-DARKSPORT"),
+        );
+        assert!(sure(&v), "{who}: {v:?}");
+    }
+}

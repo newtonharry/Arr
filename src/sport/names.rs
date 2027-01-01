@@ -203,9 +203,24 @@ pub fn fighter_tokens(tokens: &[String]) -> Vec<String> {
     t
 }
 
+/// Whether the names are one but for a given name that one of them has as an initial only
+/// ("A. Pereira" and "Alex Pereira"). It fits, and does not say who it is: the matcher takes it
+/// as unverified.
+pub fn by_initial(a: &[String], b: &[String]) -> bool {
+    let (Some(x), Some(y)) = (a.first(), b.first()) else {
+        return false;
+    };
+    x != y
+        && a.len() > 1
+        && a[1..] == b[1..]
+        && (x.len() == 1 && y.starts_with(x.as_str()) || y.len() == 1 && x.starts_with(y.as_str()))
+}
+
 /// Two names for one fighter: equal, or one ends with the other (a surname, or a surname with
-/// a second part), with the last word the same. Hyphen and space are the same ("Cortes-Acosta"
-/// and "Cortes Acosta").
+/// a second part), with the last word the same; or equal but for an initial (`by_initial`).
+/// Hyphen and space are the same ("Cortes-Acosta" and "Cortes Acosta"). The words are compared
+/// whole: the "A." of "A. Pereira" is an initial, not an article, and the "L." of "L. Pereira"
+/// is not the end of "Michel".
 pub fn same_fighter(a: &[String], b: &[String]) -> bool {
     // (initials apart in the title, "B J Penn", are one word, as in the stored name)
     let (a, b) = (
@@ -215,7 +230,7 @@ pub fn same_fighter(a: &[String], b: &[String]) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    if title::key_from_tokens(&a) == title::key_from_tokens(&b) {
+    if a.concat() == b.concat() || by_initial(&a, &b) {
         return true;
     }
     let (short, long) = if a.len() <= b.len() {
@@ -223,9 +238,8 @@ pub fn same_fighter(a: &[String], b: &[String]) -> bool {
     } else {
         (&b, &a)
     };
-    long.ends_with(short)
-        || title::key_from_tokens(long).ends_with(&title::key_from_tokens(short))
-            && long.last() == short.last()
+    let joined = short.concat();
+    long.last() == short.last() && (0..long.len()).any(|i| long[i..].concat() == joined)
 }
 
 #[cfg(test)]
@@ -327,5 +341,20 @@ mod tests {
         assert!(same_fighter(&t("O'Malley Jr."), &t("Sean O'Malley")));
         assert!(!same_fighter(&t("Walker"), &t("Hill")));
         assert!(!same_fighter(&t("Acosta"), &t("Cortes Acosta Lopez")));
+    }
+
+    #[test]
+    fn an_initial_is_the_start_of_a_given_name_and_nothing_else() {
+        // (an "a" is not an article here, and an "l" is not the end of "Michel")
+        assert!(!same_fighter(&t("A. Pereira"), &t("Michel Pereira")));
+        assert!(!same_fighter(&t("L. Pereira"), &t("Michel Pereira")));
+        assert!(!same_fighter(&t("Michel Pereira"), &t("A. Pereira")));
+        assert!(!same_fighter(&t("A. Pereira"), &t("Alex Silva")));
+        assert!(same_fighter(&t("A. Pereira"), &t("Alex Pereira")));
+        assert!(same_fighter(&t("A. Pereira"), &t("Pereira")));
+        assert!(same_fighter(&t("Pereira"), &t("Michel Pereira")));
+        // Spaces inside a surname still do not matter.
+        assert!(same_fighter(&t("VanDen Berg"), &t("Joe Van Den Berg")));
+        assert!(same_fighter(&t("CortesAcosta"), &t("Cortes Acosta")));
     }
 }

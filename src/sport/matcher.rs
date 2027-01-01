@@ -352,7 +352,7 @@ fn same_pair_runs(
         }
         let (fr, fe) = (names::fighter_tokens(rr), names::fighter_tokens(ee));
         if fr.len() <= fe.len() {
-            return Some(suffix);
+            return Some(suffix && !names::by_initial(&fr, &fe));
         }
         let lead = &fr[..fr.len() - fe.len()];
         if lead_ok && lead.iter().all(|w| head.contains(w)) {
