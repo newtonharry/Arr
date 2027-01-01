@@ -1221,8 +1221,8 @@ impl Embedded {
                 .iter()
                 .find(|f| std::fs::symlink_metadata(output.join(f)).is_ok())
         {
-            return Err(invalid(format_args!(
-                "{} already exists at the destination and was not created by this app's engine; existing files are never overwritten",
+            return Err(crate::upstream::files_in_the_way(format_args!(
+                "{} already exists at the destination and was not created by this app's engine",
                 f.display()
             )));
         }
@@ -1305,11 +1305,28 @@ impl Embedded {
                             Ok(())
                         })
                         .await;
+                    // What the engine made before it stopped would be in the way of the next
+                    // try. None of these files was there before, and an empty one holds nothing.
+                    for f in t.files.iter().map(|f| output.join(f)) {
+                        if std::fs::symlink_metadata(&f).is_ok_and(|m| m.is_file() && m.len() == 0)
+                        {
+                            let _ = std::fs::remove_file(&f);
+                        }
+                    }
                 }
-                Err(invalid(format_args!(
-                    "the engine refused it ({}); existing files at the destination are never overwritten",
-                    failure_kind(&e)
-                )))
+                use std::io::ErrorKind as K;
+                let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>());
+                Err(match io.map(std::io::Error::kind) {
+                    Some(K::AlreadyExists) => {
+                        crate::upstream::files_in_the_way("a file is already at the destination")
+                    }
+                    // (a name this drive cannot hold is the torrent's own)
+                    None | Some(K::InvalidInput | K::InvalidFilename) => {
+                        invalid(format_args!("the engine refused it ({})", failure_kind(&e)))
+                    }
+                    // The drive's fault, not the torrent's: tried again.
+                    Some(_) => engine_failure("adding the torrent", &e),
+                })
             }
         }
     }

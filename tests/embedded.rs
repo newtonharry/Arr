@@ -786,23 +786,91 @@ async fn a_magnet_resolves_from_its_peer_and_unsafe_foreign_or_unaccounted_downl
         .as_str()
         .unwrap_or_else(|| panic!("{text}"))
         .to_string();
-    e.until(&foreign, "refused", |g| g.state == "failed").await;
+    e.until(&foreign, "refused", |g| {
+        g.attempts > 0 && g.last_error.is_some()
+    })
+    .await;
     let g = e.grab(&foreign);
-    assert_eq!(
-        g.failure.as_deref(),
-        Some("invalid_torrent"),
+    assert!(
+        g.last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("never overwritten"),
         "{:?}",
         g.last_error
     );
-    assert!(
+    // Not the release's fault: tried again, then given up on without a blocklist entry or a
+    // search (which would find the same release again).
+    assert_eq!((g.state.as_str(), g.active), ("unconfirmed", true));
+    let now = time::OffsetDateTime::now_utc();
+    for n in 1..=arr::downloads::MAX_SUBMIT_ATTEMPTS {
+        e.tick_at(now + time::Duration::hours(n)).await;
+    }
+    let g = e.grab(&foreign);
+    assert_eq!(
+        (g.state.as_str(), g.failure.as_deref(), g.retry.as_deref()),
+        ("failed", Some("submission_failed"), Some("none")),
+        "{:?}",
         g.last_error
-            .unwrap_or_default()
-            .contains("never overwritten")
     );
+    let (_, v, text) = e.json(e.get("/api/v1/blocklist")).await;
+    assert_eq!(v["items"], json!([]), "{text}");
     assert_eq!(
         std::fs::read(e.downloads.join(name)).unwrap(),
         b"someone else's file"
     );
+}
+
+#[cfg(unix)] // Unix permissions
+#[tokio::test]
+async fn a_disk_error_while_adding_is_tried_again_and_never_blames_the_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = start(Opts::default()).await;
+    let title = "Slow.Horses.S01E02.1080p.WEB-DL.x264-UM";
+    let files = vec![
+        (format!("{title}.mkv"), mkv(2)),
+        ("Info/readme.txt".to_string(), b"hello".to_vec()),
+    ];
+    // The download folder takes the first file and refuses the second.
+    let refused = e.downloads.join(title).join("Info");
+    std::fs::create_dir_all(&refused).unwrap();
+    std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(refused.join("x"), b"x").is_ok() {
+        eprintln!("running with privileges that ignore file modes; skipping");
+        return;
+    }
+    let (_, r) = e.publish(title, files, 1.5, false).await;
+    e.search_results("Slow Horses S01E02", vec![r]);
+    let (s, v, text) = e
+        .json(
+            e.post("/api/v1/plans")
+                .json(&json!({ "media_id": "episode:tvdb:372264:1:2", "execute": true })),
+        )
+        .await;
+    assert_eq!(s, 201, "{text}");
+    let id = v["plan"]["execution"]["grabs"][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("{text}"))
+        .to_string();
+    e.until(&id, "refused", |g| g.attempts > 0 && g.last_error.is_some())
+        .await;
+    let g = e.grab(&id);
+    assert_eq!(g.state, "unconfirmed", "{:?}", g.last_error);
+    assert!(
+        g.last_error
+            .as_deref()
+            .unwrap()
+            .contains("PermissionDenied"),
+        "{:?}",
+        g.last_error
+    );
+    let (_, v, text) = e.json(e.get("/api/v1/blocklist")).await;
+    assert_eq!(v["items"], json!([]), "{text}");
+    // The folder works again: what the failed add left behind is not in the way.
+    std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(0o755)).unwrap();
+    e.tick_at(time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+        .await;
+    e.until(&id, "imported", |g| g.state == "imported").await;
 }
 
 #[tokio::test]

@@ -2321,6 +2321,7 @@ pub async fn fail(
         "interactive" => policy.is_some_and(|p| p.redownload_failed_interactive),
         _ => policy.is_some_and(|p| p.redownload_failed),
     } && code != "foreign_torrent"
+        && !crate::upstream::describes_files_in_the_way(message)
         // A payload that was not what it claimed (wrong item or quality) is replaced
         // automatically: the request still stands.
         || matches!(code, "wrong_payload" | "wrong_quality" | "wrong_language"))
