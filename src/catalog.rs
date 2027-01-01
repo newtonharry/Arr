@@ -352,7 +352,10 @@ impl CatalogIndex {
             }
         }
         for (i, s) in idx.catalog.series.iter().enumerate() {
-            idx.series_by_tvdb.entry(s.tvdb_id).or_default().push(i);
+            // (0: the show has no TVDB id)
+            if s.tvdb_id > 0 {
+                idx.series_by_tvdb.entry(s.tvdb_id).or_default().push(i);
+            }
             if let Some(tvmaze) = s.tvmaze_id {
                 idx.series_by_tvmaze.entry(tvmaze).or_default().push(i);
             }

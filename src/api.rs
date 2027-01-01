@@ -5177,13 +5177,13 @@ async fn ideas(State(st): St, headers: HeaderMap) -> ApiResult {
         })
         .map(|(s, scores)| {
             let key = s.tvdb.map_or(SeriesKey::Tvmaze(s.id), SeriesKey::Tvdb);
-            let found: Vec<&crate::catalog::Series> = [
-                SeriesKey::Tvdb(s.tvdb.unwrap_or(0)),
-                SeriesKey::Tvmaze(s.id),
-            ]
-            .into_iter()
-            .filter_map(|k| index.series(k))
-            .collect();
+            let found: Vec<&crate::catalog::Series> = s
+                .tvdb
+                .map(SeriesKey::Tvdb)
+                .into_iter()
+                .chain([SeriesKey::Tvmaze(s.id)])
+                .filter_map(|k| index.series(k))
+                .collect();
             let in_library = found
                 .iter()
                 .any(|x| x.monitored && managed(&x.provenance.source_app));

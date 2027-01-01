@@ -228,9 +228,10 @@ async fn load_show(st: &Arc<AppState>, key: SeriesKey) -> Result<Show, ApiError>
         SeriesKey::Tvdb(n) => Some(n),
         SeriesKey::Tvmaze(_) => None,
     }
-    .or_else(|| catalog.as_ref().map(|s| s.tvdb_id))
+    .or_else(|| catalog.as_ref().map(|s| s.tvdb_id).filter(|t| *t > 0))
     .or_else(|| target.as_ref().and_then(|t| t.tvdb_id))
-    .or_else(|| show.as_ref().and_then(|s| s.externals.thetvdb));
+    .or_else(|| show.as_ref().and_then(|s| s.externals.thetvdb))
+    .filter(|t| *t > 0);
     let imdb = catalog
         .as_ref()
         .and_then(|s| s.imdb_id.clone())
