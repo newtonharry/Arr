@@ -940,3 +940,25 @@ async fn a_finished_grab_whose_import_failed_still_owes_its_seeding() {
     cancel(&e, &i.id, "torrent_and_data").await;
     assert!(!e.fake.lock().unwrap().torrents.contains_key(&i.hash));
 }
+
+#[tokio::test]
+async fn cancelling_a_shared_download_asks_about_its_unmet_seed_goal_too() {
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    another_grab(&e, &i.id, NEW, DOWNLOADING);
+    let (s, v, _) = e
+        .json(
+            e.post(&format!("/api/v1/queue/{}/cancel", i.id))
+                .json(&json!({ "remove": "torrent_and_data" })),
+        )
+        .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (409, Some("seed_criteria_unmet")),
+        "{v}"
+    );
+    assert_eq!(e.grab_row(&i.id).cleanup, "seeding");
+    cancel(&e, &i.id, "torrent_and_data").await;
+    assert_eq!(e.grab_row(&i.id).cleanup, "none");
+    assert_untouched(&e, &i);
+}

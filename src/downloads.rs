@@ -2953,6 +2953,28 @@ pub async fn cancel_locked(st: &AppState, id: &str, o: CancelOptions) -> Result<
         _ => None,
     };
     let shared = other.is_some();
+    // (also when another download keeps the torrent: this one's goal goes with it)
+    if o.removal == Removal::TorrentAndData
+        && !o.ignore_seed_criteria
+        && let Some(t) = &torrent
+        && t.progress >= 1.0
+    {
+        let prefs = st.client.as_ref().expect("client").preferences().await.ok();
+        let secs = seeding_secs(st, t).await;
+        if let Seed::Unmet { reason } | Seed::Unknown { reason } = seed_criteria(
+            t,
+            secs,
+            prefs.as_ref(),
+            g.seed_ratio,
+            g.seed_time_minutes,
+            true,
+        ) {
+            return Err(ActionError::Conflict(
+                "seed_criteria_unmet",
+                format!("{reason}; pass ignore_seed_criteria = true to remove it anyway"),
+            ));
+        }
+    }
     match (o.removal, &torrent, &qb) {
         // Another download uses the torrent: only this one is cancelled. An incomplete torrent
         // is still stopped when no other download is waiting for the rest of it.
@@ -2977,39 +2999,20 @@ pub async fn cancel_locked(st: &AppState, id: &str, o: CancelOptions) -> Result<
                 "cancelled; the torrent was removed from {cname} and its data kept on disk"
             );
         }
-        (Removal::TorrentAndData, Some(t), Some(_)) => {
-            if !o.ignore_seed_criteria && t.progress >= 1.0 {
-                let prefs = st.client.as_ref().expect("client").preferences().await.ok();
-                let secs = seeding_secs(st, t).await;
-                if let Seed::Unmet { reason } | Seed::Unknown { reason } = seed_criteria(
-                    t,
-                    secs,
-                    prefs.as_ref(),
-                    g.seed_ratio,
-                    g.seed_time_minutes,
-                    true,
-                ) {
-                    return Err(ActionError::Conflict(
-                        "seed_criteria_unmet",
-                        format!("{reason}; pass ignore_seed_criteria = true to remove it anyway"),
-                    ));
-                }
+        (Removal::TorrentAndData, Some(t), Some(_)) => match prepare_removal(st, &g, t).await {
+            Ok(files) => {
+                journal_removal(
+                    st,
+                    &g,
+                    &files,
+                    "explicit removal requested with cancel",
+                    now,
+                )
+                .await?;
+                detail = "cancelled; removing the torrent and its download data".into();
             }
-            match prepare_removal(st, &g, t).await {
-                Ok(files) => {
-                    journal_removal(
-                        st,
-                        &g,
-                        &files,
-                        "explicit removal requested with cancel",
-                        now,
-                    )
-                    .await?;
-                    detail = "cancelled; removing the torrent and its download data".into();
-                }
-                Err(why) => return Err(ActionError::Conflict("cleanup_blocked", why)),
-            }
-        }
+            Err(why) => return Err(ActionError::Conflict("cleanup_blocked", why)),
+        },
         _ => {}
     }
     let blocklist = o.blocklist;
