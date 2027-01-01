@@ -3,7 +3,8 @@
 # stops and removes nothing real):
 #
 #   - a program folder shared with other programs, and an Arr folder with something else in it, stay
-#     with what isn't Arr's, and everything of Arr's goes; a video among Arr's files stays too;
+#     with what isn't Arr's, and everything of Arr's goes; a video among Arr's files stays too, and
+#     so does a copy of the database someone made;
 #   - a folder whose config.toml isn't Arr's stays as it was;
 #   - the updater goes back from a release that never answers, skips it in the hourly runs, tries it
 #     again when asked, and keeps one failed copy of each program. One whose files couldn't be put
@@ -37,7 +38,8 @@ function Fill-Bin {
 function Fill-State {
 	New-Item -ItemType Directory -Force "$state\secrets", "$state\imports\imp-1", "$state\art" | Out-Null
 	Set-Content "$state\config.toml" "[server]`napi_token_file = `"secrets/api_token`""
-	foreach ($f in 'secrets\api_token', 'imports\imp-1\settings.json', 'art\1.jpg', 'state.sqlite', 'state.sqlite-wal', 'arr.log') { Set-Content "$state\$f" 'x' }
+	foreach ($f in 'secrets\api_token', 'imports\imp-1\settings.json', 'art\1.jpg', 'state.sqlite', 'state.sqlite-wal', 'web.sqlite', 'web.sqlite-shm',
+		'oauth.sqlite', 'oauth.sqlite-journal', '.config.toml.tmp-0a1b2c3d4e5f', 'arr.log') { Set-Content "$state\$f" 'x' }
 }
 function Uninstall { Get-Content uninstall.ps1 -Raw | Invoke-Expression }
 
@@ -50,6 +52,8 @@ try {
 	New-Item -ItemType Directory "$bin\tools", "$state\my films" | Out-Null
 	Set-Content "$bin\other.exe" 'mine'; Set-Content "$bin\tools\a.txt" 'mine'
 	Set-Content "$state\my films\film.txt" 'mine'; Set-Content "$state\imports\imp-1\film.mkv" 'mine'
+	$mine = '.notes.tmp-old', 'oauth.sqlite-copy', 'state.sqlite.backup', 'web.sqlite.old'
+	foreach ($f in $mine) { Set-Content "$state\$f" 'mine' }
 	$env:ARR_DRY_RUN = '1'
 	Uninstall
 	$env:ARR_DRY_RUN = $null
@@ -59,7 +63,7 @@ try {
 	if ($left -ne 'ngrok.exe, other.exe, tools') { Fail "the shared program folder holds: $left" }
 	if (-not (Test-Path "$bin\tools\a.txt")) { Fail 'a file in a folder next to Arr was deleted' }
 	$left = @(Get-ChildItem $state | ForEach-Object { $_.Name } | Sort-Object) -join ', '
-	if ($left -ne 'imports, my films') { Fail "Arr's folder holds: $left" }
+	if ($left -ne ((@('imports', 'my films') + $mine | Sort-Object) -join ', ')) { Fail "Arr's folder holds: $left" }
 	if (-not (Test-Path "$state\my films\film.txt") -or -not (Test-Path "$state\imports\imp-1\film.mkv")) { Fail 'a file that is not Arr''s was deleted' }
 
 	Write-Host '== folders that hold only Arr go completely'

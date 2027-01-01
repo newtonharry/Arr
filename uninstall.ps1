@@ -187,11 +187,16 @@ function Uninstall-Arr {
 		}
 		$key.Close()
 		if ($arrData) {
-			$null = Remove-Own $StateDir @('config.toml', 'config.toml.new', 'config.toml.failed', 'config.toml.before-indexers',
-				'secrets', 'imports', 'art', 'embedded', 'rerun-backup', 'state.sqlite*', 'web.sqlite*', 'oauth.sqlite*',
+			$own = @('config.toml', 'config.toml.new', 'config.toml.failed', 'config.toml.before-indexers',
+				'secrets', 'imports', 'art', 'embedded', 'rerun-backup',
 				'active-import.json', 'default-indexers', 'ngrok.yml', 'setup-choices', 'setup-unfinished', 'setup.lock',
 				'arr.log', 'arr.log.old', 'tunnel.log', 'update.log', 'update-status.json', 'update-status.json.new',
-				'update-requested', 'update-by-hand', '.*.tmp-*')
+				'update-requested', 'update-by-hand')
+			# The databases with SQLite's own files next to them, not a copy you made (state.sqlite.backup).
+			foreach ($d in 'state.sqlite', 'web.sqlite', 'oauth.sqlite') { $own += @($d, "$d-wal", "$d-shm", "$d-journal") }
+			# What an interrupted write leaves: .NAME.tmp- and 12 hex digits (src/fsutil.rs).
+			$own += '.*.tmp-' + '[0-9a-f]' * 12
+			$null = Remove-Own $StateDir $own
 		} elseif (-not $stateIsArrs -and (Test-Path $StateDir)) {
 			Say "  kept ${StateDir}: it doesn't look like Arr's folder"
 		} elseif (Test-Path $StateDir) {
