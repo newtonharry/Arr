@@ -1182,7 +1182,7 @@ pub fn remember_request(
 
 /// The wait before the next try of a request that was tried `attempts` times before this one.
 fn request_delay(attempts: i64, retry: Duration) -> Duration {
-    doubled(retry, attempts.min(5), Duration::from_secs(86_400))
+    doubled(retry, attempts, Duration::from_secs(86_400))
 }
 
 /// Counts a try of an active request that ended in an error (not an outage), to be retried
@@ -1224,7 +1224,7 @@ fn outage_delay(
         .map(|t| t + request_delay(attempts - 1, retry))
         .and_then(|due| Duration::try_from(now - due).ok())
         .unwrap_or_default();
-    overdue.min(REQUEST_OUTAGE_MAX).max(retry)
+    overdue.max(retry).min(REQUEST_OUTAGE_MAX)
 }
 
 pub fn settle_request(

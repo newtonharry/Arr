@@ -277,6 +277,36 @@ async fn a_request_waits_longer_the_longer_an_outage_lasts() {
 }
 
 #[tokio::test]
+async fn a_short_first_retry_still_grows_to_a_day() {
+    let e = start_exec(ExecOptions {
+        request_retry_minutes: Some(5),
+        ..Default::default()
+    })
+    .await;
+    unfound_request(&e).await;
+    set_mode(&e, Mode::Status(401));
+    let w = waits(&e, 6).await;
+    assert_eq!(
+        w[..10],
+        [10, 20, 40, 80, 160, 320, 640, 1280, 1440, 1440],
+        "{w:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_long_first_retry_does_not_outlast_the_longest_wait_for_an_outage() {
+    let e = start_exec(ExecOptions {
+        request_retry_minutes: Some(24 * 60),
+        ..Default::default()
+    })
+    .await;
+    unfound_request(&e).await;
+    set_mode(&e, Mode::Status(503));
+    let w = waits(&e, 3).await;
+    assert!(!w.is_empty() && w.iter().all(|m| *m == 6 * 60), "{w:?}");
+}
+
+#[tokio::test]
 async fn a_request_stopped_during_its_failing_search_stays_stopped() {
     let e = start_exec(ExecOptions::default()).await;
     unfound_request(&e).await;

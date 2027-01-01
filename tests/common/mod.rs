@@ -1926,6 +1926,8 @@ pub struct ExecOptions {
     pub categories: Option<(&'static str, &'static str)>,
     /// `[automation] stall_timeout_minutes` (default: the configuration's default).
     pub stall_timeout_minutes: Option<u64>,
+    /// `[automation] request_retry_minutes` (default: the configuration's default).
+    pub request_retry_minutes: Option<u64>,
     /// Managed: add the standard titles (see `seed_library`) before the test starts.
     pub library: bool,
     /// Managed: configure `[plex]` against the mock (the default stack has it).
@@ -1970,6 +1972,7 @@ impl Default for ExecOptions {
             tmdb: false,
             categories: None,
             stall_timeout_minutes: None,
+            request_retry_minutes: None,
             library: true,
             plex: true,
             execution: true,
@@ -2296,7 +2299,7 @@ fn managed_config(
          {indexer}{tvmaze}{tmdb}{sports}{execution}\
          [migration]\nmode = \"coexistence\"\n\
          [library]\nmovies = '{movies}'\ntv = '{tv}'\nsample_detection = {sample}\nprobe_timeout_secs = 30\n{library_extra}\
-         [automation]\npoll_seconds = 3600\n{stall}\
+         [automation]\npoll_seconds = 3600\n{stall}{request_retry}\
          {plex}{extra}",
         timeout = if o.server_extra.contains("request_timeout_secs") {
             ""
@@ -2312,6 +2315,10 @@ fn managed_config(
         stall = o
             .stall_timeout_minutes
             .map(|m| format!("stall_timeout_minutes = {m}\n"))
+            .unwrap_or_default(),
+        request_retry = o
+            .request_retry_minutes
+            .map(|m| format!("request_retry_minutes = {m}\n"))
             .unwrap_or_default(),
     )
 }
