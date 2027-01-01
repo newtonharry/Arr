@@ -580,9 +580,14 @@ fn root_of(st: &AppState, e: &Entry) -> Result<PathBuf, ApiError> {
 }
 
 /// `POST /bin/{delete_id}/restore`: puts the files back where they were. A file whose place
-/// is taken stays in the bin and is reported. Nothing is wanted again.
+/// is taken stays in the bin and is reported. Nothing is wanted again. Like a delete, it runs
+/// as its own task, so that the files never go back without their record.
 pub(super) async fn restore(State(st): St, Path(delete_id): Path<String>) -> ApiResult {
     st.loaded()?;
+    to_the_end("restore", restore_unit(st, delete_id)).await
+}
+
+async fn restore_unit(st: Arc<AppState>, delete_id: String) -> ApiResult {
     let _guard = trash::LOCK.lock().await;
     let now = OffsetDateTime::now_utc();
     let e = find(&st, &delete_id).await?;

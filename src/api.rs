@@ -746,6 +746,17 @@ impl AppState {
     }
 }
 
+/// Runs work that must not stop halfway as its own task, and waits for it. A request that is
+/// dropped (the server deadline, a client that gives up) then only loses the answer.
+async fn to_the_end(
+    what: &'static str,
+    work: impl Future<Output = ApiResult> + Send + 'static,
+) -> ApiResult {
+    tokio::spawn(work)
+        .await
+        .map_err(|e| ApiError::internal(what, e))?
+}
+
 fn refused_wrong_payload(plan: &Plan) -> bool {
     plan.execution
         .refused

@@ -5,10 +5,14 @@
 mod common;
 
 use arr::api;
+use axum::body::Body;
 use common::*;
 use serde_json::{Value, json};
 use std::time::Duration;
 use time::OffsetDateTime;
+use tower::ServiceExt;
+const RELOADED: &str =
+    "The Matrix Reloaded (2003)/The.Matrix.Reloaded.2003.1080p.WEB-DL.x264-OLD.mkv";
 
 /// A server whose indexer and requests may be held for as long as a test needs.
 async fn patient() -> Exec {
@@ -21,10 +25,45 @@ async fn patient() -> Exec {
     .await
 }
 
+async fn wait_for(what: &str, ready: impl Fn() -> bool) {
+    for _ in 0..6000 {
+        if ready() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never happened: {what}");
+}
+
 fn searched(e: &Exec, query: &str) -> bool {
     let q = format!("q={}", query.replace(' ', "+"));
     let log = e.mock.lock().unwrap().log.clone();
     log.iter().any(|l| l.split('&').any(|p| p == q))
+}
+
+/// Sends a request in-process and drops it once `until` holds, as a server does whose caller
+/// has gone or whose deadline passed.
+async fn give_up(e: &Exec, path: &str, body: Value, until: impl Fn() -> bool) {
+    let req = axum::http::Request::post(path)
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    tokio::select! {
+        r = api::router(e.state.clone()).oneshot(req) => panic!("answered: {}", r.unwrap().status()),
+        () = wait_for("the point to give up at", until) => {}
+    }
+}
+
+/// `f` holds within a minute.
+async fn eventually<F: Future<Output = bool>>(what: &str, f: impl Fn() -> F) {
+    for _ in 0..600 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never happened: {what}");
 }
 
 async fn get(e: &Exec, path: &str) -> Value {
@@ -36,6 +75,39 @@ async fn get(e: &Exec, path: &str) -> Value {
 async fn post(e: &Exec, path: &str, body: Value) -> (u16, Value) {
     let (s, v, _) = e.json(e.post(path).json(&body)).await;
     (s, v)
+}
+
+#[tokio::test]
+async fn a_restore_dropped_after_the_files_moved_still_records_them() {
+    let e = patient().await;
+    let original = e.movies.join(RELOADED);
+    let scope = json!({ "media_id": "movie:tmdb:604" });
+    let (_, p) = post(&e, "/api/v1/delete/preview", scope).await;
+    let (s, v) = post(
+        &e,
+        "/api/v1/delete",
+        json!({ "media_id": "movie:tmdb:604", "token": p["token"] }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert!(!original.exists());
+    let id = v["delete_id"].as_str().unwrap();
+    let point = (e.movies.clone(), "hold_after_restore");
+    arr::trash::TEST_AT.lock().unwrap().push(point.clone());
+    give_up(
+        &e,
+        &format!("/api/v1/bin/{id}/restore"),
+        Value::Null,
+        || original.exists(),
+    )
+    .await;
+    eventually("the bin is empty and the movie owned", || async {
+        let bin = get(&e, "/api/v1/bin").await;
+        let lib = get(&e, "/api/v1/library/movies?q=reloaded").await;
+        bin["entries"] == json!([]) && lib["items"][0]["has_file"] == true
+    })
+    .await;
+    arr::trash::TEST_AT.lock().unwrap().retain(|p| *p != point);
 }
 
 // ------------------------------------------------------------------ wanted, by scope
