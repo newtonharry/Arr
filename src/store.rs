@@ -359,6 +359,17 @@ fn bind(c: &Connection, key: &str, fingerprint: &str, plan_id: &str) -> Result<(
     Ok(())
 }
 
+/// The stored plan `id`, if someone cancelled it or another plan took its place.
+pub fn overtaken(c: &Connection, id: &str) -> Result<Option<Plan>> {
+    let json: Option<String> = c
+        .query_row("SELECT plan_json FROM plans WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let plan = json.map(decode).transpose()?;
+    Ok(plan.filter(|p| p.state == PlanState::Cancelled || p.superseded_by.is_some()))
+}
+
 fn active_plan(c: &Connection, target: &str) -> Result<Option<Plan>> {
     c.query_row(
         "SELECT plan_json FROM plans WHERE target = ?1 AND active = 1",
@@ -626,8 +637,34 @@ impl Store {
         idempotency: Option<(String, String)>,
         replace: bool,
     ) -> Result<CreateOutcome> {
+        self.insert(plan, idempotency, replace, None).await
+    }
+
+    /// Atomically inserts `plan`, superseding the active one. When it is to replace the plan
+    /// `failed` and that one was cancelled or superseded meanwhile, nothing is inserted and
+    /// `failed` is returned as `Existing`.
+    pub async fn create_replacement(
+        &self,
+        plan: Plan,
+        failed: Option<String>,
+    ) -> Result<CreateOutcome> {
+        self.insert(plan, None, true, failed).await
+    }
+
+    async fn insert(
+        &self,
+        plan: Plan,
+        idempotency: Option<(String, String)>,
+        replace: bool,
+        failed: Option<String>,
+    ) -> Result<CreateOutcome> {
         self.with(move |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(f) = &failed
+                && let Some(p) = overtaken(&tx, f)?
+            {
+                return Ok(CreateOutcome::Existing(p));
+            }
             if let Some((key, fp)) = &idempotency
                 && let Some(outcome) = check_key(&tx, key, fp)?
             {

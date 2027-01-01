@@ -19,7 +19,7 @@ use crate::prowlarr::ProwlarrClient;
 use crate::qbit::Qbit;
 use crate::search::{self, SearchInputs};
 use crate::settings::{MediaKind, Settings};
-use crate::store::{CreateOutcome, Store};
+use crate::store::{self, CreateOutcome, Store};
 use crate::target::{Resolver, Target};
 use crate::worker::{self, Worker};
 use crate::{fsutil, openapi};
@@ -478,26 +478,58 @@ impl AppState {
         origin: &'static str,
         now: OffsetDateTime,
     ) -> Result<Acquired, ApiError> {
+        self.acquire_instead_of(None, requested, revisions, execute, origin, now)
+            .await
+    }
+
+    /// `acquire`, to replace the plan `failed`. If that one is cancelled or superseded before
+    /// the new plan is stored, it is returned as it stands and nothing is executed.
+    async fn acquire_instead_of(
+        &self,
+        failed: Option<String>,
+        requested: MediaId,
+        revisions: bool,
+        execute: bool,
+        origin: &'static str,
+        now: OffsetDateTime,
+    ) -> Result<Acquired, ApiError> {
         let lock = self.title_lock(requested);
         let _one = lock.lock().await;
         let mut last = self
-            .acquire_once(requested, revisions, execute, origin, now)
+            .acquire_once(failed, requested, revisions, execute, origin, now)
             .await?;
         // A candidate whose payload contradicted the item was blocklisted at submission:
-        // search again for a valid alternative (bounded).
+        // search again for a valid alternative (bounded). A retry is registered only when that
+        // is over: the plan may be cancelled, or another one made, during the search.
+        let executed = execute && self.cfg.execution_enabled;
+        let mut failure = None;
         for _ in 0..3 {
-            if !(execute && self.cfg.execution_enabled && wants_replacement(&last.plan)) {
+            if !(executed && wants_replacement(&last.plan)) {
                 break;
             }
-            last = self
-                .acquire_once(requested, revisions, execute, origin, now)
-                .await?;
+            let failed = Some(last.plan.id.clone());
+            match self
+                .acquire_once(failed, requested, revisions, execute, origin, now)
+                .await
+            {
+                Ok(a) => last = a,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
         }
-        Ok(last)
+        if executed {
+            self.track_request(&last.plan, now)
+                .await
+                .map_err(internal("request"))?;
+        }
+        failure.map_or(Ok(last), Err)
     }
 
     async fn acquire_once(
         &self,
+        failed: Option<String>,
         requested: MediaId,
         revisions: bool,
         execute: bool,
@@ -534,13 +566,14 @@ impl AppState {
             .with(move |c| downloads::save_links(c, &links, now))
             .await
             .map_err(internal("links"))?;
-        let plan = match self
+        let (created, plan) = match self
             .store
-            .create(built.plan, None, true)
+            .create_replacement(built.plan, failed)
             .await
             .map_err(internal("plan insert"))?
         {
-            CreateOutcome::Created(p) | CreateOutcome::Existing(p) => p,
+            CreateOutcome::Created(p) => (true, p),
+            CreateOutcome::Existing(p) => (false, p),
             CreateOutcome::IdempotencyConflict => return Err(key_reused()),
         };
         let plan = if execute
@@ -553,15 +586,7 @@ impl AppState {
         } else {
             plan
         };
-        if execute && self.cfg.execution_enabled {
-            self.track_request(&plan, now)
-                .await
-                .map_err(internal("request"))?;
-        }
-        Ok(Acquired {
-            plan,
-            created: true,
-        })
+        Ok(Acquired { plan, created })
     }
 
     /// What an explicit execution leaves to do: a payload that contradicted the item (now
@@ -575,7 +600,8 @@ impl AppState {
     ) -> Result<(Plan, bool), ApiError> {
         if wants_replacement(&plan) {
             let a = self
-                .acquire(
+                .acquire_instead_of(
+                    Some(plan.id),
                     plan.requested_target,
                     revisions,
                     true,
@@ -583,7 +609,7 @@ impl AppState {
                     OffsetDateTime::now_utc(),
                 )
                 .await?;
-            return Ok((a.plan, true));
+            return Ok((a.plan, a.created));
         }
         self.track_request(&plan, now)
             .await
@@ -623,7 +649,7 @@ impl AppState {
                         | UnitStatus::NotSearched
                 )
             });
-        let (target, media) = (plan.target, plan_media(plan.target));
+        let (id, target, media) = (plan.id.clone(), plan.target, plan_media(plan.target));
         let summary = if refused_uncovered {
             format!(
                 "{}: {} ({})",
@@ -657,7 +683,10 @@ impl AppState {
         );
         self.store
             .with(move |c| {
-                if open && !library::still_wanted(c, target)? {
+                if open && store::overtaken(c, &id)?.is_some() {
+                    // Cancelled, or another plan is in charge now: a retry would replace that.
+                    Ok(())
+                } else if open && !library::still_wanted(c, target)? {
                     // Stopped or removed during the search: that ended the request.
                     worker::settle_request(c, target, "cancelled", "no longer wanted", now)
                 } else if open {
@@ -821,9 +850,10 @@ async fn to_the_end(
 }
 
 /// Whether an executed plan is replaced by a fresh one: a payload was not what it claimed (and
-/// nobody cancelled the plan meanwhile).
+/// nobody cancelled the plan or made another one meanwhile).
 fn wants_replacement(plan: &Plan) -> bool {
     plan.state != PlanState::Cancelled
+        && plan.superseded_by.is_none()
         && plan
             .execution
             .refused

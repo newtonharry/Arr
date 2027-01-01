@@ -30,6 +30,18 @@ async fn patient() -> Exec {
     .await
 }
 
+/// The same, whose indexer answers a second search while one is held.
+async fn patient_for_two() -> Exec {
+    start_exec(ExecOptions {
+        tmdb: true,
+        indexer_concurrency: 2,
+        indexer_timeout_secs: 120,
+        server_extra: "request_timeout_secs = 120\n".into(),
+        ..Default::default()
+    })
+    .await
+}
+
 fn publish(e: &Exec, title: &str, gib: f64) -> (String, Value) {
     e.publish(
         title,
@@ -45,6 +57,17 @@ fn matrix(e: &Exec) -> String {
     let (hash, rel) = publish(e, MATRIX, 0.05);
     e.search_results(MATRIX_SEARCH, vec![rel]);
     hash
+}
+
+/// The best copy of The Matrix holds another movie; the next one is right.
+fn wrong_matrix_first(e: &Exec) {
+    let claimed = "The.Matrix.1999.1080p.WEB-DL.x264-FAKE";
+    let inside = "Wrong.Movie.2001.1080p.WEB-DL.x264-FAKE";
+    let files = vec![(format!("{inside}.mkv"), mkv(2))];
+    let (_, mut fake) = e.publish(claimed, inside, files, 0.05, false);
+    fake["seeders"] = json!(900);
+    let (_, good) = publish(e, MATRIX, 0.05);
+    e.search_results(MATRIX_SEARCH, vec![fake, good]);
 }
 
 /// The first two episodes of Parity Partial S02 as separate copies, the show being here.
@@ -83,10 +106,15 @@ fn hold_downloads(e: &Exec) -> Arc<Notify> {
     gate
 }
 
-fn searched(e: &Exec, query: &str) -> bool {
+fn searches(e: &Exec, query: &str) -> usize {
     let q = format!("q={}", query.replace(' ', "+"));
     let log = e.mock.lock().unwrap().log.clone();
-    log.iter().any(|l| l.split('&').any(|p| p == q))
+    let asked = |l: &&String| l.split('&').any(|p| p == q);
+    log.iter().filter(asked).count()
+}
+
+fn searched(e: &Exec, query: &str) -> bool {
+    searches(e, query) > 0
 }
 
 fn fetched(e: &Exec) -> usize {
@@ -318,39 +346,127 @@ async fn a_plan_with_a_download_already_queued_cannot_be_cancelled() {
 
 #[tokio::test]
 async fn a_plan_replaced_while_it_fetches_leaves_the_new_plan_in_charge() {
-    // (the indexer answers the new plan's search while the fetch is held)
-    let e = start_exec(ExecOptions {
-        tmdb: true,
-        indexer_concurrency: 2,
-        indexer_timeout_secs: 120,
-        server_extra: "request_timeout_secs = 120\n".into(),
-        ..Default::default()
-    })
-    .await;
-    matrix(&e);
-    let old = shadow_plan(&e, "movie:tmdb:603").await;
+    for wrong in [false, true] {
+        let e = patient_for_two().await;
+        if wrong {
+            wrong_matrix_first(&e);
+        } else {
+            matrix(&e);
+        }
+        let old = shadow_plan(&e, "movie:tmdb:603").await;
+        let gate = hold_downloads(&e);
+        let run = tokio::spawn(e.post(&format!("/api/v1/plans/{old}/execute")).send());
+        wait_for("the fetch", || fetched(&e) == 1).await;
+        let again = json!({ "media_id": "movie:tmdb:603", "replan": true });
+        let (s, v) = post(&e, "/api/v1/plans", again).await;
+        assert_eq!(s, 201, "{v}");
+        let new = v["plan"]["id"].as_str().unwrap().to_string();
+        gate.notify_one();
+        let r = run.await.unwrap().unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v = get(&e, &format!("/api/v1/plans/{old}")).await;
+        assert_eq!(
+            (
+                v["plan"]["state"].as_str(),
+                v["plan"]["superseded_by"].as_str()
+            ),
+            (Some("superseded"), Some(new.as_str())),
+            "{v}"
+        );
+        let v = get(&e, &format!("/api/v1/plans/{new}")).await;
+        assert_eq!(v["plan"]["state"], "shadow_planned", "{v}");
+        assert_eq!(queued(&e).await, 0);
+        // (a retry would replace the new plan and download by itself)
+        assert_eq!(active_requests(&e).await, Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_plan_replaced_between_two_downloads_is_not_retried() {
+    let e = patient_for_two().await;
+    two_episodes(&e);
+    e.add("season:tvdb:999005:2").await;
+    let old = shadow_plan(&e, "season:tvdb:999005:2").await;
     let gate = hold_downloads(&e);
+    gate.notify_one();
     let run = tokio::spawn(e.post(&format!("/api/v1/plans/{old}/execute")).send());
-    wait_for("the fetch", || fetched(&e) == 1).await;
-    let again = json!({ "media_id": "movie:tmdb:603", "replan": true });
+    wait_for("the second fetch", || fetched(&e) == 2).await;
+    let again = json!({ "media_id": "season:tvdb:999005:2", "replan": true });
     let (s, v) = post(&e, "/api/v1/plans", again).await;
     assert_eq!(s, 201, "{v}");
-    let new = v["plan"]["id"].as_str().unwrap().to_string();
     gate.notify_one();
-    let r = run.await.unwrap().unwrap();
-    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = run.await.unwrap().unwrap().json().await.unwrap();
+    assert_eq!(v["plan"]["state"], "download_queued", "{v}");
+    assert_eq!(queued(&e).await, 1);
+    assert_eq!(active_requests(&e).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_get_that_replaces_an_older_plan_is_still_retried() {
+    let e = patient().await;
+    let hash = matrix(&e);
+    let old = shadow_plan(&e, "movie:tmdb:603").await;
+    e.mock.lock().unwrap().torrents.remove(&hash);
+    let body = json!({ "media_id": "movie:tmdb:603" });
+    let (s, v) = post(&e, "/api/v1/quick-add", body).await;
+    assert_eq!(s, 200, "{v}");
     let v = get(&e, &format!("/api/v1/plans/{old}")).await;
-    assert_eq!(
-        (
-            v["plan"]["state"].as_str(),
-            v["plan"]["superseded_by"].as_str()
-        ),
-        (Some("superseded"), Some(new.as_str())),
-        "{v}"
-    );
-    let v = get(&e, &format!("/api/v1/plans/{new}")).await;
-    assert_eq!(v["plan"]["state"], "shadow_planned", "{v}");
-    assert_eq!(queued(&e).await, 0);
+    assert_eq!(v["plan"]["state"], "superseded", "{v}");
+    assert_eq!(active_requests(&e).await, ["movie:tmdb:603"]);
+}
+
+/// A download was not what it claimed, and during the search for another one the person
+/// cancels the plan, or makes a new one: nothing else is downloaded.
+#[tokio::test]
+async fn a_plan_ended_during_the_search_for_a_replacement_is_not_replaced() {
+    for (by_id, cancel) in [(true, true), (false, true), (true, false), (false, false)] {
+        let e = patient_for_two().await;
+        wrong_matrix_first(&e);
+        let (path, body) = if by_id {
+            let id = shadow_plan(&e, "movie:tmdb:603").await;
+            (format!("/api/v1/plans/{id}/execute"), Value::Null)
+        } else {
+            let body = json!({ "media_id": "movie:tmdb:603" });
+            ("/api/v1/quick-add".into(), body)
+        };
+        let gate = hold_query(&e, MATRIX_SEARCH);
+        if !by_id {
+            gate.notify_one(); // (its first search)
+        }
+        let run = tokio::spawn(e.post(&path).json(&body).send());
+        wait_for("the second search", || searches(&e, MATRIX_SEARCH) == 2).await;
+        let plans = "/api/v1/plans?target=movie:tmdb:603";
+        let v = get(&e, plans).await;
+        assert_eq!(v["total"], 1, "{v}");
+        let old = v["items"][0]["id"].as_str().unwrap().to_string();
+        let (state, new) = if cancel {
+            let (s, v) = post(&e, &format!("/api/v1/plans/{old}/cancel"), Value::Null).await;
+            assert_eq!(s, 200, "{v}");
+            ("cancelled", None)
+        } else {
+            e.mock.lock().unwrap().held_queries.clear();
+            let again = json!({ "media_id": "movie:tmdb:603", "replan": true });
+            let (s, v) = post(&e, "/api/v1/plans", again).await;
+            assert_eq!(s, 201, "{v}");
+            ("superseded", v["plan"]["id"].as_str().map(str::to_string))
+        };
+        gate.notify_one();
+        let r = run.await.unwrap().unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let answer: Value = r.json().await.unwrap();
+        if by_id {
+            assert_eq!(answer["plan"]["id"], old.as_str(), "{answer}");
+            assert_eq!(answer["plan"]["state"], state, "{answer}");
+        }
+        let v = get(&e, plans).await;
+        assert_eq!(v["total"], 1 + usize::from(new.is_some()), "{v}");
+        if let Some(new) = new {
+            let v = get(&e, &format!("/api/v1/plans/{new}")).await;
+            assert_eq!(v["plan"]["state"], "shadow_planned", "{v}");
+        }
+        assert_eq!(queued(&e).await, 0);
+        assert_eq!(active_requests(&e).await, Vec::<String>::new());
+    }
 }
 
 // ------------------------------------------------------------------ during someone's search
@@ -509,13 +625,7 @@ async fn executing_a_stored_plan_registers_what_it_could_not_get() {
 async fn executing_a_stored_plan_replaces_a_wrong_download() {
     for by_id in [false, true] {
         let e = patient().await;
-        let claimed = "The.Matrix.1999.1080p.WEB-DL.x264-FAKE";
-        let inside = "Wrong.Movie.2001.1080p.WEB-DL.x264-FAKE";
-        let files = vec![(format!("{inside}.mkv"), mkv(2))];
-        let (_, mut fake) = e.publish(claimed, inside, files, 0.05, false);
-        fake["seeders"] = json!(900);
-        let (_, good) = publish(&e, MATRIX, 0.05);
-        e.search_results(MATRIX_SEARCH, vec![fake, good]);
+        wrong_matrix_first(&e);
         let id = shadow_plan(&e, "movie:tmdb:603").await;
         let (s, v) = if by_id {
             post(&e, &format!("/api/v1/plans/{id}/execute"), Value::Null).await
