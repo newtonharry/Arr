@@ -447,6 +447,61 @@ async fn rss_grabs_the_copy_that_can_be_grabbed() {
 }
 
 #[tokio::test]
+async fn the_rss_history_names_the_copy_that_was_grabbed() {
+    let (e, addr, second) = two_indexers("", "").await;
+    let (h, _) = publish(&e, &second, E02);
+    let item = |title: &str, seeders, date, link| {
+        xml(&Item {
+            title,
+            hash: &h,
+            seeders,
+            date: Some(date),
+            link,
+            ..Item::default()
+        })
+    };
+    let first = item(
+        &format!("{E02}-old"),
+        0,
+        "Mon, 26 Oct 2026 08:00:00 +0000",
+        Some(format!("http://{}/tz/dl/{h}", e.mock_addr)),
+    );
+    e.mock.lock().unwrap().feeds.insert(
+        "1".into(),
+        format!("<rss version=\"2.0\" xmlns:torznab=\"http://torznab.com/schemas/2015/feed\"><channel><title>One</title>{first}</channel></rss>"),
+    );
+    assert_eq!(sync(&e).await.rejected, 1);
+    second.lock().unwrap().items = vec![item(
+        E02,
+        20,
+        "Tue, 27 Oct 2026 08:00:00 +0000",
+        Some(format!("http://{addr}/dl/{h}")),
+    )];
+    assert_eq!(sync(&e).await.grabbed, 1, "{:?}", recent(&e));
+    let named = || async {
+        let (_, v, text) = e.json(e.get("/api/v1/rss")).await;
+        let row = v["recent"][0].clone();
+        assert_eq!(row["status"], "grabbed", "{text}");
+        assert_eq!(
+            (&row["indexer_id"], &row["title"]),
+            (&json!(2), &json!(E02)),
+            "{text}"
+        );
+        assert!(
+            row["published_at"]
+                .as_str()
+                .unwrap()
+                .starts_with("2026-10-27"),
+            "{text}"
+        );
+    };
+    named().await;
+    // A later sync that lists both again changes nothing.
+    sync(&e).await;
+    named().await;
+}
+
+#[tokio::test]
 async fn rss_turned_off_for_movies_leaves_movies_in_a_shared_feed_alone() {
     let (e, _, second) = two_indexers("", "rss_sync_interval_minutes = 0\n").await;
     let film = "The.Matrix.1999.1080p.WEB-DL.x264-TWO";

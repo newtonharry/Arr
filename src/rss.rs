@@ -562,7 +562,9 @@ async fn mark(
         .with(move |c| {
             c.execute(
                 "INSERT INTO rss_seen (key, indexer_id, title, published_at, first_seen, last_seen, status, detail, grab_id) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)
-                 ON CONFLICT (key) DO UPDATE SET last_seen = ?5, status = CASE WHEN status = 'grabbed' THEN status ELSE ?6 END, detail = CASE WHEN status = 'grabbed' THEN detail ELSE ?7 END, grab_id = COALESCE(grab_id, ?8)",
+                 ON CONFLICT (key) DO UPDATE SET last_seen = ?5,
+                   indexer_id = CASE WHEN status = 'grabbed' THEN indexer_id ELSE ?2 END, title = CASE WHEN status = 'grabbed' THEN title ELSE ?3 END, published_at = CASE WHEN status = 'grabbed' THEN published_at ELSE ?4 END,
+                   status = CASE WHEN status = 'grabbed' THEN status ELSE ?6 END, detail = CASE WHEN status = 'grabbed' THEN detail ELSE ?7 END, grab_id = COALESCE(grab_id, ?8)",
                 params![key, indexer, title.chars().take(300).collect::<String>(), published, now_s, status, detail, grab],
             )?;
             Ok(())
