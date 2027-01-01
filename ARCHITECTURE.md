@@ -241,6 +241,11 @@ before confirmation) and `imported`. A movie that is not available is blocked
   imported. A plan that queued nothing keeps its shadow state, so it can be executed again.
   After a partial or total refusal, the explicit request stays active for retry while a
   refused planned unit is covered by no active grab.
+- **Cancelling during an execution.** The grab transaction re-reads the plan's state, and the
+  cancel looks for an active grab of the plan in its own transaction, so one of them is first:
+  a cancelled (or superseded) plan queues nothing more, and a plan with a queued download is no
+  longer cancellable. What the execution did is recorded over the stored state, never undoing
+  a cancel (`Store::record_execution`).
 - Plan executions and worker searches are **automatic** grabs. `POST /grabs` with a
   `release_ref` the user chose is **interactive**. This matters for the
   `autoRedownloadFailed` and `autoRedownloadFailedFromInteractiveSearch` policies.

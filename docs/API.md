@@ -801,7 +801,9 @@ Plan shape (abridged, from the synthetic Slow Horses test scenario: E01 and E03 
   - `GET /api/v1/plans?state=&target=&limit=&offset=` lists plans, newest first.
   - `GET /api/v1/plans/{plan_id}` returns one plan.
   - `POST /api/v1/plans/{plan_id}/cancel` changes local state only, and returns `409
-    plan_not_active` if the plan is already inactive.
+    plan_not_active` if the plan is already inactive, or is being executed and has queued a
+    download. Cancelled while it still fetches its first download, it queues nothing
+    (`execution.refused` says `plan_not_active`) and is not retried.
 
 Release decisions use the codes in the `RejectionCode` schema.
 

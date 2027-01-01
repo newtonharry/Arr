@@ -227,6 +227,90 @@ async fn a_restore_dropped_after_the_files_moved_still_records_them() {
     arr::trash::TEST_AT.lock().unwrap().retain(|p| *p != point);
 }
 
+// ------------------------------------------------------------------ plans cancelled while they run
+
+#[tokio::test]
+async fn a_plan_cancelled_while_it_fetches_queues_nothing() {
+    let e = patient().await;
+    matrix(&e);
+    let id = shadow_plan(&e, "movie:tmdb:603").await;
+    let gate = hold_downloads(&e);
+    let run = tokio::spawn(e.post(&format!("/api/v1/plans/{id}/execute")).send());
+    wait_for("the fetch", || fetched(&e) == 1).await;
+    let (s, v) = post(&e, &format!("/api/v1/plans/{id}/cancel"), Value::Null).await;
+    assert_eq!((s, v["plan"]["state"].as_str()), (200, Some("cancelled")));
+    gate.notify_one();
+    let v: Value = run.await.unwrap().unwrap().json().await.unwrap();
+    assert_eq!(v["plan"]["state"], "cancelled", "{v}");
+    assert_eq!(
+        v["plan"]["execution"]["refused"][0]["code"], "plan_not_active",
+        "{v}"
+    );
+    let v = get(&e, &format!("/api/v1/plans/{id}")).await;
+    assert_eq!(v["plan"]["state"], "cancelled", "{v}");
+    assert_eq!(queued(&e).await, 0);
+    assert_eq!(active_requests(&e).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_plan_with_a_download_already_queued_cannot_be_cancelled() {
+    let e = patient().await;
+    two_episodes(&e);
+    e.add("season:tvdb:999005:2").await;
+    let id = shadow_plan(&e, "season:tvdb:999005:2").await;
+    let gate = hold_downloads(&e);
+    gate.notify_one();
+    let run = tokio::spawn(e.post(&format!("/api/v1/plans/{id}/execute")).send());
+    wait_for("the second fetch", || fetched(&e) == 2).await;
+    let (s, v) = post(&e, &format!("/api/v1/plans/{id}/cancel"), Value::Null).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (409, Some("plan_not_active")),
+        "{v}"
+    );
+    gate.notify_one();
+    let v: Value = run.await.unwrap().unwrap().json().await.unwrap();
+    assert_eq!(v["plan"]["state"], "download_queued", "{v}");
+    assert_eq!(queued(&e).await, 2);
+}
+
+#[tokio::test]
+async fn a_plan_replaced_while_it_fetches_leaves_the_new_plan_in_charge() {
+    // (the indexer answers the new plan's search while the fetch is held)
+    let e = start_exec(ExecOptions {
+        tmdb: true,
+        indexer_concurrency: 2,
+        indexer_timeout_secs: 120,
+        server_extra: "request_timeout_secs = 120\n".into(),
+        ..Default::default()
+    })
+    .await;
+    matrix(&e);
+    let old = shadow_plan(&e, "movie:tmdb:603").await;
+    let gate = hold_downloads(&e);
+    let run = tokio::spawn(e.post(&format!("/api/v1/plans/{old}/execute")).send());
+    wait_for("the fetch", || fetched(&e) == 1).await;
+    let again = json!({ "media_id": "movie:tmdb:603", "replan": true });
+    let (s, v) = post(&e, "/api/v1/plans", again).await;
+    assert_eq!(s, 201, "{v}");
+    let new = v["plan"]["id"].as_str().unwrap().to_string();
+    gate.notify_one();
+    let r = run.await.unwrap().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v = get(&e, &format!("/api/v1/plans/{old}")).await;
+    assert_eq!(
+        (
+            v["plan"]["state"].as_str(),
+            v["plan"]["superseded_by"].as_str()
+        ),
+        (Some("superseded"), Some(new.as_str())),
+        "{v}"
+    );
+    let v = get(&e, &format!("/api/v1/plans/{new}")).await;
+    assert_eq!(v["plan"]["state"], "shadow_planned", "{v}");
+    assert_eq!(queued(&e).await, 0);
+}
+
 // ------------------------------------------------------------------ executing a stored plan
 
 #[tokio::test]

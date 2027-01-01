@@ -466,7 +466,7 @@ impl AppState {
         // A candidate whose payload contradicted the item was blocklisted at submission:
         // search again for a valid alternative (bounded).
         for _ in 0..3 {
-            if !(execute && self.cfg.execution_enabled && refused_wrong_payload(&last.plan)) {
+            if !(execute && self.cfg.execution_enabled && wants_replacement(&last.plan)) {
                 break;
             }
             last = self
@@ -553,7 +553,7 @@ impl AppState {
         revisions: bool,
         now: OffsetDateTime,
     ) -> Result<(Plan, bool), ApiError> {
-        if refused_wrong_payload(&plan) {
+        if wants_replacement(&plan) {
             let a = self
                 .acquire(
                     plan.requested_target,
@@ -572,6 +572,9 @@ impl AppState {
     }
 
     async fn track_request(&self, plan: &Plan, now: OffsetDateTime) -> anyhow::Result<()> {
+        if plan.state == PlanState::Cancelled {
+            return Ok(());
+        }
         // A movie that is not available yet stays requested (retried with backoff), and so
         // does a request whose execution refused a candidate for a planned unit that no
         // active download covers (whether some or none of its candidates were queued).
@@ -712,10 +715,15 @@ impl AppState {
                     replaced.extend(g.replaced.iter().cloned());
                     grabs.push(g.id);
                 }
-                Err(EnqueueError::Refused(code, msg)) => refused.push(Rejection {
-                    code: code.into(),
-                    message: format!("{}: {msg}", c.title),
-                }),
+                Err(EnqueueError::Refused(code, msg)) => {
+                    refused.push(Rejection {
+                        code: code.into(),
+                        message: format!("{}: {msg}", c.title),
+                    });
+                    if code == "plan_not_active" {
+                        break;
+                    }
+                }
                 Err(EnqueueError::Upstream(e)) => refused.push(Rejection {
                     code: "payload_fetch_failed".into(),
                     message: format!("{}: {provider} {}", c.title, e.describe()),
@@ -766,10 +774,9 @@ impl AppState {
         }
         plan.updated_at = rfc3339(now);
         self.store
-            .update_plan(plan.clone())
+            .record_execution(plan)
             .await
-            .map_err(internal("plan update"))?;
-        Ok(plan)
+            .map_err(internal("plan update"))
     }
 }
 
@@ -784,11 +791,15 @@ async fn to_the_end(
         .map_err(|e| ApiError::internal(what, e))?
 }
 
-fn refused_wrong_payload(plan: &Plan) -> bool {
-    plan.execution
-        .refused
-        .iter()
-        .any(|r| r.code == "wrong_payload")
+/// Whether an executed plan is replaced by a fresh one: a payload was not what it claimed (and
+/// nobody cancelled the plan meanwhile).
+fn wants_replacement(plan: &Plan) -> bool {
+    plan.state != PlanState::Cancelled
+        && plan
+            .execution
+            .refused
+            .iter()
+            .any(|r| r.code == "wrong_payload")
 }
 
 fn target_media(t: &Target) -> MediaId {
@@ -838,6 +849,7 @@ fn refusal_code(code: &str) -> ErrorCode {
         "quality_changed" => ErrorCode::QualityChanged,
         "already_have" => ErrorCode::AlreadyHave,
         "not_played_yet" => ErrorCode::NotPlayedYet,
+        "plan_not_active" => ErrorCode::PlanNotActive,
         _ => ErrorCode::InvalidRequest,
     }
 }
