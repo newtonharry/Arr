@@ -943,15 +943,59 @@ async fn a_finished_grab_whose_import_failed_still_owes_its_seeding() {
         e.tick().await;
     }
     assert_untouched(&e, &i);
-    // Incomplete, it owes nothing.
     for other in [FAILED, KEPT] {
+        // So does one whose torrent has more files to fetch since.
         let e = start_exec(ExecOptions::default()).await;
         let i = imported_movie(&e).await;
         another_grab(&e, &i.id, OTHER, other);
         e.set_state(&i.hash, "pausedDL", 0.5);
         cancel(&e, &i.id, "torrent_and_data").await;
+        assert!(e.fake.lock().unwrap().torrents.contains_key(&i.hash));
+        assert!(i.source.is_file());
+        // One that failed incomplete owes nothing.
+        let e = start_exec(ExecOptions::default()).await;
+        let i = imported_movie(&e).await;
+        let incomplete = format!("{other}, progress = 0.5, completed_at = NULL");
+        another_grab(&e, &i.id, OTHER, &incomplete);
+        e.set_state(&i.hash, "pausedDL", 0.5);
+        cancel(&e, &i.id, "torrent_and_data").await;
+        for _ in 0..2 {
+            e.tick().await;
+        }
         assert!(!e.fake.lock().unwrap().torrents.contains_key(&i.hash));
+        assert!(!i.source.exists());
     }
+}
+
+#[tokio::test]
+async fn a_shared_download_cancelled_but_kept_keeps_the_torrent() {
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    another_grab(&e, &i.id, NEW, DOWNLOADING);
+    cancel(&e, NEW, "keep").await;
+    assert_eq!(e.grab_row(NEW).cleanup, "kept");
+    e.seeded(&i.hash, 3.5, 9000, true);
+    for _ in 0..2 {
+        e.tick().await;
+    }
+    assert_untouched(&e, &i);
+    cancel(&e, &i.id, "torrent_and_data").await;
+    assert_untouched(&e, &i);
+
+    // Kept first and grabbed again later, it is the later download's to clean up.
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    another_grab(
+        &e,
+        &i.id,
+        OTHER,
+        "state = 'cancelled', cleanup = 'kept', imported_at = NULL, imported_files = 0, updated_at = '2000-01-01T00:00:00Z'",
+    );
+    e.seeded(&i.hash, 3.5, 9000, true);
+    for _ in 0..2 {
+        e.tick().await;
+    }
+    assert!(!i.source.exists());
 }
 
 #[tokio::test]

@@ -685,6 +685,15 @@ fn effective<T: Copy + PartialOrd + Default>(own: T, global: Option<T>, minus_tw
     }
 }
 
+/// Whether the limit `new` lets a torrent seed for longer than `old`; `None` is no limit.
+fn higher<T: PartialOrd>(new: Option<T>, old: Option<T>) -> bool {
+    match (new, old) {
+        (None, old) => old.is_some(),
+        (Some(new), Some(old)) => new > old,
+        (Some(_), None) => false,
+    }
+}
+
 impl Embedded {
     pub fn new(cfg: EmbeddedConfig, store: Store) -> Self {
         Embedded {
@@ -1483,15 +1492,19 @@ impl Embedded {
                     return Ok(None);
                 };
                 // (compared as they apply: -2 stands for the configured limit)
-                let more_ratio =
-                    effective(ratio, any_ratio, -2.0) > effective(own_ratio, any_ratio, -2.0);
-                let more_minutes =
-                    effective(minutes, any_minutes, -2) > effective(own_minutes, any_minutes, -2);
+                let more_ratio = higher(
+                    effective(ratio, any_ratio, -2.0),
+                    effective(own_ratio, any_ratio, -2.0),
+                );
+                let more_minutes = higher(
+                    effective(minutes, any_minutes, -2),
+                    effective(own_minutes, any_minutes, -2),
+                );
                 if !more_ratio && !more_minutes {
                     return Ok(None);
                 }
                 c.execute(
-                    "UPDATE embedded_torrents SET ratio_limit = ?2, seeding_time_limit = ?3 WHERE info_hash = ?1",
+                    "UPDATE embedded_torrents SET ratio_limit = ?2, seeding_time_limit = ?3, stopped_at_limit = NULL WHERE info_hash = ?1",
                     params![
                         hs,
                         if more_ratio { ratio } else { own_ratio },
@@ -2379,6 +2392,43 @@ mod tests {
                 )?)
             })
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_torrent_seeds_until_the_goals_of_all_its_downloads_are_met() {
+        // (without configured limits: a torrent stops at either of its own, so it may keep only
+        // a limit that both downloads have)
+        let (two, one) = ((Some(2.0), None), (Some(1.0), Some(60)));
+        for (first, second, want) in [
+            (two, one, (2.0, -2)),
+            (one, two, (2.0, -2)),
+            (one, one, (1.0, 60)),
+            (one, (None, None), (-2.0, -2)),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (e, store, _) = quiet_engine(tmp.path());
+            store
+                .blocking(move |c| {
+                    c.execute(
+                        "INSERT INTO embedded_torrents (info_hash, name, category, tags, save_path, output_folder, multi_file, ratio_limit, seeding_time_limit, admitted_at, added_at, updated_at)
+                         VALUES ('aa', 'n', 'c', 't', 's', 'o', 0, ?1, ?2, 'x', 'x', 'x')",
+                        params![first.0.unwrap_or(-2.0), first.1.unwrap_or(-2)],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            e.raise_limits("aa", second.0, second.1).await.unwrap();
+            let got: (f64, i64) = store
+                .blocking(|c| {
+                    Ok(c.query_row(
+                        "SELECT ratio_limit, seeding_time_limit FROM embedded_torrents",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(got, want, "{first:?} then {second:?}");
+        }
     }
 
     #[tokio::test]

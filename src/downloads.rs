@@ -2023,7 +2023,8 @@ const OTHER_USE: &str =
 /// pack grabbed again for other episodes, the parts of a sport event). One that is going always
 /// does. A finished one does while its clean-up is off, blocked or was declined, and while its
 /// own share limit and seed goal are not known to be met; one that failed (its import) or was
-/// replaced owes that seeding too, unless the torrent is incomplete. `t` is the torrent as the
+/// replaced owes that seeding too, unless it was incomplete. So does one that was cancelled and
+/// kept while `g` used the torrent as well. `t` is the torrent as the
 /// client reports it, `None` when the client no longer has it (then nothing is left to seed).
 async fn other_use(
     st: &AppState,
@@ -2037,7 +2038,7 @@ async fn other_use(
         .with(move |c| {
             select(
                 c,
-                "info_hash = ?1 AND id != ?2 AND (active = 1 OR cleanup = 'seeding' OR (state IN ('imported', 'failed') AND cleanup IN ('disabled', 'blocked', 'kept'))) ORDER BY active DESC",
+                "info_hash = ?1 AND id != ?2 AND (active = 1 OR cleanup = 'seeding' OR (state IN ('imported', 'failed') AND cleanup IN ('disabled', 'blocked', 'kept')) OR (state = 'cancelled' AND cleanup = 'kept' AND submitted_at IS NOT NULL)) ORDER BY active DESC",
                 &[&hash, &gid],
             )
         })
@@ -2050,14 +2051,21 @@ async fn other_use(
             }));
         }
         // (a download that failed incomplete owes nothing)
-        if o.state == "failed" && t.is_some_and(|t| t.progress < 1.0) {
+        if o.state == "failed" && o.completed_at.is_none() && o.progress.is_none_or(|p| p < 1.0) {
             continue;
+        }
+        // Cancelled and kept before `g` was grabbed, it was taken up again by that.
+        if o.state == "cancelled" && o.cleanup == "kept" {
+            let (kept, grabbed) = (parse_ts(&o.updated_at), parse_ts(&g.created_at));
+            if kept < grabbed {
+                continue;
+            }
         }
         if o.cleanup != "seeding" {
             return Ok(Some(OtherUse::Finished));
         }
         if let Some(t) = t
-            && (o.state == "imported" || t.progress >= 1.0)
+            && (o.state != "cancelled" || t.progress >= 1.0)
         {
             let secs = seeding_secs(st, t).await;
             let goal = (o.seed_ratio, o.seed_time_minutes);
