@@ -711,6 +711,64 @@ async fn words_of_the_episodes_own_title_are_not_markers() {
     );
 }
 
+/// Plans and grabs `media`, whose search finds only this release, and imports it.
+async fn grab_and_import(
+    e: &Exec,
+    media: &str,
+    query: &str,
+    name: &str,
+    files: &[&str],
+) -> arr::downloads::Grab {
+    let files: Vec<_> = files.iter().map(|f| (f.to_string(), mkv(3))).collect();
+    let (h, r) = e.publish(name, name, files, 3.0, false);
+    e.search_results(query, vec![r]);
+    let (s, v, text) = e
+        .json(
+            e.post("/api/v1/plans")
+                .json(&json!({ "media_id": media, "execute": true })),
+        )
+        .await;
+    assert_eq!(s, 201, "{text}");
+    let id = v["plan"]["execution"]["grabs"][0]
+        .as_str()
+        .expect(&text)
+        .to_string();
+    e.tick().await;
+    e.complete(&h);
+    e.tick().await;
+    e.grab_row(&id)
+}
+
+#[tokio::test]
+async fn a_torrent_name_is_read_with_the_titles_of_all_its_episodes() {
+    let e = titled_episodes().await;
+    let g = grab_and_import(
+        &e,
+        "season:tvdb:467092:1",
+        "WAR 2026 S01",
+        "WAR.S01E01-E02.The.French.Connection.1080p.WEB-DL.x264-A",
+        &[
+            "WAR.S01E01.1080p.WEB-DL.x264-A.mkv",
+            "WAR.S01E02.1080p.WEB-DL.x264-A.mkv",
+        ],
+    )
+    .await;
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+    // A file is still read with its own episode's title only.
+    let g = grab_and_import(
+        &e,
+        "season:tvdb:467092:1",
+        "WAR 2026 S01",
+        "WAR.S01E03-E04.1080p.WEB-DL.x264-A",
+        &[
+            "WAR.S01E03.The.French.Connection.1080p.WEB-DL.x264-A.mkv",
+            "WAR.S01E04.1080p.WEB-DL.x264-A.mkv",
+        ],
+    )
+    .await;
+    assert_eq!(g.failure.as_deref(), Some("wrong_language"), "{}", g.state);
+}
+
 #[tokio::test]
 async fn an_import_does_not_read_the_episodes_title_as_a_language() {
     let e = titled_episodes().await;

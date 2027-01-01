@@ -324,8 +324,8 @@ For each completed grab, and only from its own torrent:
    names must not contradict the item. A contradiction fails the grab (`wrong_payload`):
    it is blocklisted and replaced automatically, never imported. Explicit language markers
    in those names (file first, then download name) must satisfy the profile's language
-   rule, or the grab fails (`wrong_language`, replaced); words of the episode's own title are
-   not markers. Unmarked names rely on the
+   rule, or the grab fails (`wrong_language`, replaced); words of the titles of the
+   episodes a name holds are not markers. Unmarked names rely on the
    approved release; stream languages are not guessed.
 4. Probe with ffprobe and check the native sample durations. The **effective quality** is
    the source the payload names (file, then download name; else the advertised one) at the

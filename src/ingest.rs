@@ -258,12 +258,29 @@ pub type EpisodeMap = std::collections::BTreeMap<
     std::collections::BTreeMap<u16, (Option<u32>, Option<FileEvidence>)>,
 >;
 
+/// The titles of a series' episodes by (season, episode), for reading the names of its files.
+pub type Titles = std::collections::BTreeMap<(u16, u16), String>;
+
+pub fn titles_of(s: &crate::catalog::Series) -> Titles {
+    s.episodes
+        .iter()
+        .flatten()
+        .filter_map(|e| Some(((e.season, e.number), e.title.clone()?)))
+        .collect()
+}
+
+fn title_in<'a>(titles: &'a Titles) -> impl Fn(u16, u16) -> Option<&'a str> {
+    move |season, n| titles.get(&(season, n)).map(String::as_str)
+}
+
 pub struct ItemInfo {
     /// Folder relative to the root (`Title (Year)` or `Series Title`).
     pub folder: String,
     pub runtime: Option<u32>,
     /// Season number -> (episode number -> (runtime, existing evidence, file id)).
     pub episodes: EpisodeMap,
+    /// A series' episode titles.
+    pub titles: Titles,
     pub existing: Option<FileEvidence>,
     pub series: Option<MediaId>,
     /// Title/alias/year identity the payload's names must not contradict.
@@ -1084,6 +1101,7 @@ fn item_info(st: &AppState, g: &Grab, mm: &MediaManagement) -> Result<ItemInfo, 
                 folder,
                 runtime: m.runtime_minutes,
                 episodes: Default::default(),
+                titles: Default::default(),
                 existing: m.file.clone(),
                 series: None,
                 identity: Some(crate::identity::Identity::movie(m)),
@@ -1132,6 +1150,7 @@ fn item_info(st: &AppState, g: &Grab, mm: &MediaManagement) -> Result<ItemInfo, 
                 folder,
                 runtime: s.runtime_minutes,
                 episodes,
+                titles: titles_of(s),
                 existing: None,
                 series: Some(s.id),
                 identity: Some(crate::identity::Identity::series(s)),
@@ -1362,29 +1381,13 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
             Err(why) => return Ok(Outcome::Blocked(why)),
         };
         let torrent_name = g.client_name.clone().unwrap_or_default();
-        let index = st.index();
-        let series = g.media_id.series_key().and_then(|k| index.series(k));
         for p in &sel.planned {
-            // (a word of the episode's own title is not a language marker)
-            let titles: Vec<&str> = series
-                .and_then(|s| s.episodes.as_ref())
-                .into_iter()
-                .flatten()
-                .filter(|e| {
-                    series.is_some_and(|s| {
-                        p.targets
-                            .contains(&library::episode_id(s.id, e.season, e.number))
-                    })
-                })
-                .filter_map(|e| e.title.as_deref())
-                .collect();
             let file = p.rel.rsplit('/').next().unwrap_or(&p.rel);
             let file = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
             for name in [file, torrent_name.as_str()] {
-                match crate::decision::explicit_language(
-                    &allowed,
-                    &release::parse_episode(name, &titles),
-                ) {
+                // (a word of the titles of the episodes a name holds is not a language marker)
+                let parsed = release::parse_titled(name, title_in(&item.titles));
+                match crate::decision::explicit_language(&allowed, &parsed) {
                     crate::decision::Explicit::Allowed => break,
                     crate::decision::Explicit::Rejected(_, why) => {
                         return Ok(Outcome::Failed(
@@ -2707,6 +2710,7 @@ mod tests {
             folder: "Show".into(),
             runtime: Some(45),
             episodes: Default::default(),
+            titles: Default::default(),
             existing: None,
             series: Some(series),
             identity: None,
@@ -2790,6 +2794,7 @@ mod tests {
                     m.entry(1).or_default().insert(n, v);
                     m
                 }),
+            titles: Default::default(),
             existing: None,
             series: Some(series),
             identity: None,
@@ -2917,6 +2922,7 @@ mod tests {
             folder: "Show".into(),
             runtime: Some(45),
             episodes: Default::default(),
+            titles: Default::default(),
             existing: None,
             series: Some(series),
             identity: None,
@@ -2963,6 +2969,7 @@ mod tests {
             folder: "Show".into(),
             runtime: Some(45),
             episodes: Default::default(),
+            titles: Default::default(),
             existing: None,
             series: Some(series),
             identity: None,
@@ -3033,6 +3040,7 @@ mod tests {
             folder: "The Matrix (1999)".into(),
             runtime: Some(136),
             episodes: Default::default(),
+            titles: Default::default(),
             existing: None,
             series: None,
             identity: None,

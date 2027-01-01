@@ -321,20 +321,15 @@ fn one_per_release(ranked: Vec<Candidate>) -> Vec<Candidate> {
 
 /// Reads a release name for `target`, whose known episode titles are not taken for markers.
 pub fn parse_for(target: &Target, name: &str) -> ParsedRelease {
-    let parsed = release::parse(name);
-    let (
-        Target::Season(s) | Target::Episode { season: s, .. },
-        release::Numbering::Episodes { season, episodes },
-    ) = (target, &parsed.numbering)
-    else {
-        return parsed;
+    let (Target::Season(s) | Target::Episode { season: s, .. }) = target else {
+        return release::parse(name);
     };
-    let titles: Vec<&str> = episodes
-        .iter()
-        .filter(|_| *season == s.season)
-        .filter_map(|n| s.episode(*n)?.title.as_deref())
-        .collect();
-    release::parse_episode(name, &titles)
+    release::parse_titled(name, |season, n| {
+        s.episode(n)
+            .filter(|_| season == s.season)?
+            .title
+            .as_deref()
+    })
 }
 
 /// One query per target (plus an ASCII-folded variant for non-ASCII titles).

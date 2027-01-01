@@ -986,9 +986,26 @@ fn episode_title(toks: &[Tok], from: usize, titles: &[&str]) -> std::ops::Range<
     from..end
 }
 
+/// `parse` with the titles of the episodes the name itself says it holds (`title_of` a season
+/// and episode number).
+pub fn parse_titled<'a>(
+    raw_title: &str,
+    title_of: impl Fn(u16, u16) -> Option<&'a str>,
+) -> ParsedRelease {
+    let parsed = parse(raw_title);
+    let Numbering::Episodes { season, episodes } = &parsed.numbering else {
+        return parsed;
+    };
+    let titles: Vec<&str> = episodes
+        .iter()
+        .filter_map(|e| title_of(*season, *e))
+        .collect();
+    parse_episode(raw_title, &titles)
+}
+
 /// `parse` for a name that may be one of the episodes called `titles`: words of the episode's
 /// title ("The Interview", "The French Connection") are not read as markers.
-pub fn parse_episode(raw_title: &str, titles: &[&str]) -> ParsedRelease {
+fn parse_episode(raw_title: &str, titles: &[&str]) -> ParsedRelease {
     let lowered = raw_title.trim().to_ascii_lowercase();
     let dangerous_file_type = [
         ".exe", ".msi", ".bat", ".cmd", ".lnk", ".scr", ".vbs", ".apk", ".js", ".zipx",
