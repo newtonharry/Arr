@@ -940,8 +940,9 @@ fn a_number_beside_a_date_is_not_part_of_it() {
             // a kick-off time after the date
             ("EPL.2026.05.09.20.45", false),
             ("EPL.09.05.2026.20.45", false),
-            ("EPL.09.05.2026.12.30", false),
             ("EPL.9.May.2026.12.30", false),
+            // (or the 30th of December: not clear, so not taken)
+            ("EPL.09.05.2026.12.30", true),
             ("EPL.Round.5.2026.05.16", true),
             ("EPL.Matchweek.12.16.05.2026", true),
             ("EPL.Matchweek.12.16.05.26", true),
@@ -954,6 +955,9 @@ fn a_number_beside_a_date_is_not_part_of_it() {
             // forms that stand alone are still dates
             ("EPL.Round.16.05.2026", true),
             ("EPL.16.05.26", true),
+            ("EPL.Week.16.05.26.05.2026", true),
+            ("EPL.Week.16.05.09.05.2026", false),
+            ("EPL.09.05.26.05.2026", true),
             ("EPL.16.2026.05", true),
         ],
     );
@@ -1067,7 +1071,18 @@ fn liv_is_liverpool_only_beside_the_other_team_of_its_game() {
     for (name, contradicts) in [
         ("EPL.2026.11.07.LIV.vs.CHE.1080p", false),
         ("CHE.v.LIV.1080p", false),
-        ("Liverpool.vs.Chelsea.1080p.DAZN.LIV", false),
+        ("EPL - LIV vs Chelsea - 1080p", false),
+        // not one side of this game's only pair
+        ("Liverpool.vs.Chelsea.1080p.DAZN.LIV", true),
+        ("LIV.vs.EVE - CHE.vs.ARS", true),
+        ("CHE.vs.ARS - LIV.vs.EVE", true),
+        ("LIV.vs.CHE - CHE.vs.ARS", true),
+        ("LIV.vs.EVE.CHE", true),
+        ("LIV.Adelaide.Chelsea", true),
+        ("LIV.vs.CHE.1080p.LIV.Adelaide", true),
+        ("LIV.vs.CHE.U21", true),
+        ("LIV.v.CHE.v.ARS", true),
+        ("CHE.vs.LIV.Adelaide", true),
         // golf, another opponent, or nothing to go by
         ("LIV.Golf.Adelaide.Round.1", true),
         ("LIV.Golf.2026.Chelsea", true),
@@ -1136,6 +1151,21 @@ fn a_golf_day_is_a_round_and_a_tournament_without_an_end_lasts_its_days() {
             ("Masters.Day.3", Part::Whole, true),
             ("Masters.2026.04.07", Part::Round(1), true),
             ("Masters.2026.04.16", Part::Round(1), true),
+            ("Masters.2026.04.14", Part::Round(4), true),
+            // a day or a round, and the date of another
+            ("Masters.Day.1.2026.04.12", Part::Round(1), true),
+            ("Masters.Round.1.2026.04.12", Part::Round(1), true),
+            ("Masters.Day.1.April.12.2026", Part::Round(1), true),
+            ("Masters.Day.4.2026.04.09", Part::Round(4), true),
+            ("Masters.Day.1.20260412", Part::Round(1), true),
+            ("Masters.1st.Round.2026.04.12", Part::Round(1), true),
+            ("Masters.Final.Round.2026.04.09", Part::Round(4), true),
+            ("Masters.Day.09.04.2026", Part::Round(3), true),
+            ("Masters.Round.4.12.2026", Part::Round(1), true),
+            ("Masters.Day.1.2026.04.09", Part::Round(1), false),
+            ("Masters.Round.4.2026.04.12", Part::Round(4), false),
+            // (a day's difference is the time zone)
+            ("Masters.Day.1.2026.04.10", Part::Round(1), false),
         ] {
             assert_eq!(
                 check(&e, &k, name, part).is_some(),
@@ -1145,4 +1175,145 @@ fn a_golf_day_is_a_round_and_a_tournament_without_an_end_lasts_its_days() {
             );
         }
     }
+}
+
+// ------------------------------------------------------------------------------ review round 1
+
+#[test]
+fn audio_channels_and_times_do_not_hide_the_date() {
+    let on = |start: &str, name: &str| {
+        check(
+            &ev("Lakers v Celtics", "nba", start, None),
+            &Known::default(),
+            name,
+            Part::Whole,
+        )
+    };
+    let (jan, may) = ("2026-01-05T20:00:00Z", "2026-05-09T20:00:00Z");
+    for name in [
+        "NBA.Lakers.vs.Celtics.AAC.5.1.[2026-05-09]",
+        "NBA.Lakers.vs.Celtics.AAC5.1.[2026-05-09]",
+        "NBA.Lakers.vs.Celtics.DDP5.1.2026.05.09",
+        "NBA.Lakers.vs.Celtics.DTS-HD.MA.5.1.2026.05.09",
+        "NBA.Lakers.vs.Celtics.5.1.2026.05.09",
+        "NBA.2026.05.09.Lakers.vs.Celtics.AAC.5.1",
+        "NBA.AAC.5.1.09.05.2026.Lakers.vs.Celtics",
+        "NBA.DDP5.1.09.05.26.Lakers.vs.Celtics",
+    ] {
+        assert!(on(jan, name).is_some(), "{name}");
+        assert!(on(may, name).is_none(), "{name}: {:?}", on(may, name));
+    }
+    // Where no other date is there to be told from, the numbers are still a date.
+    for name in ["NBA.AAC.5.1.2026", "NBA.AAC.5.1.26"] {
+        assert!(on(may, name).is_some(), "{name}");
+    }
+    on_the_ninth_of_may("ligue-1", &[("Ligue.1.5.2026.Lyon.vs.Nice", true)]);
+    // A date with its year first is never the rest of something else.
+    for name in [
+        "NBA.3.4.2026.05.09",
+        "NBA.05.01.2026.05.09",
+        "NBA.Round.5.1.2026.05.09",
+    ] {
+        assert!(on(jan, name).is_some(), "{name}");
+    }
+
+    // The time after a date, where the day is a number a year can have.
+    let day = "2026-05-26T12:30:00Z";
+    for (name, contradicts) in [
+        ("EPL.2026.05.26.12.30", false),
+        ("EPL.2026.05.26.05.30", false),
+        ("EPL.2026.05.26.20.45", false),
+        ("EPL.2026.05.27.12.30.1080p", false),
+        ("EPL.2026.05.29.12.30", true),
+        ("EPL.2026.05.20.05.26", true),
+        // (no time: another date)
+        ("EPL.2026.05.26.12.05.26", true),
+        ("EPL.2026.05.26.30.12.26", true),
+    ] {
+        let e = ev("Home v Away", "premier-league", day, None);
+        let got = check(&e, &Known::default(), name, Part::Whole);
+        assert_eq!(got.is_some(), contradicts, "{name}: {got:?}");
+    }
+    // The 30th of December is not the 26th of May.
+    let e = ev(
+        "Home v Away",
+        "premier-league",
+        "2026-12-30T12:30:00Z",
+        None,
+    );
+    for name in ["EPL.2026.05.26.12.30", "EPL.9.May.2026.12.30"] {
+        assert!(check(&e, &Known::default(), name, Part::Whole).is_some());
+    }
+}
+
+#[test]
+fn a_number_of_a_date_is_not_a_golf_day() {
+    let first_of = |start: &str| ev("Truist Championship", "pga-tour", start, None);
+    let e = first_of("2026-05-02T12:00:00Z");
+    for (name, part, contradicts) in [
+        ("PGA.Tour.Opening.Day.02.05.2026", Part::Round(1), false),
+        ("PGA.Tour.Final.Round.05.05.2026", Part::Round(4), false),
+        ("PGA.Tour.Opening.Day.02.05.2026", Part::Round(4), true),
+        ("PGA.Tour.Day.2.03.05.2026", Part::Round(2), false),
+        ("PGA.Tour.Day.2.03.05.2026", Part::Round(1), true),
+    ] {
+        let got = check(&e, &Known::default(), name, part);
+        assert_eq!(got.is_some(), contradicts, "{name} {part:?}: {got:?}");
+    }
+    // The third day of a tournament is not its opening day.
+    let e = first_of("2026-04-30T12:00:00Z");
+    let got = check(
+        &e,
+        &Known::default(),
+        "PGA.Tour.Opening.Day.02.05.2026",
+        Part::Round(1),
+    );
+    assert!(got.is_some());
+}
+
+#[test]
+fn a_file_of_another_fighter_of_the_same_surname_is_refused() {
+    let card = |name: &str| ev(name, "ufc", "2026-05-09T22:00:00Z", None);
+    let alex = card("UFC Fight Night Perth: Alex Pereira vs. Jon Jones");
+    let vitor = card("UFC Fight Night Perth: Vitor Pereira vs. Jon Jones");
+    let short = card("UFC 334: Pereira vs. Jones");
+    let k = fighters();
+    for (e, name, contradicts) in [
+        (&alex, "UFC.Fight.Night.Michel.Pereira.vs.Jones.1080p", true),
+        (&alex, "UFC.Fight.Night.Jones.vs.Michel.Pereira.1080p", true),
+        (&alex, "UFC.Fight.Night.Jones.vs.Michel.Pereira.DAZN", true),
+        (&alex, "UFC.Fight.Night.M.Pereira.vs.Jones", true),
+        (&alex, "UFC.Fight.Night.V.Pereira.vs.Jones", true),
+        (&alex, "UFC.Fight.Night.Jones.vs.V.Pereira", true),
+        (&alex, "UFC.Perth.V.Pereira.vs.Jones", true),
+        (&alex, "UFC Fight Night - Michel Pereira vs Jones", true),
+        (&alex, "UFC.Pereira.v.Roy.Jones", true),
+        (&alex, "UFC.Michel.Pereira.2.vs.Jones", true),
+        (&alex, "UFC.Alex.Pereira.2.vs.Jones", false),
+        (&alex, "UFC.Fight.Night.Pereira.vs.Jones", false),
+        (&alex, "UFC.Fight.Night.Alex.Pereira.vs.Jon.Jones", false),
+        (&alex, "UFC.Fight.Night.A.Pereira.vs.J.Jones", false),
+        (&alex, "UFC.Fight.Night.Perth.Pereira.vs.Jones", false),
+        (&alex, "UFC.Perth.Alex.Pereira.v.Jones - Main Card", false),
+        (&alex, "UFC.Pereira.v.Jones.1080p", false),
+        (&vitor, "UFC.Fight.Night.V.Pereira.vs.Jones", false),
+        (&vitor, "UFC.Fight.Night.Perth.V.Pereira.vs.Jones", false),
+        (&vitor, "UFC.Fight.Night.A.Pereira.vs.Jones", true),
+        // the stored name is only a surname: nothing to compare with
+        (&short, "UFC.334.Michel.Pereira.vs.Jones", false),
+        // other fighters, with a `v` and another separator
+        (&short, "Oliveira v Jones - 1080p", true),
+        (&short, "Pereira v Lopes - 1080p", true),
+    ] {
+        let part = if name.contains("Main") {
+            Part::Main
+        } else {
+            Part::Whole
+        };
+        let got = check(e, &k, name, part);
+        assert_eq!(got.is_some(), contradicts, "{}: {name}: {got:?}", e.name);
+    }
+    // A club's pair with an initial is still a pair.
+    let (g, gk) = game();
+    assert!(check(&g, &gk, "Arsenal.vs.V.Everton", Part::Whole).is_some());
 }
