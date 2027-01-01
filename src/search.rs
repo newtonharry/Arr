@@ -28,8 +28,8 @@ pub struct QueryView {
     pub categories: Vec<u32>,
     pub indexer_ids: Vec<u32>,
     /// Retrieval status: `complete` (all pages fetched), `truncated` (stopped at the configured
-    /// page bound with a full last page), `partial` (a later page failed), `failed`, or
-    /// `unavailable` (a native indexer the settings name cannot be searched; nothing was
+    /// page bound with a full last page, or the indexer gave nothing further although there
+    /// should be more), `partial` (a later page failed), `failed`, or `unavailable` (a native indexer the settings name cannot be searched; nothing was
     /// sent). Plans recorded by earlier builds may show `ok`.
     pub status: String,
     pub error: Option<serde_json::Value>,
@@ -169,7 +169,7 @@ impl Completeness {
                     "truncated" => (
                         IssueKind::PageLimit,
                         format!(
-                            "stopped at the configured page bound after {} full page(s); more results may exist",
+                            "stopped after {} page(s), at the configured page bound or because the indexer gave nothing further; more results may exist",
                             q.pages_fetched
                         ),
                     ),

@@ -690,8 +690,10 @@ How the response separates observation from completeness:
   (status `200`) when none was. That is not proof of absence: Prowlarr can return HTTP 200
   `[]` after an internal indexer failure, so `completeness.provider` is always `unverified`.
 - `completeness.retrieval` is `incomplete` when any query failed (`query_failed`), failed on
-  a later page (`page_failed`), or stopped at the configured page bound with a full last page
-  (`page_limit`). Releases that were retrieved are still listed and evaluated.
+  a later page (`page_failed`), or stopped before the end (`page_limit`: the
+  configured page bound was reached with a full last page, or a native indexer gave nothing
+  further although there should be more). Releases that were retrieved are still listed and
+  evaluated.
 - Per-query `status` is `complete`, `truncated`, `partial` or `failed`.
 - TV queries keep a native title disambiguator as a bare year (`WAR (2026)` gives
   `WAR 2026 S01`). Movie queries carry the movie year once.

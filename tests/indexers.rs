@@ -1,0 +1,329 @@
+//! Several native indexers together: paging, back-off, grab limits, and one torrent listed by
+//! two indexers. The second endpoint is this file's own small Torznab server.
+#![recursion_limit = "256"]
+
+mod common;
+
+use arr::config::{IndexerConfig, IndexerKind};
+use arr::prowlarr::SearchRequest;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use common::*;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Default)]
+struct Endpoint {
+    /// `<item>`s, in order, for searches and for the feed.
+    items: Vec<String>,
+    /// The `total` of `torznab:response`, when it says one.
+    total: Option<usize>,
+    /// At most this many items a page, whatever was asked for.
+    page: Option<usize>,
+    ignores_offset: bool,
+    /// Statuses to answer the next searches with (and `Retry-After`), before normal answers.
+    failures: VecDeque<(u16, Option<u32>)>,
+    searches: usize,
+    torrents: HashMap<String, Vec<u8>>,
+    /// Downloads wait until this many have arrived.
+    hold: Option<Arc<tokio::sync::Barrier>>,
+}
+
+type Shared = Arc<Mutex<Endpoint>>;
+
+async fn api(State(s): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let xml = |x: String| ([("content-type", "application/rss+xml")], x).into_response();
+    if q.get("t").map(String::as_str) == Some("caps") {
+        return xml("<caps><limits max=\"100\" default=\"50\"/><searching><search available=\"yes\" supportedParams=\"q\"/></searching><categories><category id=\"2000\" name=\"Movies\"/><category id=\"5000\" name=\"TV\"/></categories></caps>".into());
+    }
+    let mut s = s.lock().unwrap();
+    s.searches += 1;
+    if let Some((code, after)) = s.failures.pop_front() {
+        let code = StatusCode::from_u16(code).unwrap();
+        return match after {
+            Some(n) => (code, [("retry-after", n.to_string())]).into_response(),
+            None => code.into_response(),
+        };
+    }
+    let n = |k: &str| q.get(k).and_then(|v| v.parse::<usize>().ok());
+    let offset = if s.ignores_offset {
+        0
+    } else {
+        n("offset").unwrap_or(0)
+    };
+    let limit = n("limit").unwrap_or(100).min(s.page.unwrap_or(100));
+    let items: String = s.items.iter().skip(offset).take(limit).cloned().collect();
+    let total = s
+        .total
+        .map(|t| format!("<torznab:response offset=\"{offset}\" total=\"{t}\" />"))
+        .unwrap_or_default();
+    xml(format!(
+        "<rss version=\"2.0\" xmlns:torznab=\"http://torznab.com/schemas/2015/feed\"><channel><title>Second</title>{total}{items}</channel></rss>"
+    ))
+}
+
+async fn download(
+    State(s): State<Shared>,
+    axum::extract::Path(hash): axum::extract::Path<String>,
+) -> Response {
+    let hold = s.lock().unwrap().hold.clone();
+    if let Some(b) = hold {
+        b.wait().await;
+    }
+    match s.lock().unwrap().torrents.get(&hash) {
+        Some(t) => ([("content-type", "application/x-bittorrent")], t.clone()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn endpoint() -> (SocketAddr, Shared) {
+    let s: Shared = Default::default();
+    let app = axum::Router::new()
+        .route("/api", axum::routing::get(api))
+        .route("/dl/{hash}", axum::routing::get(download))
+        .with_state(s.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, s)
+}
+
+struct Item<'a> {
+    title: &'a str,
+    hash: &'a str,
+    seeders: i64,
+    link: Option<String>,
+    gib: f64,
+    categories: &'a [u32],
+    date: Option<&'a str>,
+    attrs: &'a [(&'a str, &'a str)],
+}
+
+impl Default for Item<'_> {
+    fn default() -> Self {
+        Item {
+            title: "",
+            hash: "",
+            seeders: 20,
+            link: None,
+            gib: 1.5,
+            categories: &[5040],
+            date: Some("Mon, 26 Oct 2026 08:00:00 +0000"),
+            attrs: &[],
+        }
+    }
+}
+
+fn xml(i: &Item) -> String {
+    let attr = |n: &str, v: &str| format!("<torznab:attr name=\"{n}\" value=\"{v}\" />");
+    format!(
+        "<item><title>{}</title><guid>{}-{}</guid><size>{}</size>{}{}{}{}{}{}{}</item>",
+        i.title,
+        i.title,
+        i.hash,
+        (i.gib * 1024.0 * 1024.0 * 1024.0) as i64,
+        i.date
+            .map(|d| format!("<pubDate>{d}</pubDate>"))
+            .unwrap_or_default(),
+        i.link
+            .as_ref()
+            .map(|l| format!("<link>{l}</link>"))
+            .unwrap_or_default(),
+        attr("seeders", &i.seeders.to_string()),
+        attr("peers", &(i.seeders + 2).to_string()),
+        attr("infohash", i.hash),
+        i.categories
+            .iter()
+            .map(|c| attr("category", &c.to_string()))
+            .collect::<String>(),
+        i.attrs.iter().map(|(n, v)| attr(n, v)).collect::<String>(),
+    )
+}
+
+fn hash(n: u8) -> String {
+    format!("{n:02x}").repeat(20)
+}
+
+// ---- one indexer on its own
+
+fn registry(addr: SocketAddr, page_size: u32, max_pages: u32) -> arr::indexer::Registry {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = arr::store::Store::open(&tmp.path().join("s.sqlite")).unwrap();
+    arr::indexer::Registry::new(
+        &[IndexerConfig {
+            id: 2,
+            name: "Second".into(),
+            kind: IndexerKind::Torznab,
+            base_url: reqwest::Url::parse(&format!("http://{addr}/")).unwrap(),
+            api_key: None,
+            api_path: "api".into(),
+            download_origins: vec![],
+            key_origins: vec![],
+            prowlarr_definition: None,
+            magnet_trackers: vec![],
+            uploaders: vec![],
+            recent_feed: true,
+            timeout: Duration::from_secs(5),
+            max_concurrent: 1,
+            min_interval: Duration::ZERO,
+            cache_ttl: Duration::ZERO,
+            max_response_bytes: 1 << 20,
+            max_pages,
+            page_size,
+            query_limit: None,
+            grab_limit: None,
+            limits_window: Duration::from_secs(86_400),
+        }],
+        store,
+    )
+}
+
+fn request() -> SearchRequest {
+    SearchRequest {
+        query: "x".into(),
+        categories: vec![5000],
+        indexer_ids: vec![2],
+    }
+}
+
+/// What a search of `hashes` finds: (releases, requests, stopped short).
+async fn paged(
+    set: impl FnOnce(&mut Endpoint),
+    hashes: &[u8],
+    page_size: u32,
+    max_pages: u32,
+) -> (usize, usize, bool) {
+    let (addr, s) = endpoint().await;
+    {
+        let mut s = s.lock().unwrap();
+        s.items = hashes
+            .iter()
+            .map(|n| {
+                xml(&Item {
+                    title: "Show S01E01",
+                    hash: &hash(*n),
+                    ..Item::default()
+                })
+            })
+            .collect();
+        set(&mut s);
+    }
+    let reg = registry(addr, page_size, max_pages);
+    let out = reg.get(2).unwrap().search(&request(), true).await.unwrap();
+    assert!(out.partial_error.is_none());
+    let n = s.lock().unwrap().searches;
+    (out.releases.len(), n, out.truncated_by_page_limit)
+}
+
+#[tokio::test]
+async fn paging_reads_on_until_the_indexer_has_no_more_or_says_it_stopped_short() {
+    // The endpoint's pages are smaller than asked for, but it counts them all.
+    let small = |total| {
+        move |e: &mut Endpoint| {
+            e.page = Some(2);
+            e.total = Some(total);
+        }
+    };
+    assert_eq!(
+        paged(small(5), &[1, 2, 3, 4, 5], 100, 5).await,
+        (5, 3, false)
+    );
+    assert_eq!(
+        paged(small(5), &[1, 2, 3, 4, 5], 100, 2).await,
+        (4, 2, true)
+    );
+    // A page of torrents already seen is not the end.
+    assert_eq!(paged(|_| {}, &[1, 2, 2, 1, 3], 2, 5).await, (3, 3, false));
+    // The same page again: the endpoint has no paging, and there may be more.
+    let same = |e: &mut Endpoint| e.ignores_offset = true;
+    assert_eq!(paged(same, &[1, 2, 3], 2, 5).await, (2, 2, true));
+    // It counts more than it gives.
+    assert_eq!(paged(small(9), &[1, 2, 3], 100, 5).await, (3, 3, true));
+    // As before: a short page without a count is the last, and so is a page that completes it.
+    assert_eq!(paged(|_| {}, &[1, 2, 3], 2, 5).await, (3, 2, false));
+    assert_eq!(paged(small(2), &[1, 2], 2, 5).await, (2, 1, false));
+    assert_eq!(paged(|_| {}, &[1, 2, 3, 4], 2, 2).await, (4, 2, true));
+}
+
+// ---- next to the harness's indexer 1
+
+/// The managed stack with the second endpoint as indexer 2. `keys` go in its `[[indexer]]`,
+/// `movies` in the setup's `[movies]`.
+async fn two_indexers(keys: &str, movies: &str) -> (Exec, SocketAddr, Shared) {
+    let (addr, s) = endpoint().await;
+    let e = start_exec(ExecOptions {
+        extra: format!(
+            "[[indexer]]\nid = 2\nname = \"Second\"\nkind = \"torznab\"\nbase_url = \"http://{addr}/\"\nmin_interval_ms = 0\ncache_ttl_secs = 0\ntimeout_secs = 5\n{keys}"
+        ),
+        movies_extra: format!("{movies}[[indexers]]\nid = 2\n"),
+        ..ExecOptions::default()
+    })
+    .await;
+    (e, addr, s)
+}
+
+/// Publishes a one-file episode both indexers can hand out. Returns its hash and indexer 1's
+/// search result.
+fn publish(e: &Exec, second: &Shared, title: &str) -> (String, Value) {
+    let (h, r) = e.publish(
+        title,
+        title,
+        vec![(format!("{title}.mkv"), mkv(2))],
+        1.5,
+        false,
+    );
+    let torrent = e.mock.lock().unwrap().torrents[&h].clone();
+    second.lock().unwrap().torrents.insert(h.clone(), torrent);
+    (h, r)
+}
+
+const E02: &str = "Slow.Horses.S01E02.1080p.WEB-DL.x264-TWO";
+
+async fn sync(e: &Exec) -> arr::rss::SyncReport {
+    arr::rss::sync(&e.state, time::OffsetDateTime::now_utc(), true)
+        .await
+        .unwrap()
+}
+
+fn recent(e: &Exec) -> Vec<(String, String, String)> {
+    e.state
+        .store
+        .blocking(|c| {
+            let mut q = c.prepare("SELECT title, status, COALESCE(detail, '') FROM rss_seen")?;
+            let rows = q
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+}
+
+// ---- an episode's own title
+
+/// A show with an English-only profile whose episodes have titles that look like markers.
+async fn titled_episodes() -> Exec {
+    let tiers = "tiers = [[\"webdl_1080p\", \"webrip_1080p\"]]\n";
+    let e = start_exec(ExecOptions {
+        profiles: format!(
+            "[[profiles]]\nid = \"movies-hd\"\nmedia = \"movie\"\n{tiers}[[profiles]]\nid = \"tv-hd\"\nmedia = \"series\"\n{tiers}language = [\"english\"]\nunmarked = \"assume_original\"\n"
+        ),
+        ..ExecOptions::default()
+    })
+    .await;
+    let eps: Vec<Value> = ["Pilot", "The French Connection", "The Interview", "French"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| json!({ "season": 1, "number": i + 1, "name": name, "type": "regular", "airstamp": "2026-02-01T02:00:00+00:00", "runtime": 60 }))
+        .collect();
+    e.mock
+        .lock()
+        .unwrap()
+        .tvmaze_extra
+        .insert("9467".into(), eps);
+    e.add("series:tvdb:467092").await;
+    e
+}

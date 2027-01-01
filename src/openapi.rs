@@ -422,7 +422,7 @@ fn schemas(error_codes: Vec<Value>, plan_states: Vec<&str>, rejection_codes: Vec
         json!({ "Query": { "type": "object", "properties": {
                     "query": { "type": "string" }, "categories": { "type": "array", "items": { "type": "integer" } }, "indexer_ids": { "type": "array", "items": { "type": "integer" } },
                     "status": { "type": "string", "enum": ["complete", "truncated", "partial", "failed", "unavailable", "ok"],
-                                "description": "retrieval status: complete (all pages), truncated (stopped at the page bound with a full last page), partial (a later page failed), failed, unavailable (a native indexer the settings name cannot be searched; nothing was sent). `ok` appears only in plans recorded by earlier builds." },
+                                "description": "retrieval status: complete (all pages), truncated (stopped at the page bound with a full last page, or the indexer gave nothing further although there should be more), partial (a later page failed), failed, unavailable (a native indexer the settings name cannot be searched; nothing was sent). `ok` appears only in plans recorded by earlier builds." },
                     "error": { "type": ["object", "null"] }, "pages_fetched": { "type": "integer" },
                     "raw_results": { "type": "integer" }, "unique_results": { "type": "integer" }, "truncated_by_page_limit": { "type": "boolean" },
                     "from_cache": { "type": "boolean" }, "fetched_at": { "type": ["string", "null"] },
