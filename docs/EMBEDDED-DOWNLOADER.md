@@ -545,9 +545,9 @@ seeding obligation remains.
   `metadata_timeout_secs` (default 180 s). A timed-out attempt drops the magnet from the
   engine, so the peers found so far are lost and the next attempt starts again.
 - **Slots.** A queued grab starts when fewer than `max_active_downloads` downloads are
-  making progress. A download with no progress for 5 minutes, a paused one, and a grab still
-  waiting for magnet metadata, do not use a slot. At most `2 × max_active_downloads`
-  incomplete grabs are in the engine at once, however idle.
+  making progress. A download with no progress for 5 minutes, a paused one, a finished one that
+  waits for its piece check, and a grab still waiting for magnet metadata, do not use a slot. At
+  most `2 × max_active_downloads` incomplete grabs are in the engine at once, however idle.
 - **Counters are approximate.** Within one observation interval they undercount, never
   overcount.
 - **Private torrents.** librqbit uses only the first tracker of a private multi-tracker

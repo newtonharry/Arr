@@ -1828,7 +1828,8 @@ pub fn active_covers(
 }
 
 /// Whether the embedded engine has room to start one more queued grab. `rows` are the active
-/// grabs in `downloading` or `unconfirmed` as `(state, stalled_since, paused)`.
+/// grabs in `downloading` or `unconfirmed` that do not have everything yet (one waiting for its
+/// piece check has: it downloads nothing), as `(state, stalled_since, paused)`.
 ///
 /// A download that has made no progress for `IDLE_SLOT_AFTER` (dead swarm, no peers), a paused
 /// one and a grab still waiting for its magnet metadata (`unconfirmed`) do not use one of the
@@ -1886,7 +1887,7 @@ pub async fn submit_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
                     .store
                     .with(|c| {
                         let mut stmt = c.prepare(
-                            "SELECT state, stalled_since, user_paused OR client_state IS 'paused' FROM grabs WHERE active = 1 AND state IN ('downloading', 'unconfirmed')",
+                            "SELECT state, stalled_since, user_paused OR client_state IS 'paused' FROM grabs WHERE active = 1 AND state IN ('downloading', 'unconfirmed') AND COALESCE(last_progress, 0) < 1.0",
                         )?;
                         let rows = stmt
                             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?

@@ -968,3 +968,14 @@ async fn a_resumed_download_counts_at_once() {
     let next = one_more(&e).await;
     assert_eq!(e.grab_row(&next).state, "queued", "three are going");
 }
+
+#[tokio::test]
+async fn a_finished_download_that_waits_for_its_check_lets_the_next_one_start() {
+    let e = start_exec(ExecOptions::default()).await;
+    let going = three_going(&e).await;
+    e.set_state(&going[0].1, "checkingUP", 1.0);
+    e.tick().await;
+    assert_eq!(e.grab_row(&going[0].0).state, "downloading");
+    let next = one_more(&e).await;
+    assert_eq!(e.grab_row(&next).state, "downloading");
+}
