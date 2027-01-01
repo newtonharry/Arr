@@ -886,6 +886,68 @@ async fn a_followed_show_still_gets_a_pack_of_a_season_it_wants_all_of() {
     assert_eq!(r["grabbed"], 1, "{r}");
 }
 
+/// The same for a show whose stored record names its seasons (one that came from Plex or
+/// Sonarr). Their statistics stay, and a season switched off on purpose stays off.
+#[tokio::test]
+async fn a_season_in_the_stored_record_follows_its_episodes_too() {
+    let e = start_exec(ExecOptions::default()).await;
+    let eps = [1, 2].map(|s| json!({ "season": s, "number": 1, "name": "Ep 1", "type": "regular", "airstamp": "2012-01-01T02:00:00+00:00", "runtime": 45 }));
+    e.mock
+        .lock()
+        .unwrap()
+        .tvmaze_extra
+        .insert("9100".into(), eps.to_vec());
+    e.add("episode:tvdb:999100:1:1").await;
+    e.add("episode:tvdb:999100:2:1").await;
+    let id: arr::ids::MediaId = "series:tvdb:999100".parse().unwrap();
+    let now = OffsetDateTime::now_utc();
+    let seasons = [1, 2].map(|n| json!({ "number": n, "monitored": false, "episode_file_count": 0, "episode_count": 1, "total_episode_count": 8 }));
+    e.state
+        .store
+        .with(move |c| {
+            c.execute(
+                "UPDATE media SET data = json_set(data, '$.seasons', json(?2)) WHERE id = ?1",
+                [id.to_string(), json!(seasons).to_string()],
+            )?;
+            arr::library::set_following(c, id, true, now)
+        })
+        .await
+        .unwrap();
+    let (s, _, text) = e
+        .json(
+            e.patch("/api/v1/library/season:tvdb:999100:2")
+                .json(&json!({ "monitored": false })),
+        )
+        .await;
+    assert_eq!(s, 200, "{text}");
+    let index = e.state.index();
+    let s = index.series(arr::ids::SeriesKey::Tvdb(999100)).unwrap();
+    let listed: Vec<_> = s
+        .seasons
+        .iter()
+        .map(|x| {
+            (
+                x.number,
+                x.monitored,
+                x.episode_count,
+                x.total_episode_count,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [(1, true, Some(1), Some(8)), (2, false, Some(1), Some(8))]
+    );
+    let packs =
+        ["S01", "S02"].map(|s| offer(&e, &format!("Backlog.Show.{s}.1080p.WEB-DL.x264-RSS")));
+    let r = sync(&e, &packs).await;
+    assert_eq!(
+        (&r["grabbed"], &r["ignored"]),
+        (&json!(1), &json!(1)),
+        "{r}"
+    );
+}
+
 /// A season row without any listed episode says nothing about what is owned: such a season is
 /// still planned from the provider's list, as it was.
 #[tokio::test]

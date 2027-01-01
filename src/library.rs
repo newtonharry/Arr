@@ -230,7 +230,8 @@ pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
             // added here, or a season that appeared later) has its flag too. One without any
             // listed episode is left out: nothing is known about it. Following a show again
             // leaves the flag of a season that is over as it was; while the show is followed,
-            // such a season counts as monitored when every episode of it is.
+            // such a season counts as monitored when every episode of it is (named in the
+            // title's record or not).
             let listed: BTreeSet<u16> = eps.iter().map(|(e, _)| e.season).collect();
             for n in listed {
                 let whole = || {
@@ -238,16 +239,18 @@ pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
                         .filter(|(e, _)| e.season == n)
                         .all(|(e, _)| e.monitored)
                 };
-                if let Some(flag) = season_monitor.get(&(id.clone(), n))
-                    && s.seasons.iter().all(|x| x.number != n)
-                {
-                    s.seasons.push(SeasonInfo {
-                        number: n,
-                        monitored: *flag || s.monitored && follows_new && whole(),
-                        episode_file_count: None,
-                        episode_count: None,
-                        total_episode_count: None,
-                    });
+                if let Some(flag) = season_monitor.get(&(id.clone(), n)) {
+                    let monitored = *flag || s.monitored && follows_new && whole();
+                    match s.seasons.iter_mut().find(|x| x.number == n) {
+                        Some(season) => season.monitored = monitored,
+                        None => s.seasons.push(SeasonInfo {
+                            number: n,
+                            monitored,
+                            episode_file_count: None,
+                            episode_count: None,
+                            total_episode_count: None,
+                        }),
+                    }
                 }
             }
             if !eps.is_empty() {
