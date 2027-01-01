@@ -878,4 +878,39 @@ async fn a_client_error_that_went_away_does_not_count_against_a_later_one() {
     );
 }
 
+#[tokio::test]
+async fn a_paused_download_lets_the_next_one_start() {
+    let e = start_exec(ExecOptions::default()).await;
+    // The engine's default: three at once.
+    let mut ids = vec![];
+    for ep in [2, 4, 5] {
+        ids.push(downloading_episode(&e, ep, "SLOT").await.0);
+    }
+    let title = "Slow.Horses.S01E06.1080p.WEB-DL.x264-SLOT";
+    let (_, r) = e.publish(
+        title,
+        title,
+        vec![(format!("{title}.mkv"), mkv(1))],
+        1.5,
+        false,
+    );
+    e.search_results("Slow Horses S01E06", vec![r]);
+    let (s, v, text) = e
+        .json(e.post("/api/v1/plans").json(
+            &json!({ "media_id": "episode:tvdb:372264:1:6", "execute": true, "replan": true }),
+        ))
+        .await;
+    assert_eq!(s, 201, "{text}");
+    let next = v["plan"]["execution"]["grabs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.tick().await;
+    assert_eq!(e.grab_row(&next).state, "queued", "three are going");
+    let (s, _, text) = e
+        .json(e.post(&format!("/api/v1/queue/{}/pause", ids[0])))
+        .await;
+    assert_eq!(s, 200, "{text}");
+    e.tick().await;
+    assert_eq!(e.grab_row(&next).state, "downloading");
 }

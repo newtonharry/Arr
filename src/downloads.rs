@@ -1828,18 +1828,19 @@ pub fn active_covers(
 }
 
 /// Whether the embedded engine has room to start one more queued grab. `rows` are the active
-/// grabs in `downloading` or `unconfirmed` as `(state, stalled_since)`.
+/// grabs in `downloading` or `unconfirmed` as `(state, stalled_since, paused)`.
 ///
-/// A download that has made no progress for `IDLE_SLOT_AFTER` (dead swarm, no peers) and a
-/// grab still waiting for its magnet metadata (`unconfirmed`) do not use one of the `cap`
-/// slots, so one dead release no longer blocks the queue. A hard ceiling of `2 * cap`
-/// torrents that are not complete (idle ones and unconfirmed ones included) keeps the engine
+/// A download that has made no progress for `IDLE_SLOT_AFTER` (dead swarm, no peers), a paused
+/// one and a grab still waiting for its magnet metadata (`unconfirmed`) do not use one of the
+/// `cap` slots, so one dead release no longer blocks the queue. A hard ceiling of `2 * cap`
+/// torrents that are not complete (idle, paused and unconfirmed ones included) keeps the engine
 /// from collecting an unbounded number. Only grabs already chosen are ever submitted.
-fn slot_free(rows: &[(String, Option<String>)], cap: usize, now: OffsetDateTime) -> bool {
+fn slot_free(rows: &[(String, Option<String>, bool)], cap: usize, now: OffsetDateTime) -> bool {
     let counted = rows
         .iter()
-        .filter(|(state, stalled)| {
+        .filter(|(state, stalled, paused)| {
             state == "downloading"
+                && !paused
                 && since(stalled.as_deref(), now).is_none_or(|d| d < IDLE_SLOT_AFTER)
         })
         .count();
@@ -1881,14 +1882,14 @@ pub async fn submit_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
             if g.state == "queued"
                 && let Some(cap) = cap
             {
-                let rows: Vec<(String, Option<String>)> = st
+                let rows: Vec<(String, Option<String>, bool)> = st
                     .store
                     .with(|c| {
                         let mut stmt = c.prepare(
-                            "SELECT state, stalled_since FROM grabs WHERE active = 1 AND state IN ('downloading', 'unconfirmed')",
+                            "SELECT state, stalled_since, user_paused OR client_state IS 'paused' FROM grabs WHERE active = 1 AND state IN ('downloading', 'unconfirmed')",
                         )?;
                         let rows = stmt
-                            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                             .collect::<rusqlite::Result<Vec<_>>>()?;
                         Ok(rows)
                     })
@@ -4055,12 +4056,13 @@ mod tests {
 
     fn slots(rows: &[(&str, Option<i64>)], cap: usize) -> bool {
         let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-        let rows: Vec<(String, Option<String>)> = rows
+        let rows: Vec<(String, Option<String>, bool)> = rows
             .iter()
             .map(|(s, ago)| {
                 (
                     s.to_string(),
                     ago.map(|a| ts(now - time::Duration::seconds(a))),
+                    false,
                 )
             })
             .collect();
