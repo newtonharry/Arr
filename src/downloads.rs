@@ -2560,7 +2560,7 @@ pub async fn poll(
                     update(
                         st,
                         &g.id,
-                        "UPDATE grabs SET absent_since = ?2, updated_at = ?2 WHERE id = ?1",
+                        "UPDATE grabs SET absent_since = ?2, problem_since = NULL, updated_at = ?2 WHERE id = ?1",
                         vec![text(ts(now))],
                     )
                     .await?;
@@ -2609,9 +2609,11 @@ pub async fn poll(
                 .map(|t| ts((t + unobserved).min(now)))
         };
         let mut stalled_since = observed(&g.stalled_since);
-        // (a problem that went away starts from zero the next time)
-        let mut problem_since = observed(&g.problem_since)
-            .filter(|_| matches!(state, ClientState::Error | ClientState::MissingFiles));
+        // (a problem that went away, or became another one, starts from zero)
+        let mut problem_since = observed(&g.problem_since).filter(|_| {
+            matches!(state, ClientState::Error | ClientState::MissingFiles)
+                && g.client_state.as_deref() == Some(state.as_str())
+        });
         match state {
             // No progress while downloading, whatever the label: connected peers that deliver
             // no data (or none that completes a piece) are not progress. Pause, queueing,

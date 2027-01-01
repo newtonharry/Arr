@@ -879,6 +879,33 @@ async fn a_client_error_that_went_away_does_not_count_against_a_later_one() {
 }
 
 #[tokio::test]
+async fn another_kind_of_client_problem_starts_its_own_half_hour() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (id, hash) = downloading_episode(&e, 2, "KIND").await;
+    let t0 = OffsetDateTime::now_utc();
+    let min = |m: u64| t0 + Duration::from_secs(m * 60);
+    e.set_state(&hash, "missingFiles", 0.2);
+    e.tick_at(min(0)).await;
+    e.tick_at(min(29)).await;
+    e.set_state(&hash, "error", 0.2);
+    e.tick_at(min(30)).await;
+    assert_eq!(e.grab_row(&id).state, "downloading", "an error just now");
+    // Out of the client for one poll, it has no problem there.
+    let t = e.fake.lock().unwrap().torrents.remove(&hash).unwrap();
+    e.tick_at(min(40)).await;
+    e.fake.lock().unwrap().torrents.insert(hash.clone(), t);
+    e.tick_at(min(41)).await;
+    e.tick_at(min(61)).await;
+    assert_eq!(e.grab_row(&id).state, "downloading");
+    e.tick_at(min(72)).await;
+    let g = e.grab_row(&id);
+    assert_eq!(
+        (g.state.as_str(), g.failure.as_deref()),
+        ("failed", Some("client_error"))
+    );
+}
+
+#[tokio::test]
 async fn a_paused_download_lets_the_next_one_start() {
     let e = start_exec(ExecOptions::default()).await;
     // The engine's default: three at once.
