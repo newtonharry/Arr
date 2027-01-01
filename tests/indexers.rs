@@ -480,6 +480,48 @@ async fn rss_turned_off_for_movies_leaves_movies_in_a_shared_feed_alone() {
     );
 }
 
+#[tokio::test]
+async fn a_feed_without_dates_leaves_no_false_gap() {
+    let (e, _, second) = two_indexers("", "").await;
+    let feed = |date: Option<&'static str>| {
+        second.lock().unwrap().items = vec![xml(&Item {
+            title: "Unknown.Show.S01E01.1080p.WEB-DL",
+            hash: &hash(7),
+            date,
+            ..Item::default()
+        })];
+    };
+    let gap = |r: &arr::rss::SyncReport| {
+        r.indexers
+            .iter()
+            .find(|i| i.indexer_id == 2)
+            .unwrap()
+            .gap_possible
+    };
+    feed(None);
+    assert!(!gap(&sync(&e).await));
+    assert!(!gap(&sync(&e).await), "nothing was dated before");
+    let (_, v, _) = e.json(e.get("/api/v1/rss")).await;
+    let ix = v["indexers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["indexer_id"] == 2)
+        .unwrap();
+    assert!(ix["newest_published_at"].is_null(), "{ix}");
+    feed(Some("Mon, 26 Oct 2026 08:00:00 +0000"));
+    assert!(!gap(&sync(&e).await));
+    // What an earlier version stored reads as nothing too.
+    e.state
+        .store
+        .blocking(|c| Ok(c.execute("UPDATE rss_state SET newest_pub = ''", [])?))
+        .unwrap();
+    assert!(!gap(&sync(&e).await));
+    // A real gap still shows.
+    feed(Some("Tue, 27 Oct 2026 08:00:00 +0000"));
+    assert!(gap(&sync(&e).await));
+}
+
 // ---- an episode's own title
 
 /// A show with an English-only profile whose episodes have titles that look like markers.

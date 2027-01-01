@@ -425,6 +425,8 @@ pub async fn sync(st: &AppState, now: OffsetDateTime, force: bool) -> Result<Syn
             })
             .await?;
         let (next, newest, failures) = state.unwrap_or((None, None, 0));
+        // (earlier builds stored "nothing dated yet" as an empty text)
+        let newest = newest.filter(|n| !n.is_empty());
         if !force
             && let Some(n) = next
                 .as_deref()
@@ -520,7 +522,7 @@ pub async fn sync(st: &AppState, now: OffsetDateTime, force: bool) -> Result<Syn
                 c.execute(
                     "INSERT INTO rss_state (indexer_id, last_attempt_at, last_success_at, newest_pub, last_status, last_error, items, gap_possible, failures, next_attempt_at)
                      VALUES (?1, ?2, ?2, ?3, 'ok', NULL, ?4, ?5, 0, ?6)
-                     ON CONFLICT (indexer_id) DO UPDATE SET last_attempt_at = ?2, last_success_at = ?2, newest_pub = MAX(COALESCE(newest_pub, ''), COALESCE(?3, '')),
+                     ON CONFLICT (indexer_id) DO UPDATE SET last_attempt_at = ?2, last_success_at = ?2, newest_pub = NULLIF(MAX(COALESCE(newest_pub, ''), COALESCE(?3, '')), ''),
                        last_status = 'ok', last_error = NULL, items = ?4, gap_possible = ?5, failures = 0, next_attempt_at = ?6",
                     params![indexer, now_s, newest, n, gap, next],
                 )?;
