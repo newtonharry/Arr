@@ -491,6 +491,18 @@ fn after_season(
     (Some(Numbering::Season { season }), i)
 }
 
+/// Whether `toks[i]` is the end of an audio format joined to the codec ("DD5.1x264"), which
+/// has the shape of season 1, episode 264.
+fn is_channels_and_codec(toks: &[Tok], i: usize) -> bool {
+    re!(CHANNELS, r"^(?:[a-z]+[a-z0-9]*)?[1-7]$");
+    matches!(
+        toks[i].text.as_str(),
+        "0x264" | "0x265" | "1x264" | "1x265" | "2x264" | "2x265"
+    ) && toks[i].sep == "."
+        && i > 0
+        && CHANNELS.is_match(&toks[i - 1].text)
+}
+
 /// Finds every TV numbering marker. Returns the merged numbering and the index of the first.
 fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
     let mut found: Vec<(usize, Option<Numbering>)> = Vec::new();
@@ -530,7 +542,7 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
                 Some(s) => after_season(toks, i + 1, s, false),
                 None => (None, i + 1),
             }
-        } else if let Some(c) = NXM.captures(t) {
+        } else if let Some(c) = NXM.captures(t).filter(|_| !is_channels_and_codec(toks, i)) {
             let mut eps: Vec<u16> = num(&c[2]).into_iter().collect();
             let season = num::<u16>(&c[1]);
             match (
@@ -1341,5 +1353,21 @@ mod tests {
         assert_eq!(n("Show 1x02-2x01 HDTV"), Ambiguous);
         assert_eq!(n("Show 1x02-1x04 HDTV"), eps(1, &[2, 3, 4]));
         assert_eq!(n("Show 1x02-04 HDTV"), eps(1, &[2, 3, 4]));
+    }
+
+    #[test]
+    fn audio_channels_joined_to_the_codec_are_not_an_episode() {
+        for t in ["DD5.1x264", "DDP5.1x265", "AAC2.0x264", "DTS.5.1x264"] {
+            let name = format!("Movie.2020.1080p.BluRay.{t}-GRP");
+            assert_eq!(n(&name), None, "{name}");
+            let name = format!("Show.S02E03.1080p.WEB-DL.{t}-GRP");
+            assert_eq!(n(&name), eps(2, &[3]), "{name}");
+        }
+        assert_eq!(n("Show.1x26.HDTV.DD5.1.x264"), eps(1, &[26]));
+        assert_eq!(
+            n("Show 1x264 HDTV"),
+            eps(1, &[264]),
+            "a real episode number"
+        );
     }
 }
