@@ -341,7 +341,7 @@ pub fn put_back(root: &Path, delete_id: &str, files: &[BinFile]) -> Restored {
 /// Puts `src` at `dest` unless something is there, never replacing it: a hard link (which
 /// fails when the name is taken), then the old name goes. Where a hard link is not possible
 /// the name is claimed with a new empty file and the rename replaces only that.
-fn move_no_clobber(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn move_no_clobber(src: &Path, dest: &Path) -> std::io::Result<()> {
     match fs::hard_link(src, dest) {
         Ok(()) => fs::remove_file(src).inspect_err(|_| {
             let _ = fs::remove_file(dest);

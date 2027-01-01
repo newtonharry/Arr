@@ -1615,8 +1615,17 @@ async fn an_original_whose_place_was_taken_is_kept_until_it_can_go_back() {
     assert_eq!(state(&e), "backed_up", "not done: {recovery}");
     assert_eq!(std::fs::read(&old).unwrap(), b"someone else's file");
     assert_eq!(std::fs::read(&backup).unwrap(), original);
-    // The place is free again: the original goes back.
+    // An empty file (what a stop part way leaves on a drive without hard links) may be
+    // someone's too.
+    std::fs::write(&old, b"").unwrap();
+    e.restart().await;
+    assert_eq!(state(&e), "backed_up");
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    assert!(old.exists());
+    // The place is free again: the original goes back. A stop between its two steps (linked to
+    // its name, the backup name still there) is finished.
     std::fs::remove_file(&old).unwrap();
+    std::fs::hard_link(&backup, &old).unwrap();
     e.restart().await;
     assert_eq!(state(&e), "rolled_back");
     assert_eq!(std::fs::read(&old).unwrap(), original);

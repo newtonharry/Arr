@@ -2559,18 +2559,26 @@ fn publish(
 }
 
 /// Moves a moved-aside original back to its place, never over a file that has taken it since.
+/// (A stop part way on a drive without hard links leaves an empty file at its place. That may be
+/// someone's, so it is reported like any other and the original stays kept.)
 fn put_back(backup: &Path, original: &Path) -> Result<()> {
     let kept = || format!("the original is kept as {}", backup.display());
-    match std::fs::symlink_metadata(original) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(anyhow::Error::new(e)
-                .context(format!("cannot look at {}", original.display()))
-                .context(kept()));
+    let moved = match crate::trash::move_no_clobber(backup, original) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let id = |p: &Path| {
+                crate::fsutil::file_id(p)
+                    .with_context(|| format!("cannot look at {}", p.display()))
+                    .with_context(kept)
+            };
+            if id(backup)? != id(original)? {
+                anyhow::bail!("{}: another file is at {}", kept(), original.display());
+            }
+            // Linked back by an attempt that stopped before the backup name was removed.
+            std::fs::remove_file(backup)
         }
-        Ok(_) => anyhow::bail!("{}: another file is at {}", kept(), original.display()),
-    }
-    std::fs::rename(backup, original)
+        r => r,
+    };
+    moved
         .with_context(|| format!("cannot restore {}", original.display()))
         .with_context(kept)
 }
