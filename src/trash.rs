@@ -361,6 +361,15 @@ fn claim_and_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
     })
 }
 
+/// An error when the library folder shows nothing at all, as an unmounted drive does: a file
+/// missing from it then says nothing.
+pub(crate) fn mounted(root: &Path) -> Result<()> {
+    if fs::read_dir(root).is_ok_and(|mut rd| rd.next().is_some_and(|e| e.is_ok())) {
+        return Ok(());
+    }
+    anyhow::bail!("the library folder is empty or cannot be reached (not mounted?)")
+}
+
 /// Deletes one bin entry's folder, and only that. A folder that is not there is gone only
 /// when the library is: an unmounted drive shows an empty folder (or none), and then the
 /// entry waits for it.
@@ -372,10 +381,7 @@ pub fn purge_dir(root: &Path, delete_id: &str) -> Result<()> {
             Ok(m) if m.is_dir() => {}
             Ok(_) => anyhow::bail!("the bin is not a plain folder"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if fs::read_dir(root).is_ok_and(|mut rd| rd.next().is_some_and(|e| e.is_ok())) {
-                    return Ok(());
-                }
-                anyhow::bail!("the library folder is empty or cannot be reached (not mounted?)");
+                return mounted(root);
             }
             Err(e) => return Err(e.into()),
         }

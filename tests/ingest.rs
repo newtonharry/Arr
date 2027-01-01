@@ -1212,6 +1212,37 @@ async fn a_row_whose_files_cannot_be_looked_at_is_not_taken_as_rolled_back() {
     assert!(old.is_file(), "the original is back");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_drive_that_is_not_mounted_at_startup_keeps_the_row() {
+    let mut e = parity(revisions(), true).await;
+    let (_id, _hash, old, _proper) = blocked_after_the_original_is_moved_aside(&e).await;
+    let away = e.tv.with_extension("away");
+    std::fs::rename(&e.tv, &away).unwrap();
+    e.restart().await;
+    assert_eq!(unfinished_rows(&e), 1, "no folder");
+    std::fs::create_dir(&e.tv).unwrap();
+    e.restart().await;
+    assert_eq!(unfinished_rows(&e), 1, "an empty mount point");
+    std::fs::remove_dir(&e.tv).unwrap();
+    std::fs::rename(&away, &e.tv).unwrap();
+    e.restart().await;
+    assert_eq!(unfinished_rows(&e), 0);
+    assert!(old.is_file(), "the original is back");
+    no_leftovers(&e.tv);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_deleted_from_a_mounted_library_let_the_row_finish() {
+    let mut e = parity(revisions(), true).await;
+    blocked_after_the_original_is_moved_aside(&e).await;
+    put(&e.tv, "Another Show/Season 1/x.mkv", b"x");
+    std::fs::remove_dir_all(e.tv.join("Parity Show")).unwrap();
+    e.restart().await;
+    assert_eq!(unfinished_rows(&e), 0);
+}
+
 // ------------------------------------------------------------- blocked imports try again
 
 fn hours(n: i64) -> time::OffsetDateTime {

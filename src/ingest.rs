@@ -2706,6 +2706,7 @@ fn recover_row(
         }
     };
     let root = PathBuf::from(root);
+    crate::trash::mounted(&root)?;
     let dest_abs = root.join(&dest);
     if state == "committed" {
         if let Some(b) = backup.as_deref().map(PathBuf::from)

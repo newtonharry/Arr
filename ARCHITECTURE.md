@@ -344,7 +344,8 @@ single-episode downloads, and the original file names for season packs.
 Each file has an `import_journal` row:
 `planned → staged → [backed_up →] published → committed [→ backup_removed]`. At startup,
 uncommitted rows are rolled back: the staged or published file is removed only if it is
-still ours, and a moved-aside original is restored. A revision upgrade moves only the old
+still ours, and a moved-aside original is restored. While the library folder is missing or
+empty (its drive not mounted), the row waits. A revision upgrade moves only the old
 managed file aside, and deletes it after the commit. Unplayable media fails the grab
 (`invalid_media`, blocklisted) and is never owned.
 
