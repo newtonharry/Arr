@@ -142,11 +142,13 @@ the question defaults to no, a new install with nobody to ask stays without upda
 re-run keeps automatic updates that are on). Say yes and Arr checks for a new release once a
 day, at a random time overnight. When one appears, it downloads it, checks
 its SHA-256, swaps the binary and restarts. If the new version doesn't start within 30
-seconds, it puts the old one back. It only installs release builds from this repository, and
+seconds, it puts the old one back and leaves that version alone until a newer one is out, or
+until you ask for the update yourself. It only installs release builds from this repository, and
 it never runs a script fetched from the internet.
 
 To update by hand, run `arr-update` (next to the `arr` binary) or the install command again;
-both keep your config. To stop automatic updates, run the installer with `--no-auto-update`.
+both keep your config. (Without a terminal, `arr-update --retry` also tries again a version that
+didn't start before.) To stop automatic updates, run the installer with `--no-auto-update`.
 Update logs go to `journalctl -u arr-update` (`--user` for a user install), or `update.log` in
 the state folder on macOS.
 

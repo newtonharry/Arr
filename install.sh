@@ -1800,8 +1800,15 @@ STATUS_FILE="$STATE_DIR/update-status.json"
 # The request goes by its one fixed name: no globbing, no walking a folder, a link is unlinked and
 # never followed (left in place it would start this again and again).
 if [ "$KIND" = launchd ]; then TRIGGER="$STATE_DIR/update-queue/requested"; else TRIGGER="$STATE_DIR/update-requested"; fi
-owner_sh 'if [ -f "$1" ] || [ -L "$1" ]; then rm -f "$1"; fi' "$TRIGGER" 2>/dev/null || true
-# status STATE FROM TO: a new file renamed over the old one, so Arr never reads half of it.
+# A release this went back from is left alone by the hourly job until a newer one is out (trying it
+# again would only stop and start Arr every hour). A person asking, with that request, at a
+# terminal or with --retry, gets it tried again. Its version is kept next to arr.
+FAILED_FILE="$ARR.update-failed"
+BY_HAND=0
+if [ -t 0 ] || [ "${1:-}" = --retry ]; then BY_HAND=1; fi
+if owner_sh '{ [ -f "$1" ] || [ -L "$1" ]; } && rm -f "$1"' "$TRIGGER" 2>/dev/null; then BY_HAND=1; fi
+# status STATE FROM TO: a new file renamed over the old one, so Arr never reads half of it. (With
+# OWNER root, Arr itself runs as root and writes that folder as root all the time.)
 status() {
 	json=$(printf '{"state":"%s","from":"%s","to":"%s","at":"%s"}' "$1" "${2#v}" "${3#v}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
 	printf '%s\n' "$json" | owner_sh 'd=$(dirname "$1"); f=$(mktemp "$d/.update-status.XXXXXX") || exit 0; cat >"$f" && chmod 644 "$f" && mv -f "$f" "$1" || rm -f "$f"' "$STATUS_FILE" 2>/dev/null || true
@@ -1928,6 +1935,12 @@ if ! newer "$latest" "$current"; then
 	FINAL=1
 	exit 0
 fi
+if [ "$BY_HAND" = 0 ] && [ "$(cat "$FAILED_FILE" 2>/dev/null)" = "$latest" ]; then
+	log "$latest didn't start here before, so it is skipped until a newer one is out (to try it again: sh \"$0\" --retry)"
+	status failed "$current" "$latest"
+	FINAL=1
+	exit 0
+fi
 log "updating $current to $latest"
 status updating "$current" "$latest"
 tmp=$(mktemp -d)
@@ -1962,11 +1975,13 @@ mv -f "$ARR.new" "$ARR"
 restart
 if healthy "$latest"; then
 	log "now running $latest"
+	rm -f "$FAILED_FILE"
 	status done "$current" "$latest"
 	FINAL=1
 	exit 0
 fi
 log "$latest didn't start; going back to $current"
+printf '%s\n' "$latest" >"$FAILED_FILE" || true
 mv -f "$ARR.previous" "$ARR"
 restart
 healthy "$current" || log "$current didn't start either; check Arr's logs"
@@ -2049,7 +2064,7 @@ elif [ -f "$UPDATER" ] || [ -f "$udir/arr-update.timer" ] || [ -f "$uplist" ] ||
 		fi
 		;;
 	esac
-	rm -f "$UPDATER"
+	rm -f "$UPDATER" "$ARR.update-failed"
 fi
 # The setup page's answer has been acted on (setup_choices).
 rm -f "$STATE_DIR/setup-choices"

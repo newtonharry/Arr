@@ -336,7 +336,8 @@ retry 60 healthy || fail "the stand-in Arr didn't start"
 # The updater: the "new" release reports itself as v99.0.0 (the stand-in reads its version at start).
 echo 99.0.0 >"$w/fake/state/version"
 old=$(arr_pid)
-sh "$bin/arr-update" >"$w/upd" 2>&1 || { cat "$w/upd"; fail "an update of a busy Arr was rolled back"; }
+# (--retry: the run above went back from v99.0.0, so an hourly run would leave it alone.)
+sh "$bin/arr-update" --retry >"$w/upd" 2>&1 || { cat "$w/upd"; fail "an update of a busy Arr was rolled back"; }
 grep -q 'now running v99.0.0' "$w/upd" || { cat "$w/upd"; fail "the updater didn't report the new version"; }
 new=$(arr_pid)
 [ -n "$new" ] && [ "$new" != "$old" ] || fail "the updater didn't restart the busy Arr"

@@ -358,7 +358,7 @@ if [ "$DO_ARR" = 1 ]; then
 	done
 	if [ -n "$ARR_BIN" ]; then
 		d=$(dirname "$ARR_BIN")
-		for f in arr arr.previous arr.new arr-update arr.update-lock; do remove_file "$d/$f"; done
+		for f in arr arr.previous arr.new arr-update arr.update-lock arr.update-failed; do remove_file "$d/$f"; done
 		[ "$DRY_RUN" = 1 ] || say "  removed the arr program from $d"
 	fi
 	if [ "$ARR_DATA" = 1 ] && [ -r "$ARR_CONFIG" ] && [ ! -f "$ARR_STATE/state.sqlite" ] && ! grep -q '^[[:space:]]*api_token_file' "$ARR_CONFIG"; then

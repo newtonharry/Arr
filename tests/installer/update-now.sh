@@ -8,7 +8,11 @@
 #   - write an updater that deletes the request file first thing (so a run that fails can't
 #     start itself again), and says how it went in update-status.json: up_to_date, failed;
 #   - never follow a link left at the status file's name (the system updater runs as root, in a
-#     folder another account owns).
+#     folder another account owns);
+#   - ask Arr on the address it listens on, also when that isn't 127.0.0.1;
+#   - after going back from a release, leave that one alone in the hourly runs, until a newer one is
+#     out or a person asks.
+# And uninstall.sh --delete-data leaves a folder alone whose config.toml isn't Arr's.
 #
 # The real systemd path unit starting the real service runs in linux.sh. The macOS and Windows
 # versions run in the macos and windows jobs.
@@ -25,9 +29,11 @@ freeport() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1"
 port=$(freeport)
 relport=$(freeport)
 oldport=$(freeport)
+badport=$(freeport)
+bad2port=$(freeport)
 
 w=$(mktemp -d)
-trap 'pkill -f "serve --config $w/" 2>/dev/null || true; [ -z "${relpid:-}" ] || kill "$relpid" 2>/dev/null || true; [ -z "${oldpid:-}" ] || kill "$oldpid" 2>/dev/null || true; rm -rf "$w"' EXIT
+trap 'pkill -f "serve --config $w/" 2>/dev/null || true; [ -z "${relpid:-}" ] || kill "$relpid" 2>/dev/null || true; [ -z "${oldpid:-}" ] || kill "$oldpid" "${badpid:-}" "${bad2pid:-}" 2>/dev/null || true; rm -rf "$w"' EXIT
 export HOME="$w/home"
 unset XDG_DATA_HOME XDG_CONFIG_HOME
 mkdir -p "$HOME" "$w/fake/bin" "$w/dist" "$w/old"
@@ -58,6 +64,11 @@ relpid=$!
 # GitHub's release pages, with a newest release older than this one: nothing to install.
 python3 "$repo/tests/installer/relserver.py" "$oldport" "$w/old" 0.0.1 &
 oldpid=$!
+# ... and two newer ones, which hold this build: it never answers as v99.0.0 or v99.0.1.
+python3 "$repo/tests/installer/relserver.py" "$badport" "$w/dist" 99.0.0 &
+badpid=$!
+python3 "$repo/tests/installer/relserver.py" "$bad2port" "$w/dist" 99.0.1 &
+bad2pid=$!
 export ARR_DOWNLOAD_BASE="http://127.0.0.1:$relport"
 sleep 1
 
@@ -92,7 +103,7 @@ if command -v systemd-analyze >/dev/null 2>&1; then
 fi
 
 run_updater() { # run_updater RELEASES_URL
-	ARR_RELEASES_URL="$1" sh "$bin/arr-update" >"$w/upd" 2>&1
+	ARR_RELEASES_URL="$1" sh "$bin/arr-update" >"$w/upd" 2>&1 </dev/null
 }
 status_is() { # status_is STATE
 	python3 - "$state/update-status.json" "$1" <<'PY'
@@ -188,6 +199,31 @@ sed -i "s/^listen = .*/listen = \"127.0.0.2:$port\"/" "$state/config.toml"
 serve_on 127.0.0.2
 sh "$repo/install.sh" --yes --auto-update --no-at-boot >"$w/out" 2>&1 </dev/null || { cat "$w/out"; fail "a re-run didn't find Arr on its own address"; }
 
+echo "== a release that doesn't start: back to the old one (found on its address), and the hourly run skips it from then on"
+restarts() { grep -c 'systemctl --user restart arr' "$calls" || true; }
+tried() { grep -q "updating v.* to $1\$" "$w/upd" && grep -q "$1 didn't start; going back" "$w/upd"; }
+: >"$calls"
+if run_updater "http://127.0.0.1:$badport/releases"; then cat "$w/upd"; fail "the updater called a version that never answered a success"; fi
+tried v99.0.0 || { cat "$w/upd"; fail "the updater didn't try v99.0.0 and go back"; }
+! grep -q "didn't start either" "$w/upd" || { cat "$w/upd"; fail "the updater didn't find Arr on its own address"; }
+[ "$(restarts)" = 2 ] || { cat "$calls"; fail "going back should restart Arr twice"; }
+run_updater "http://127.0.0.1:$badport/releases" || { cat "$w/upd"; fail "the run that skips a release failed"; }
+grep -q "v99.0.0 didn't start here before, so it is skipped" "$w/upd" || { cat "$w/upd"; fail "the next hourly run didn't skip v99.0.0"; }
+[ "$(restarts)" = 2 ] || fail "the next hourly run restarted Arr"
+status_is failed || fail "the status of a skipped release isn't failed"
+
+echo "== asked for in the web app, or a newer release: tried again"
+touch "$state/update-requested"
+if run_updater "http://127.0.0.1:$badport/releases"; then :; fi
+tried v99.0.0 || { cat "$w/upd"; fail "a request didn't try the release again"; }
+if run_updater "http://127.0.0.1:$bad2port/releases"; then :; fi
+tried v99.0.1 || { cat "$w/upd"; fail "a newer release wasn't tried"; }
+run_updater "http://127.0.0.1:$bad2port/releases" || { cat "$w/upd"; fail "the newer release isn't skipped in its turn"; }
+# At a terminal a person is asking.
+if ARR_RELEASES_URL="http://127.0.0.1:$bad2port/releases" python3 "$repo/tests/installer/fakepty.py" sh "$bin/arr-update" >"$w/upd.tty" 2>&1; then :; fi
+tr -d '\r' <"$w/upd.tty" >"$w/upd"
+tried v99.0.1 || { cat "$w/upd"; fail "a run at a terminal didn't try the release again"; }
+
 echo "== uninstall.sh --delete-data (dry run): Arr's folder, but not one whose config.toml isn't Arr's"
 mkdir -p "$w/fresh" "$w/other"
 cp "$state/config.toml" "$w/fresh/"
@@ -203,6 +239,6 @@ sh "$repo/install.sh" --yes --no-auto-update --no-at-boot >"$w/out" 2>&1 </dev/n
 for f in arr-update.path arr-update.timer arr-update.service; do
 	[ ! -e "$units/$f" ] || fail "$f is still installed"
 done
-[ ! -e "$bin/arr-update" ] || fail "the updater is still installed"
+[ ! -e "$bin/arr-update" ] && [ ! -e "$bin/arr.update-failed" ] || fail "the updater is still installed"
 
 echo "update-now: all checks passed"
