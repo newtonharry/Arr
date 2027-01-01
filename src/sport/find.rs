@@ -69,7 +69,8 @@ pub fn availability(ev: &EventRow, sport: Sport, now: OffsetDateTime) -> Result<
 /// The day a title names the event by: the day it was where it is played. That is the UTC day
 /// except for the American leagues, whose evening games start after midnight UTC. Six hours
 /// back is the evening before for those (none starts after 21:00 on the Pacific coast), and the
-/// same day for a card in Asia, which starts at about 07:00 UTC.
+/// same day for most cards in Asia, which start at about 07:00 UTC. Where the date is all there
+/// is to ask for, `queries_for` asks for the UTC day too.
 fn day_of(start: OffsetDateTime, league: &League) -> time::Date {
     let american = matches!(league.slug, "nba" | "wnba" | "mls" | "ufc" | "pfl");
     (start - Duration::hours(if american { 6 } else { 0 })).date()
@@ -115,6 +116,8 @@ pub fn queries_for(ev: &EventRow, league: &League) -> Vec<String> {
             if !home.is_empty() && !away.is_empty() {
                 out.push(join(&[&alias, &home, &away]));
                 out.push(join(&[&home, &away, &dmy(day)]));
+            } else {
+                out.push(join(&[&alias, &ymd(start.date())]));
             }
         }
         Sport::Mma => {
@@ -136,6 +139,7 @@ pub fn queries_for(ev: &EventRow, league: &League) -> Vec<String> {
             }
             if out.is_empty() {
                 out.push(join(&[&alias, &ymd(day)]));
+                out.push(join(&[&alias, &ymd(start.date())]));
             }
         }
         Sport::Golf => {
@@ -231,8 +235,11 @@ pub fn not_gettable(
     let ix = r
         .indexer_id
         .and_then(|i| u32::try_from(i).ok())
-        .and_then(|i| settings.indexer(MediaKind::Series, i))?;
-    let (ratio, minutes, _) = crate::indexer::seed_goals(ix, native);
+        .and_then(|i| settings.indexer(MediaKind::Series, i));
+    // (an indexer Arr does not know has no goal set)
+    let (ratio, minutes, _) = ix.map_or((None, None, None), |ix| {
+        crate::indexer::seed_goals(ix, native)
+    });
     decision::seed_requirement(r, ratio, minutes)
         .map(|_| "whose tracker asks for more seeding than Arr is set to do")
 }
