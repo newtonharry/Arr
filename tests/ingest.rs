@@ -1578,3 +1578,101 @@ async fn a_file_that_takes_the_name_during_the_import_is_never_overwritten() {
         no_leftovers(&e.tv);
     }
 }
+
+#[tokio::test]
+async fn an_original_whose_place_was_taken_is_kept_until_it_can_go_back() {
+    let mut e = parity(ExecOptions::default(), true).await;
+    let old = place_old_file(&e);
+    let backup = old.with_file_name(".um-backup-900-00112233445566aa.orig");
+    std::fs::rename(&old, &backup).unwrap();
+    let original = std::fs::read(&backup).unwrap();
+    std::fs::write(&old, b"someone else's file").unwrap();
+    let tv = e.tv.display().to_string();
+    let (backup_s, b) = (backup.display().to_string(), ino(&backup) as i64);
+    e.state
+        .store
+        .blocking(move |c| {
+            c.execute("INSERT INTO grabs (id, media_id, target, release_ref, info_hash, title, category, save_path, remove_completed, remove_failed, origin, payload_kind, payload, state, active, next_attempt_at, created_at, updated_at)
+                       VALUES ('grb_000000000000000000000001', 'series:tvdb:999002', 'episode:tvdb:999002:1:1', 'rel_x', ?1, 't', 'tv-sonarr', '/downloads', 1, 1, 'interactive', 'magnet', x'00', 'importing', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", ["b".repeat(40)])?;
+            c.execute("INSERT INTO import_journal (id, grab_id, source, root, dest, targets, size, method, state, replaced_path, backup, backup_ino, updated_at) VALUES (900, 'grb_000000000000000000000001', '/x', ?1, 'Parity Show/Season 1/new.mkv', '[]', 1, 'hardlink', 'backed_up', ?2, ?3, ?4, '2026-01-01T00:00:00Z')",
+                rusqlite::params![tv, format!("Parity Show/Season 1/{OLD}"), backup_s, b])?;
+            Ok(())
+        })
+        .unwrap();
+    let state = |e: &Exec| -> String {
+        e.state
+            .store
+            .blocking(|c| {
+                Ok(
+                    c.query_row("SELECT state FROM import_journal WHERE id = 900", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap()
+    };
+    let recovery = e.restart().await;
+    assert_eq!(state(&e), "backed_up", "not done: {recovery}");
+    assert_eq!(std::fs::read(&old).unwrap(), b"someone else's file");
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    // The place is free again: the original goes back.
+    std::fs::remove_file(&old).unwrap();
+    e.restart().await;
+    assert_eq!(state(&e), "rolled_back");
+    assert_eq!(std::fs::read(&old).unwrap(), original);
+    assert!(!backup.exists());
+}
+
+#[cfg(unix)] // a shell-script ffprobe
+#[tokio::test]
+async fn an_original_that_could_not_be_put_back_is_put_back_by_the_next_attempt() {
+    let (tmp, script) = scripted_ffprobe("");
+    let e = parity(
+        ExecOptions {
+            tv_extra: "revision_upgrades = true\ncopy_using_hardlinks = false\n".into(),
+            library_extra: format!("ffprobe = '{}'\n", script.display()),
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let old = place_old_file(&e);
+    let original = std::fs::read(&old).unwrap();
+    let (id, hash, proper) = grab_proper(&e).await;
+    // The new name is taken while the staged copy is probed, and the original cannot go back.
+    let new = old.with_file_name(format!("{proper}.mkv"));
+    let waiting = tmp.path().join("theirs.mkv");
+    std::fs::write(&waiting, b"theirs").unwrap();
+    write_ffprobe(
+        &script,
+        &format!(
+            "case \"$*\" in *.um-import-*) mv '{}' '{}';; esac",
+            waiting.display(),
+            new.display()
+        ),
+    );
+    arr::ingest::CRASH_AT
+        .lock()
+        .unwrap()
+        .push((id.clone(), "no_restore"));
+    e.complete(&hash);
+    e.tick().await;
+    arr::ingest::CRASH_AT
+        .lock()
+        .unwrap()
+        .retain(|(g, _)| *g != id);
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "import_blocked", "{:?}", g.last_error);
+    assert!(g.last_error.unwrap().contains("the original"));
+    assert!(!old.exists());
+    assert_eq!(unfinished_rows(&e), 1, "not taken as rolled back");
+    // The next attempt puts it back first, then replaces it as usual.
+    std::fs::remove_file(&new).unwrap();
+    write_ffprobe(&script, &format!("[ -f '{}' ] || exit 1", old.display()));
+    e.tick_at(hours(7)).await;
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+    assert!(new.is_file() && !old.exists());
+    assert_ne!(std::fs::read(&new).unwrap(), original);
+    no_leftovers(&e.tv);
+}

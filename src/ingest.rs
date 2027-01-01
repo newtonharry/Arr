@@ -757,8 +757,8 @@ fn client_blocked(g: &Grab, label: &str, e: &crate::upstream::UpstreamError) -> 
 /// says so), `after_claim` (the name taken, before the rename onto it), `after_link` (published
 /// but the staged copy not yet removed), `after_published`, `after_commit` and `before_apply`.
 /// Stopping there leaves exactly what a crash at that line leaves: the import's own writes so
-/// far, and the grab `importing`. `no_hard_links` stops nothing: the library then behaves like a
-/// drive that has none.
+/// far, and the grab `importing`. Two stop nothing: with `no_hard_links` the library behaves like
+/// a drive that has none, and with `no_restore` a moved-aside original cannot be put back.
 #[doc(hidden)]
 pub static CRASH_AT: std::sync::Mutex<Vec<(String, &'static str)>> =
     std::sync::Mutex::new(Vec::new());
@@ -2375,11 +2375,22 @@ fn publish(
         r => r,
     };
     if let Err(e) = placed {
-        // Restore the original before reporting.
-        if let (Some(b), Some(r)) = (&backup, &p.replace) {
-            let _ = std::fs::rename(b, root.join(&r.path));
-        }
         let _ = std::fs::remove_file(&s.staged);
+        // Restore the original before reporting. While it cannot go back, the row stays
+        // unfinished: the next attempt, or a restart, tries again.
+        if let (Some(b), Some(r)) = (&backup, &p.replace)
+            && let Err(why) = failpoint(&g.id, "no_restore")
+                .map_err(|_| anyhow::anyhow!("stopped for a test"))
+                .and_then(|()| put_back(b, &root.join(&r.path)))
+        {
+            let why = format!(
+                "cannot publish {}: {}; then the original could not be put back: {why:#}",
+                s.dest.display(),
+                e.kind()
+            );
+            store.blocking(|c| journal_set(c, s.journal, "backed_up", Some(&why)))?;
+            return Err(FileError::Blocked(why));
+        }
         store.blocking(|c| {
             journal_set(
                 c,
@@ -2496,6 +2507,23 @@ fn publish(
         store.blocking(|c| journal_set(c, s.journal, "backup_removed", None))?;
     }
     Ok(())
+}
+
+/// Moves a moved-aside original back to its place, never over a file that has taken it since.
+fn put_back(backup: &Path, original: &Path) -> Result<()> {
+    let kept = || format!("the original is kept as {}", backup.display());
+    match std::fs::symlink_metadata(original) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(anyhow::Error::new(e)
+                .context(format!("cannot look at {}", original.display()))
+                .context(kept()));
+        }
+        Ok(_) => anyhow::bail!("{}: another file is at {}", kept(), original.display()),
+    }
+    std::fs::rename(backup, original)
+        .with_context(|| format!("cannot restore {}", original.display()))
+        .with_context(kept)
 }
 
 /// Startup recovery of interrupted imports. Uncommitted rows are rolled back: our staged or
@@ -2657,25 +2685,12 @@ fn recover_row(
     if ours {
         remove(&dest_abs)?;
     }
-    if let (Some(b), Some(r)) = (backup.as_deref().map(PathBuf::from), replaced.as_deref()) {
-        let original = root.join(r);
-        let free = match std::fs::symlink_metadata(&original) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(e) => {
-                return Err(
-                    anyhow::Error::new(e).context(format!("cannot look at {}", original.display()))
-                );
-            }
-            Ok(_) => false,
-        };
-        if let Some(ino) = ino_of(&b)?
-            && (Some(ino) == backup_ino || own_name(&b, id))
-            && free
-        {
-            std::fs::rename(&b, &original)
-                .with_context(|| format!("journal {id}: cannot restore {}", original.display()))?;
-            notes.push(format!("journal {id}: restored the original {r}"));
-        }
+    if let (Some(b), Some(r)) = (backup.as_deref().map(PathBuf::from), replaced.as_deref())
+        && let Some(ino) = ino_of(&b)?
+        && (Some(ino) == backup_ino || own_name(&b, id))
+    {
+        put_back(&b, &root.join(r))?;
+        notes.push(format!("journal {id}: restored the original {r}"));
     }
     journal_set(
         c,
