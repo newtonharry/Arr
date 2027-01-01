@@ -1169,7 +1169,7 @@ pub fn remember_request(
         )
         .optional()?
         .unwrap_or(0);
-    let delay = (retry * (1u32 << attempts.clamp(0, 5) as u32)).min(Duration::from_secs(86_400));
+    let delay = request_delay(attempts, retry);
     c.execute(
         "INSERT INTO requests (target, media_id, state, created_at, updated_at, attempts, next_attempt_at, last_result, expires_at)
          VALUES (?1, ?2, 'active', ?3, ?3, 1, ?4, ?5, ?6)
@@ -1178,6 +1178,53 @@ pub fn remember_request(
         params![target.to_string(), media.to_string(), n, ts(now + delay), result, ts(now + expiry)],
     )?;
     Ok(())
+}
+
+/// The wait before the next try of a request that was tried `attempts` times before this one.
+fn request_delay(attempts: i64, retry: Duration) -> Duration {
+    doubled(retry, attempts.min(5), Duration::from_secs(86_400))
+}
+
+/// Counts a try of an active request that ended in an error (not an outage), to be retried
+/// with the same growing wait as one that found nothing.
+pub fn request_failed(
+    c: &Connection,
+    target: MediaId,
+    error: &str,
+    now: OffsetDateTime,
+    retry: Duration,
+) -> Result<()> {
+    let target = target.to_string();
+    let attempts: Option<i64> = c
+        .query_row(
+            "SELECT attempts FROM requests WHERE target = ?1 AND state = 'active'",
+            [&target],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(attempts) = attempts {
+        c.execute(
+            "UPDATE requests SET attempts = attempts + 1, updated_at = ?2, next_attempt_at = ?3, last_result = ?4 WHERE target = ?1 AND state = 'active'",
+            params![target, ts(now), ts(now + request_delay(attempts, retry)), error],
+        )?;
+    }
+    Ok(())
+}
+
+/// The wait after a request's try met an outage: as long again as the request has been due
+/// (its last counted try was at `last_try`, its `attempts`th), so it doubles while the outage
+/// lasts.
+fn outage_delay(
+    last_try: Option<OffsetDateTime>,
+    attempts: i64,
+    now: OffsetDateTime,
+    retry: Duration,
+) -> Duration {
+    let overdue = last_try
+        .map(|t| t + request_delay(attempts - 1, retry))
+        .and_then(|due| Duration::try_from(now - due).ok())
+        .unwrap_or_default();
+    overdue.min(REQUEST_OUTAGE_MAX).max(retry)
 }
 
 pub fn settle_request(
@@ -1212,18 +1259,19 @@ pub fn list_requests(c: &Connection, active_only: bool) -> Result<Vec<Value>> {
 
 async fn requests_pass(st: &AppState, now: OffsetDateTime) -> Result<Value> {
     let (now_s, limit) = (ts(now), st.cfg.automation.searches_per_run);
-    let due: Vec<(String, String)> = st
+    let due: Vec<(String, String, i64)> = st
         .store
         .with(move |c| {
             let expired = c.execute("UPDATE requests SET state = 'expired', updated_at = ?1 WHERE state = 'active' AND expires_at <= ?1", [&now_s])?;
             let _ = expired;
-            let mut stmt = c.prepare("SELECT target, expires_at FROM requests WHERE state = 'active' AND next_attempt_at <= ?1 ORDER BY next_attempt_at, target LIMIT ?2")?;
-            let rows = stmt.query_map(params![now_s, limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut stmt = c.prepare("SELECT target, updated_at, attempts FROM requests WHERE state = 'active' AND next_attempt_at <= ?1 ORDER BY next_attempt_at, target LIMIT ?2")?;
+            let rows = stmt.query_map(params![now_s, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
         .await?;
     let mut done = vec![];
-    for (t, _) in due {
+    let retry = st.cfg.automation.request_retry;
+    for (t, last_try, attempts) in due {
         let Ok(target) = t.parse::<MediaId>() else {
             continue;
         };
@@ -1231,7 +1279,7 @@ async fn requests_pass(st: &AppState, now: OffsetDateTime) -> Result<Value> {
             Ok(a) => done.push(json!({ "target": target, "state": a.plan.state, "grabs": a.plan.execution.grabs.len() })),
             Err(e) if is_outage(&e) => {
                 // Outage: retry later without counting an attempt.
-                let next = ts(now + st.cfg.automation.request_retry);
+                let next = ts(now + outage_delay(parse_ts(&last_try), attempts, now, retry));
                 st.store
                     .with(move |c| Ok(c.execute("UPDATE requests SET next_attempt_at = ?2 WHERE target = ?1", params![t, next]).map(|_| ())?))
                     .await?;
@@ -1246,7 +1294,13 @@ async fn requests_pass(st: &AppState, now: OffsetDateTime) -> Result<Value> {
                     .await?;
                 done.push(json!({ "target": target, "cancelled": e.message }));
             }
-            Err(e) => done.push(json!({ "target": target, "error": e.message })),
+            Err(e) => {
+                let msg = e.message.clone();
+                st.store
+                    .with(move |c| request_failed(c, target, &msg, now, retry))
+                    .await?;
+                done.push(json!({ "target": target, "error": e.message }));
+            }
         }
     }
     Ok(json!({ "retried": done }))

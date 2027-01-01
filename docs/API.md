@@ -889,7 +889,8 @@ Queue actions:
   result, and its next run.
 - **`GET /api/v1/requests`** lists explicit requests that are still owed something: a wanted
   unit was unplanned, or its candidate was refused and no active download covers it. It shows
-  attempts, next attempt, expiry, `last_result` (e.g. `download_queued: partially queued
+  attempts, next attempt (an outage counts no attempt, but waits longer the longer it lasts, at
+  most 6 hours), expiry, `last_result` (e.g. `download_queued: partially queued
   (invalid_payload)`) and state (`active`, `satisfied` or `expired`).
 - **`GET /api/v1/rss`** shows the feeds (RSS-enabled imported indexers and their
   categories), per-indexer state (`last_success_at`, `newest_published_at`, `failures`,

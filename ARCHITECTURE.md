@@ -246,7 +246,9 @@ before confirmation) and `imported`. A movie that is not available is blocked
   `autoRedownloadFailed` and `autoRedownloadFailedFromInteractiveSearch` policies.
 - Explicit requests whose plan left wanted units unplanned are remembered and retried with
   doubling backoff (default first retry 60 min, at most daily, expiring after 14 days) until
-  satisfied. Searches the worker runs always bypass the search cache.
+  satisfied. A retry that ends in an error counts like one that found nothing; an outage counts
+  no attempt and waits as long again as the retry has been due (at least the first delay, at
+  most 6 h). Searches the worker runs always bypass the search cache.
 
 ## Downloads
 

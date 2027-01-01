@@ -54,6 +54,97 @@ async fn command_state(e: &Exec, id: &str) -> Value {
     v["command"].clone()
 }
 
+// ------------------------------------------------------------------ explicit requests
+
+async fn request(e: &Exec) -> Value {
+    let (_, v, _) = e.json(e.get("/api/v1/requests")).await;
+    v["items"][0].clone()
+}
+
+fn instant(v: &Value) -> OffsetDateTime {
+    OffsetDateTime::parse(
+        v.as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap()
+}
+
+async fn unfound_request(e: &Exec) {
+    let (s, _, text) = e
+        .json(
+            e.post("/api/v1/plans")
+                .json(&json!({ "media_id": "episode:tvdb:372264:1:6", "execute": true })),
+        )
+        .await;
+    assert_eq!(s, 201, "{text}");
+    assert_eq!(request(e).await["attempts"], 1);
+}
+
+/// Runs every due retry over `days`, a minute after it is due. Returns the waits in minutes.
+async fn waits(e: &Exec, days: u64) -> Vec<i64> {
+    let end = after(OffsetDateTime::now_utc(), days * 24 * HOUR);
+    let mut out = vec![];
+    loop {
+        let at = after(instant(&request(e).await["next_attempt_at"]), MINUTE);
+        if at > end {
+            return out;
+        }
+        e.tick_at(at).await;
+        let next = instant(&request(e).await["next_attempt_at"]);
+        assert!(next > at, "still due right after a failed try");
+        out.push((next - at).whole_minutes());
+    }
+}
+
+#[tokio::test]
+async fn a_request_whose_search_keeps_failing_waits_longer_each_time() {
+    let e = start_exec(ExecOptions::default()).await;
+    unfound_request(&e).await;
+    // The indexer refuses the key: an error, not an outage.
+    set_mode(&e, Mode::Status(401));
+    let w = waits(&e, 6).await;
+    assert_eq!(w[..4], [120, 240, 480, 960], "{w:?}");
+    assert!(w[4..].iter().all(|m| *m == 24 * 60), "at most a day: {w:?}");
+    let r = request(&e).await;
+    assert_eq!(r["state"], "active", "{r}");
+    assert_eq!(r["attempts"].as_i64(), Some(1 + w.len() as i64), "{r}");
+    assert!(r["last_result"].as_str().unwrap().contains("401"), "{r}");
+}
+
+#[tokio::test]
+async fn a_request_waits_longer_the_longer_an_outage_lasts() {
+    let e = start_exec(ExecOptions::default()).await;
+    unfound_request(&e).await;
+    set_mode(&e, Mode::Status(503));
+    let w = waits(&e, 3).await;
+    assert!(w.windows(2).all(|p| p[0] <= p[1]), "{w:?}");
+    assert!((60..=62).contains(&w[0]), "{w:?}");
+    assert_eq!(w.last(), Some(&(6 * 60)), "at most six hours: {w:?}");
+    // No attempt was counted.
+    assert_eq!(request(&e).await["attempts"], 1);
+}
+
+#[tokio::test]
+async fn a_request_stopped_during_its_failing_search_stays_stopped() {
+    let e = start_exec(ExecOptions::default()).await;
+    unfound_request(&e).await;
+    let id: arr::ids::MediaId = "episode:tvdb:372264:1:6".parse().unwrap();
+    let now = OffsetDateTime::now_utc();
+    e.state
+        .store
+        .with(move |c| {
+            arr::worker::settle_request(c, id, "cancelled", "stopped by a person", now)?;
+            arr::worker::request_failed(c, id, "late error", now, Duration::from_secs(HOUR))
+        })
+        .await
+        .unwrap();
+    let r = request(&e).await;
+    assert_eq!(
+        (r["state"].as_str(), r["last_result"].as_str()),
+        (Some("cancelled"), Some("stopped by a person"))
+    );
+}
+
 // ------------------------------------------------------------------ search commands
 
 fn season_two_pack(e: &Exec) {
