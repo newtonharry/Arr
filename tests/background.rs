@@ -569,6 +569,66 @@ async fn asking_again_searches_for_a_cancelled_download_through_an_outage() {
     }
 }
 
+#[tokio::test]
+async fn a_search_after_a_failed_download_leaves_out_a_cancelled_episode() {
+    let e = start_exec(ExecOptions::default()).await;
+    season_two_releases(&e);
+    let grab = episode_from_rss(&e).await;
+    cancel(&e, &grab, false).await;
+    // As a failed download of the season does.
+    let t0 = OffsetDateTime::now_utc();
+    let season = "season:tvdb:372264:2".parse().unwrap();
+    e.state
+        .store
+        .blocking(move |c| {
+            let now = arr::import::rfc3339(t0);
+            arr::worker::queue_command(c, "search", Some(season), &now)
+        })
+        .unwrap();
+    e.tick_at(t0).await;
+    assert_eq!(downloading(&e), ["episode:tvdb:372264:2:4"]);
+}
+
+#[tokio::test]
+async fn asking_by_another_id_of_the_show_ends_a_hold_too() {
+    let e = start_exec(ExecOptions::default()).await;
+    season_two_releases(&e);
+    let t0 = OffsetDateTime::now_utc();
+    let grab = episode_from_rss(&e).await;
+    cancel(&e, &grab, false).await;
+    let index = e.state.index();
+    let maze = index
+        .series(arr::ids::SeriesKey::Tvdb(372264))
+        .and_then(|s| s.tvmaze_id)
+        .unwrap();
+    command(&e, "search", Some(&format!("episode:tvmaze:{maze}:2:3"))).await;
+    e.tick_at(t0).await;
+    assert_eq!(downloading(&e), [HELD]);
+}
+
+#[tokio::test]
+async fn a_hold_set_during_a_missing_search_outlasts_it() {
+    let e = start_exec(ExecOptions::default()).await;
+    let grab = episode_from_rss(&e).await;
+    cancel(&e, &grab, false).await;
+    // The search of its season, under way since before the cancel, is recorded.
+    let now = OffsetDateTime::now_utc();
+    let season: Vec<arr::ids::MediaId> = [HELD, "episode:tvdb:372264:2:4"]
+        .iter()
+        .map(|t| t.parse().unwrap())
+        .collect();
+    e.state
+        .store
+        .blocking(move |c| arr::library::record_search(c, &season, now, None, false))
+        .unwrap();
+    let (_, v, _) = e
+        .json(e.get(&format!("/api/v1/wanted?media_id={HELD}")))
+        .await;
+    let w = &v["items"][0];
+    assert!(w["last_search_at"].is_string(), "{v}");
+    assert!(w["next_search_at"].is_string(), "{v}");
+}
+
 /// Asks for `scope` now, as a person does.
 async fn plan(e: &Exec, scope: &str) {
     let (s, _, text) = e
@@ -625,6 +685,22 @@ async fn a_request_made_after_a_cancel_is_retried_as_usual() {
     season_two_releases(&e);
     e.tick_at(after(t0, 62 * MINUTE)).await;
     assert_eq!(downloading(&e), [HELD]);
+}
+
+#[tokio::test]
+async fn asking_for_a_cancelled_episode_lets_the_request_for_its_season_go_on() {
+    let e = start_exec(ExecOptions::default()).await;
+    let t0 = OffsetDateTime::now_utc();
+    plan(&e, "season:tvdb:372264:2").await;
+    season_two_releases(&e);
+    let grab = episode_from_rss(&e).await;
+    cancel(&e, &grab, false).await;
+    e.tick_at(after(t0, 62 * MINUTE)).await;
+    assert!(downloading(&e).is_empty());
+    plan(&e, HELD).await;
+    assert_eq!(downloading(&e), [HELD]);
+    e.tick_at(after(t0, 63 * MINUTE)).await;
+    assert!(downloading(&e).contains(&"episode:tvdb:372264:2:4".to_string()));
 }
 
 /// Both ways to ask for another release search the season here: a download from RSS is for its

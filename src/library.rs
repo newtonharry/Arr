@@ -1349,7 +1349,7 @@ pub fn wanted(
 }
 
 /// Records a search attempt for targets: success (something grabbed) resets backoff;
-/// otherwise the next attempt waits `backoff`.
+/// otherwise the next attempt waits `backoff`. A hold set during the search stays.
 pub fn record_search(
     c: &Connection,
     targets: &[MediaId],
@@ -1362,7 +1362,7 @@ pub fn record_search(
         match *t {
             MediaId::Episode(k, s, e) => {
                 c.execute(
-                    "UPDATE episodes SET last_search_at = ?4, next_search_at = ?5, search_failures = CASE WHEN ?6 THEN search_failures + 1 ELSE 0 END
+                    "UPDATE episodes SET last_search_at = ?4, next_search_at = CASE WHEN next_search_at > ?4 THEN next_search_at ELSE ?5 END, search_failures = CASE WHEN ?6 THEN search_failures + 1 ELSE 0 END
                      WHERE series_id = ?1 AND season = ?2 AND number = ?3",
                     params![MediaId::Series(k).to_string(), s, e, now, next, failed],
                 )?;
@@ -1371,7 +1371,7 @@ pub fn record_search(
             MediaId::Event(_) => {}
             other @ (MediaId::Movie { .. } | MediaId::Series(_) | MediaId::Season(..)) => {
                 c.execute(
-                    "UPDATE media SET last_search_at = ?2, next_search_at = ?3, search_failures = CASE WHEN ?4 THEN search_failures + 1 ELSE 0 END WHERE id = ?1",
+                    "UPDATE media SET last_search_at = ?2, next_search_at = CASE WHEN next_search_at > ?2 THEN next_search_at ELSE ?3 END, search_failures = CASE WHEN ?4 THEN search_failures + 1 ELSE 0 END WHERE id = ?1",
                     params![other.to_string(), now, next, failed],
                 )?;
             }
@@ -1405,27 +1405,33 @@ pub fn holds(c: &Connection, now: OffsetDateTime) -> Result<HashMap<MediaId, Str
     Ok(out)
 }
 
-/// Ends the holds on a title, a season or an episode: a person asked for it again.
+/// Ends the holds on a title, a season or an episode: a person asked for it again. A request
+/// that waited for one of them is due again (and waits on if something else of it is held).
 pub fn end_hold(c: &Connection, scope: MediaId) -> Result<()> {
-    match scope {
-        MediaId::Episode(k, s, e) => c.execute(
-            "UPDATE episodes SET next_search_at = NULL WHERE series_id = ?1 AND season = ?2 AND number = ?3",
-            params![MediaId::Series(k).to_string(), s, e],
-        )?,
-        MediaId::Season(k, s) => c.execute(
-            "UPDATE episodes SET next_search_at = NULL WHERE series_id = ?1 AND season = ?2",
-            params![MediaId::Series(k).to_string(), s],
-        )?,
-        MediaId::Series(_) => c.execute(
-            "UPDATE episodes SET next_search_at = NULL WHERE series_id = ?1",
-            [scope.to_string()],
-        )?,
-        MediaId::Movie { .. } => c.execute(
-            "UPDATE media SET next_search_at = NULL WHERE id = ?1",
-            [scope.to_string()],
-        )?,
-        MediaId::Event(_) => 0,
+    let (title, season, number) = match scope {
+        MediaId::Episode(k, s, e) => (MediaId::Series(k), Some(s), Some(e)),
+        MediaId::Season(k, s) => (MediaId::Series(k), Some(s), None),
+        MediaId::Series(_) | MediaId::Movie { .. } => (scope, None, None),
+        MediaId::Event(_) => return Ok(()),
     };
+    let title = title.to_string();
+    c.execute(
+        "UPDATE requests SET next_attempt_at = updated_at
+         WHERE state = 'active' AND media_id = ?1 AND next_attempt_at IN (
+           SELECT next_search_at FROM episodes
+           WHERE series_id = ?1 AND season = COALESCE(?2, season) AND number = COALESCE(?3, number)
+           UNION SELECT next_search_at FROM media WHERE id = ?1)",
+        params![title, season, number],
+    )?;
+    c.execute(
+        "UPDATE episodes SET next_search_at = NULL
+         WHERE series_id = ?1 AND season = COALESCE(?2, season) AND number = COALESCE(?3, number)",
+        params![title, season, number],
+    )?;
+    c.execute(
+        "UPDATE media SET next_search_at = NULL WHERE id = ?1 AND ?2 IS NULL",
+        params![title, season],
+    )?;
     Ok(())
 }
 

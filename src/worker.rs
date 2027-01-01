@@ -899,13 +899,10 @@ async fn run_command(st: &AppState, cmd: &Command, now: OffsetDateTime) -> Comma
                 let mut targets = search_targets(st, id, now);
                 let new = |t: &MediaId| results.iter().all(|r| r["target"] != json!(t));
                 targets.retain(new);
-                let mut held = vec![];
-                if cmd.outages > 0 {
-                    // A try nobody asked for: what was cancelled while it waited is left alone.
-                    let holds = st.store.with(move |c| library::holds(c, now)).await?;
-                    (targets, held) = without_held(&st.index(), &holds, targets, now);
-                    targets.retain(new);
-                }
+                // What was cancelled is left alone for its day (a person who asks ends that first).
+                let holds = st.store.with(move |c| library::holds(c, now)).await?;
+                let (mut targets, held) = without_held(&st.index(), &holds, targets, now);
+                targets.retain(new);
                 if targets.is_empty() && results.is_empty() && held.is_empty() {
                     return Ok(CommandOutcome::Done(json!({ "searched": 0, "note": "nothing wanted for this item" })));
                 }

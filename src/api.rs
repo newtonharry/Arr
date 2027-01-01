@@ -3867,6 +3867,15 @@ async fn command_create(State(st): St, ApiJson(body): ApiJson<CommandBody>) -> A
         ));
     }
     st.loaded()?;
+    // (holds are stored under a show's own id, which may not be the one it was asked by)
+    let index = st.index();
+    let own = |k: SeriesKey| index.series(k).and_then(|s| s.id.series_key()).unwrap_or(k);
+    let media = media.map(|m| match m {
+        MediaId::Series(k) => MediaId::Series(own(k)),
+        MediaId::Season(k, s) => MediaId::Season(own(k), s),
+        MediaId::Episode(k, s, e) => MediaId::Episode(own(k), s, e),
+        other => other,
+    });
     let (name, now) = (body.name.clone(), rfc3339(OffsetDateTime::now_utc()));
     let (id, cmd) = st
         .store
