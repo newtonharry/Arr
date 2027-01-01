@@ -931,6 +931,14 @@ pub(super) async fn event_get(
         .map_err(internal("sport pick"))?;
     let ev = ev
         .ok_or_else(|| ApiError::not_found("no such event; GET /api/v1/sport/events lists them"))?;
+    if let Some(a) = id_part
+        && !catalog::find(&ev.league).is_some_and(|l| parts_of(l).contains(&a))
+    {
+        return Err(ApiError::bad_request(
+            ErrorCode::InvalidRequest,
+            "this event has no such part",
+        ));
+    }
     let listed = listed.ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -939,13 +947,9 @@ pub(super) async fn event_get(
         )
     })?;
     // (a file that says it is the whole event is listed for each of its parts: `Found::for_part`)
-    let says_whole = !listed
-        .reason
-        .as_deref()
-        .is_some_and(|r| r.starts_with("unlabelled"));
     if let (Some(a), crate::ids::MediaId::Event(t)) = (id_part, listed.link.target)
         && a != t.part
-        && !(t.part == sport::Part::Whole && says_whole)
+        && !(t.part == sport::Part::Whole && listed.part_established)
     {
         return Err(ApiError::bad_request(
             ErrorCode::InvalidRequest,

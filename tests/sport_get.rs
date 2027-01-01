@@ -929,3 +929,70 @@ async fn a_file_that_does_not_say_it_is_whole_answers_for_no_part() {
         .await;
     assert_eq!(s, 400, "{body}");
 }
+
+#[tokio::test]
+async fn a_late_copy_with_no_part_word_answers_for_no_part() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (id, start) = ("event:pfl:600061410", days_ago(40));
+    insert_event(&e, id, "PFL Tampa: Cyborg vs. Vieira", start, "played").await;
+    let day = rfc(start)[..10].replace('-', ".");
+    let title = format!("PFL.Tampa.Cyborg.vs.Vieira.{day}.1080p.WEB-DL.H264-{TAG}");
+    let (_, mut r) = publish(&e, start, &title, vec![(format!("{title}.mkv"), mkv(3))]);
+    // (more than 14 days after: that is what its caution says, and not that it has no part word)
+    r["publishDate"] = json!(rfc(start + time::Duration::days(20)));
+    e.search_results("PFL cyborg vieira", vec![r]);
+    let (_, v, body) = e
+        .json(e.get(&format!("/api/v1/sport/event/{id}/copies")))
+        .await;
+    let c = &v["copies"][0];
+    assert_eq!(c["part"], "whole", "{body}");
+    assert_eq!(c["caution"]["reason"], "late_upload", "{body}");
+    let get = |part: &str| {
+        e.json(
+            e.post(&format!("/api/v1/sport/event/{id}{part}/get"))
+                .json(&json!({ "id": c["id"], "confirm": true })),
+        )
+    };
+    let (s, _, body) = get(":main").await;
+    assert_eq!(s, 400, "{} {body}", c["caution"]);
+    let (s, _, body) = get("").await;
+    assert_eq!(s, 201, "{body}");
+}
+
+#[tokio::test]
+async fn a_part_the_league_does_not_have_is_refused_and_an_old_listing_says_nothing_of_its_part() {
+    let (e, start) = setup().await;
+    let full = "UFC.334.Gane.vs.Hokit.Full.Event.1080p.WEB-DL.H264-DARKSPORT";
+    let (_, r) = publish(&e, start, full, vec![(format!("{full}.mkv"), mkv(3))]);
+    stock(&e, vec![r]);
+    let v = copies(&e).await;
+    let id = v["copies"][0]["id"].clone();
+    let get = |event: String| {
+        e.json(
+            e.post(&format!("/api/v1/sport/event/{event}/get"))
+                .json(&json!({ "id": id, "confirm": true })),
+        )
+    };
+    insert_event(&e, "event:nba:600061411", "Heat at Hawks", start, "played").await;
+    for event in [format!("{EVENT}:r3"), "event:nba:600061411:prelims".into()] {
+        let (s, v, body) = get(event.clone()).await;
+        assert_eq!(s, 400, "{event}: {body}");
+        assert_eq!(v["error"]["message"], "this event has no such part");
+    }
+    // A listing from before Arr kept whether the title says its part.
+    e.state
+        .store
+        .with(|c| {
+            c.execute_batch(
+                "ALTER TABLE sport_picks DROP COLUMN part_established;
+                 ALTER TABLE sport_picks ADD COLUMN part_established INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (s, _, body) = get(format!("{EVENT}:main")).await;
+    assert_eq!(s, 400, "{body}");
+    let (s, _, body) = get(EVENT.into()).await;
+    assert_eq!(s, 201, "{body}");
+}
