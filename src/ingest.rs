@@ -129,6 +129,14 @@ fn ext_of(name: &str) -> Option<String> {
     Some(ext.to_ascii_lowercase())
 }
 
+/// A file's own name without its video extension (".ts" would read as a telesync).
+pub(crate) fn video_stem(name: &str) -> &str {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.rsplit_once('.')
+        .filter(|(_, e)| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .map_or(base, |(stem, _)| stem)
+}
+
 /// Whether a file's own name says it is a sample. The word doesn't count in the title of the
 /// episode the file is named for (`titles`), right after the numbering; anywhere else it does.
 pub fn sample_name(name: &str, titles: &Titles) -> bool {
@@ -1577,13 +1585,7 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
         .and_then(|id| l.settings.profile(id));
     let mut qualities = vec![];
     let named_quality = |name: &str| {
-        let base = name.rsplit('/').next().unwrap_or(name);
-        let stem = base
-            .rsplit_once('.')
-            .filter(|(_, e)| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
-            .map(|(s, _)| s)
-            .unwrap_or(base);
-        let parsed = release::parse_titled(stem, title_in(&item.titles));
+        let parsed = release::parse_titled(video_stem(name), title_in(&item.titles));
         (parsed.quality_basis == release::QualityBasis::Parsed).then_some(parsed.quality)
     };
     let client_name = g.client_name.clone().unwrap_or_default();

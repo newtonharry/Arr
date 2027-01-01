@@ -292,7 +292,12 @@ const RELEASE_WORDS: &[&str] = &[
     "sd",
     "hdr",
     "hdr10",
+    "hdr10plus",
+    "hdr10p",
+    "hlg",
+    "hi10p",
     "dv",
+    "dovi",
     "sdr",
     "10bit",
     "8bit",
@@ -311,6 +316,11 @@ const RELEASE_WORDS: &[&str] = &[
     "end",
     "fin",
     "final",
+    "season",
+    "r",
+    "real",
+    "hybrid",
+    "unrated",
     "complete",
     "of",
     "batch",
@@ -329,6 +339,9 @@ const RELEASE_WORDS: &[&str] = &[
     "pmtp",
     "stan",
     "itv",
+    "hbo",
+    "bbc",
+    "itunes",
 ];
 
 fn is_release_word(t: &str) -> bool {
@@ -1011,6 +1024,9 @@ pub fn parse_titled<'a>(
         .iter()
         .filter_map(|e| title_of(*season, *e))
         .collect();
+    if titles.is_empty() {
+        return parsed;
+    }
     parse_episode(raw_title, &titles)
 }
 
@@ -1535,13 +1551,28 @@ mod tests {
             "VP9 1080p",
             "REPACK2 1080p WEB-DL",
             "v2 1080p",
+            "REAL PROPER 1080p WEB-DL",
+            "DoVi 2160p WEB-DL",
+            "HDR10Plus 2160p WEB-DL",
+            "Hybrid 1080p WEB-DL",
+            "HBO 1080p WEB-DL",
+            "BBC 1080p WEB-DL",
+            "iTunes 1080p WEB-DL",
+            "Complete Season 1080p WEB-DL",
+            "DVD R",
             "-GRP",
         ] {
             let name = format!("Show S01E01 - 12 {after}");
             assert_eq!(n(&name), eps(1, &twelve), "{name}");
         }
         // The same words can start a title: refused rather than guessed.
-        for after in ["End Street", "French Hens 1080p", "Final Girls"] {
+        for after in [
+            "End Street",
+            "French Hens 1080p",
+            "Final Girls",
+            "Real Things",
+            "Season Ticket",
+        ] {
             let name = format!("Show - S01E01 - 12 {after}.mkv");
             assert_eq!(n(&name), Ambiguous, "{name}");
         }

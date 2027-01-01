@@ -317,8 +317,7 @@ fn walk(root: &Path, items: &[Item], recorded_files: usize) -> Walk {
 }
 
 fn named(rel: &str, titles: &ingest::Titles) -> Named {
-    let base = rel.rsplit('/').next().unwrap_or(rel);
-    let p = release::parse_titled(base, ingest::title_in(titles));
+    let p = release::parse_titled(ingest::video_stem(rel), ingest::title_in(titles));
     (p.quality_basis == QualityBasis::Parsed).then_some((p.quality, p.revision))
 }
 
@@ -853,6 +852,14 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_ts_files_extension_is_not_its_source() {
+        let ev = file_evidence("Show/Season 01/Show.S01E01.1080p.HDTV.ts", 1, "");
+        assert_eq!(ev.quality, Some(Quality::Hdtv1080));
+        let ev = file_evidence("Film (2001)/Film.2001.TS.x264.mkv", 1, "");
+        assert_eq!(ev.quality, Some(Quality::Telesync));
+    }
 
     /// A folder that can be listed but not searched (read without execute), holding a video.
     /// None when this process can look inside it anyway (running as root).
