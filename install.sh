@@ -303,6 +303,7 @@ reject() {
 # conf SECTION KEY: a value from config.toml, strings unquoted (wherever the key sits in it).
 conf() {
 	awk -v sec="[$1]" -v key="$2" '
+		{ sub(/\r$/, "") } # saved with Windows line endings
 		/^[ \t]*\[/ { h = $0; sub(/#.*/, "", h); gsub(/[ \t]/, "", h); cur = h; next }
 		cur == sec {
 			line = $0; sub(/^[ \t]+/, "", line)
@@ -1872,6 +1873,7 @@ restart() {
 # taken from that file; without a usable answer it is loopback and the port baked in above.
 API="127.0.0.1:$PORT"
 listen=$(owner_sh 'cat "$1"' "$CONFIG" 2>/dev/null | awk '
+	{ sub(/\r$/, "") } # saved with Windows line endings
 	/^[ \t]*\[/ { h = $0; sub(/#.*/, "", h); gsub(/[ \t]/, "", h); cur = h; next }
 	cur == "[server]" && /^[ \t]*listen[ \t]*=/ {
 		sub(/^[^=]*=[ \t]*/, ""); q = substr($0, 1, 1); v = substr($0, 2)

@@ -9,7 +9,8 @@
 #     start itself again), and says how it went in update-status.json: up_to_date, failed;
 #   - never follow a link left at the status file's name (the system updater runs as root, in a
 #     folder another account owns);
-#   - ask Arr on the address it listens on, also when that isn't 127.0.0.1;
+#   - ask Arr on the address it listens on, also when that isn't 127.0.0.1, and when config.toml
+#     was saved with Windows line endings;
 #   - after going back from a release, leave that one alone in the hourly runs, until a newer one is
 #     out or a person asks.
 # And uninstall.sh --delete-data leaves a folder alone whose config.toml isn't Arr's.
@@ -223,6 +224,16 @@ run_updater "http://127.0.0.1:$bad2port/releases" || { cat "$w/upd"; fail "the n
 if ARR_RELEASES_URL="http://127.0.0.1:$bad2port/releases" python3 "$repo/tests/installer/fakepty.py" sh "$bin/arr-update" >"$w/upd.tty" 2>&1; then :; fi
 tr -d '\r' <"$w/upd.tty" >"$w/upd"
 tried v99.0.1 || { cat "$w/upd"; fail "a run at a terminal didn't try the release again"; }
+
+echo "== config.toml saved with Windows line endings: Arr is still asked on its own address"
+cp "$state/config.toml" "$w/config.lf"
+sed -i 's/$/\r/' "$state/config.toml"
+touch "$state/update-requested"
+if run_updater "http://127.0.0.1:$bad2port/releases"; then :; fi
+tried v99.0.1 || { cat "$w/upd"; fail "the updater didn't try the release again"; }
+! grep -q "didn't start either" "$w/upd" || { cat "$w/upd"; fail "the updater didn't find Arr's address in a config with Windows line endings"; }
+sh "$repo/install.sh" --yes --auto-update --no-at-boot >"$w/out" 2>&1 </dev/null || { cat "$w/out"; fail "a re-run didn't find Arr's address in a config with Windows line endings"; }
+cat "$w/config.lf" >"$state/config.toml"
 
 echo "== uninstall.sh --delete-data (dry run): Arr's folder, but not one whose config.toml isn't Arr's"
 mkdir -p "$w/fresh" "$w/other"
