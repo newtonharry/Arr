@@ -2423,9 +2423,10 @@ async fn the_app_keeps_its_subscription_in_step_with_the_sign_in() {
     let drop = js_function(&site, "dropPush").await;
     let (mark, end) = (
         drop.find("setItem(PUSH_LEFT_KEY").unwrap(),
-        drop.find(".unsubscribe(").unwrap(),
+        drop.find("await").unwrap(),
     );
-    assert!(mark < end, "{drop}");
+    assert!(mark < end, "before anything that can fail or hang: {drop}");
+    assert!(drop.contains(".unsubscribe("), "{drop}");
     assert!(
         js_function(&site, "pushSub")
             .await

@@ -2521,8 +2521,11 @@ async function turnOff() {
 const PUSH_LEFT_KEY = 'arr.pushLeft';
 // The subscription this browser has for the person signed in, if any. Never asks for one.
 async function pushSub() {
-  if (!canPush()) return null;
   try { if (localStorage.getItem(PUSH_LEFT_KEY)) return null; } catch { /* storage blocked: go by the browser */ }
+  return browserSub();
+}
+async function browserSub() {
+  if (!canPush()) return null;
   const reg = await navigator.serviceWorker.getRegistration(SW_SCOPE);
   return reg ? reg.pushManager.getSubscription() : null;
 }
@@ -2536,12 +2539,8 @@ async function keepPush() {
 }
 // Signed out: whoever signs in next on this device chooses for themselves.
 async function dropPush() {
-  try {
-    const sub = await pushSub();
-    if (!sub) return;
-    try { localStorage.setItem(PUSH_LEFT_KEY, '1'); } catch { /* storage blocked: ending it has to do */ }
-    await sub.unsubscribe();
-  } catch { /* Arr has forgotten it already */ }
+  try { localStorage.setItem(PUSH_LEFT_KEY, '1'); } catch { /* storage blocked: ending it has to do */ }
+  try { const sub = await browserSub(); if (sub) await sub.unsubscribe(); } catch { /* Arr has forgotten it already */ }
 }
 const NOTIFY_TEXT = {
   on: 'On', off: 'Off',
@@ -2874,10 +2873,9 @@ function Footer() {
 }
 async function signOut() {
   authGen++; dropFeed();
-  try {
-    const r = await api('/signout', { method: 'POST' });
-    if (!r.ok) { setBanner("Couldn't sign you out. Try again."); return; }
-  } catch { /* signed out anyway */ }
+  let done = false;
+  try { done = (await api('/signout', { method: 'POST' })).ok; } catch (e) { done = e.message === 'signed out'; }
+  if (!done) { setBanner("Couldn't sign you out. Try again."); return; }
   await Promise.race([dropPush(), new Promise((ok) => setTimeout(ok, 3000))]); // the push service may not answer
   location.hash = ''; location.reload();
 }

@@ -654,7 +654,7 @@ impl Push {
                 match RETRY_AFTER.get(*tries) {
                     Some(wait) => tx.execute(
                         "UPDATE push_queue SET tries = tries + 1, next_at = ?2 WHERE rowid = ?1",
-                        [m.id, due + wait],
+                        [m.id, now() + wait],
                     )?,
                     None => tx.execute("DELETE FROM push_queue WHERE rowid = ?1", [m.id])?,
                 };
