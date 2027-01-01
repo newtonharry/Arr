@@ -754,7 +754,6 @@ const LEAD_WORDS: &[&str] = &[
     "of",
     "the",
     "vs",
-    "v",
 ];
 
 const WOMEN: &[&str] = &[
@@ -1677,6 +1676,16 @@ fn parse_bounded(
         }
         (start + skip, run.split_off(skip))
     };
+    // A `v` with no name before it is an initial ("UFC 334 V. Pereira vs Jones").
+    let initial =
+        |k: usize| matches!(&body[k], Tok::W(s, _) if s == "v") && left_of(k).1.is_empty();
+    cands.retain(|(k, _)| !initial(*k));
+    if sep_at.is_some_and(|(k, _)| initial(k)) {
+        sep_at = cands
+            .iter()
+            .copied()
+            .find(|(k, sep)| *sep == Sep::Vs || matches!(body[*k], Tok::At));
+    }
     if let Some(i) = force_split
         && let Some(c) = cands.get(i)
     {

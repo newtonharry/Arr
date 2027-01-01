@@ -2147,6 +2147,26 @@ fn another_fighter_of_the_same_surname_is_not_this_one() {
             "{who}: {v:?}"
         );
     }
+    // A `V` before a name is an initial, not a separator, wherever another one splits the pair.
+    let vitor = "UFC Fight Night: Vitor Pereira vs. Jones";
+    for pair in [
+        "V. Pereira vs Jones",
+        "V Pereira v Jones",
+        "Jones vs V. Pereira",
+        "Jones - V. Pereira",
+    ] {
+        for (series, event) in [
+            ("UFC Fight Night", michel),
+            ("UFC 333", "UFC 333: Michel Pereira vs. Jones"),
+        ] {
+            let title = format!("{series} {pair} Main Card 1080p WEB-DL H264-DARKSPORT");
+            let v = fight(event, &title);
+            assert!(v.refusal().is_some(), "{title}: {v:?}");
+        }
+        let title = format!("UFC Fight Night {pair} Main Card 1080p WEB-DL H264-DARKSPORT");
+        let v = fight(vitor, &title);
+        assert_eq!(reason(&v), Some("unverified_text"), "{title}: {v:?}");
+    }
     // The right initial fits, and is only a letter: a person is asked.
     let v = fight(
         alex,
