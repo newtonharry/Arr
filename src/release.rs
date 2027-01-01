@@ -379,8 +379,14 @@ fn after_dash(toks: &[Tok], i: usize, eps: &[u16]) -> AfterDash {
     }
 }
 
-/// Extends an episode list from `toks[i..]`; returns the next unconsumed index.
-fn extend_episodes(toks: &[Tok], mut i: usize, eps: &mut Vec<u16>, cont: &Regex) -> Option<usize> {
+/// Extends an episode list of `season` from `toks[i..]`; returns the next unconsumed index.
+fn extend_episodes(
+    toks: &[Tok],
+    mut i: usize,
+    season: u16,
+    eps: &mut Vec<u16>,
+    cont: &Regex,
+) -> Option<usize> {
     while i < toks.len() {
         let t = &toks[i];
         let last = *eps.last()?;
@@ -388,6 +394,13 @@ fn extend_episodes(toks: &[Tok], mut i: usize, eps: &mut Vec<u16>, cont: &Regex)
             let Some(c) = cont.captures(&t.text) else {
                 break;
             };
+            // "1x02-2x04" runs into another season.
+            if NXM
+                .captures(&t.text)
+                .is_some_and(|x| num::<u16>(&x[1]) != Some(season))
+            {
+                return None;
+            }
             match after_dash(toks, i, eps) {
                 AfterDash::RangeEnd => {}
                 AfterDash::Title => break,
@@ -433,7 +446,7 @@ fn after_season(
     }
     if let Some(c) = EP_NEXT.captures(&next.text) {
         let mut eps: Vec<u16> = num(&c[1]).into_iter().collect();
-        return match extend_episodes(toks, i + 1, &mut eps, &EP_CONT) {
+        return match extend_episodes(toks, i + 1, season, &mut eps, &EP_CONT) {
             Some(n) => (
                 Some(Numbering::Episodes {
                     season,
@@ -449,7 +462,7 @@ fn after_season(
             return (None, i + 1);
         };
         let mut eps: Vec<u16> = num(&c[1]).into_iter().collect();
-        return match extend_episodes(toks, i + 2, &mut eps, &EP_CONT) {
+        return match extend_episodes(toks, i + 2, season, &mut eps, &EP_CONT) {
             Some(n) => (
                 Some(Numbering::Episodes {
                     season,
@@ -491,9 +504,10 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
                 .filter(|s| !s.is_empty())
                 .filter_map(num)
                 .collect();
+            let season = num::<u16>(&c[1]);
             match (
-                num::<u16>(&c[1]),
-                extend_episodes(toks, i + 1, &mut eps, &EP_CONT),
+                season,
+                season.and_then(|s| extend_episodes(toks, i + 1, s, &mut eps, &EP_CONT)),
             ) {
                 (Some(season), Some(n)) => (
                     Some(Numbering::Episodes {
@@ -518,9 +532,10 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
             }
         } else if let Some(c) = NXM.captures(t) {
             let mut eps: Vec<u16> = num(&c[2]).into_iter().collect();
+            let season = num::<u16>(&c[1]);
             match (
-                num::<u16>(&c[1]),
-                extend_episodes(toks, i + 1, &mut eps, &NXM_CONT),
+                season,
+                season.and_then(|s| extend_episodes(toks, i + 1, s, &mut eps, &NXM_CONT)),
             ) {
                 (Some(season), Some(n)) => (
                     Some(Numbering::Episodes {
@@ -1318,5 +1333,13 @@ mod tests {
         ] {
             assert_eq!(n(name), want, "{name}");
         }
+    }
+
+    #[test]
+    fn a_range_over_two_seasons_is_unreadable() {
+        assert_eq!(n("Show 1x02-2x04 HDTV"), Ambiguous);
+        assert_eq!(n("Show 1x02-2x01 HDTV"), Ambiguous);
+        assert_eq!(n("Show 1x02-1x04 HDTV"), eps(1, &[2, 3, 4]));
+        assert_eq!(n("Show 1x02-04 HDTV"), eps(1, &[2, 3, 4]));
     }
 }
