@@ -1985,6 +1985,35 @@ fn search_texts_are_few_and_plain() {
         vec!["LPGA Tour dow invitational", "dow invitational"]
     );
     assert_eq!(q("event:ufc:6"), vec!["UFC 2026 12 19"]);
+    // An evening game in America is named for the day it was there, whatever the time zone it
+    // was played in; an afternoon one, and a game anywhere else, for the day it is in UTC.
+    let on = |id: &str, start: &str| {
+        let mut e = event(id);
+        e.starts_at = start.into();
+        find::queries_for(&e, catalog::find(&e.league).unwrap())
+    };
+    for (start, ymd, dmy) in [
+        ("2026-11-12T00:00:00Z", "2026 11 11", "11.11.2026"),
+        ("2026-11-12T05:30:00Z", "2026 11 11", "11.11.2026"),
+        ("2026-11-12T18:00:00Z", "2026 11 12", "12.11.2026"),
+    ] {
+        let got = on("event:nba:60", start);
+        assert_eq!(got[0], format!("NBA {ymd}"), "{start}");
+        assert!(got[2].ends_with(dmy), "{start}: {got:?}");
+    }
+    assert_eq!(
+        on("event:ufc:6", "2026-12-20T01:00:00Z"),
+        ["UFC 2026 12 19"]
+    );
+    // (a card in Asia starts in the UTC morning of its own day)
+    assert_eq!(
+        on("event:ufc:6", "2026-12-19T07:00:00Z"),
+        ["UFC 2026 12 19"]
+    );
+    assert_eq!(
+        on("event:a-league-men:20", "2026-11-07T02:00:00Z")[0],
+        "A-League 2026 11 07"
+    );
     for e in all_events() {
         assert!(
             find::queries_for(&e, catalog::find(&e.league).unwrap()).len() <= find::MAX_QUERIES

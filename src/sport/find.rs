@@ -66,6 +66,15 @@ pub fn availability(ev: &EventRow, sport: Sport, now: OffsetDateTime) -> Result<
     }
 }
 
+/// The day a title names the event by: the day it was where it is played. That is the UTC day
+/// except for the American leagues, whose evening games start after midnight UTC. Six hours
+/// back is the evening before for those (none starts after 21:00 on the Pacific coast), and the
+/// same day for a card in Asia, which starts at about 07:00 UTC.
+fn day_of(start: OffsetDateTime, league: &League) -> time::Date {
+    let american = matches!(league.slug, "nba" | "wnba" | "mls" | "ufc" | "pfl");
+    (start - Duration::hours(if american { 6 } else { 0 })).date()
+}
+
 fn ymd(d: time::Date) -> String {
     format!("{:04} {:02} {:02}", d.year(), u8::from(d.month()), d.day())
 }
@@ -84,7 +93,7 @@ pub fn queries_for(ev: &EventRow, league: &League) -> Vec<String> {
     let Some(start) = time_of(&ev.starts_at) else {
         return vec![];
     };
-    let day = start.date();
+    let day = day_of(start, league);
     let join = |parts: &[&str]| {
         parts
             .iter()
