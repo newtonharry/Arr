@@ -14,6 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
 use reqwest::Method;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
@@ -1654,6 +1655,8 @@ const OWNER: &str = "owner@example.com";
 
 struct Google {
     claims: Value,
+    /// The PKCE verifier of the last code sent in.
+    verifier: Option<String>,
 }
 
 async fn start_google() -> (std::net::SocketAddr, Arc<Mutex<Google>>) {
@@ -1662,6 +1665,7 @@ async fn start_google() -> (std::net::SocketAddr, Arc<Mutex<Google>>) {
             "iss": "https://accounts.google.com", "aud": GOOGLE_ID, "sub": "1234567890",
             "email": OWNER, "email_verified": true,
         }),
+        verifier: None,
     }));
     let app =
         axum::Router::new()
@@ -1669,8 +1673,12 @@ async fn start_google() -> (std::net::SocketAddr, Arc<Mutex<Google>>) {
                 "/google/token",
                 post(
                     |State(g): State<Arc<Mutex<Google>>>,
-                     Form(_): Form<HashMap<String, String>>| async move {
-                        let mut claims = g.lock().unwrap().claims.clone();
+                     Form(f): Form<HashMap<String, String>>| async move {
+                        let mut claims = {
+                            let mut g = g.lock().unwrap();
+                            g.verifier = f.get("code_verifier").cloned();
+                            g.claims.clone()
+                        };
                         claims["exp"] = json!(OffsetDateTime::now_utc().unix_timestamp() + 3600);
                         let tok = format!(
                             "{}.{}.unsigned",
@@ -1690,6 +1698,7 @@ async fn start_google() -> (std::net::SocketAddr, Arc<Mutex<Google>>) {
 
 struct GoogleEnv {
     dir: tempfile::TempDir,
+    mock: Arc<Mutex<Google>>,
     google: SocketAddrHolder,
     port: u16,
     base: String,
@@ -1722,6 +1731,7 @@ impl GoogleEnv {
         }
         let mut env = GoogleEnv {
             dir,
+            mock: state.clone(),
             google,
             port,
             base: format!("http://127.0.0.1:{port}"),
@@ -1789,7 +1799,8 @@ impl GoogleEnv {
         assert_eq!(q["redirect_uri"], self.url("/auth/callback"));
         assert_eq!(q["code_challenge_method"], "S256");
         assert!(q["state"].len() >= 32 && q["code_challenge"].len() >= 32);
-        self.http
+        let r = self
+            .http
             .get(self.url(&format!(
                 "/auth/callback?code=google-code&state={}",
                 q["state"]
@@ -1797,7 +1808,12 @@ impl GoogleEnv {
             .header("cookie", browser)
             .send()
             .await
-            .unwrap()
+            .unwrap();
+        // Google refuses a code whose verifier is not the one the sign-in began with.
+        let verifier = self.mock.lock().unwrap().verifier.take().unwrap();
+        let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
+        assert_eq!(challenge, q["code_challenge"]);
+        r
     }
 
     async fn me(&self, cookie: &str) -> (u16, Value) {
@@ -2402,8 +2418,54 @@ async fn the_app_keeps_its_subscription_in_step_with_the_sign_in() {
         assert!(!body.contains(".subscribe("), "{body}");
         assert!(!body.contains("requestPermission"), "{body}");
     }
-    // Signing out ends it in the browser too.
+    // Signing out ends it in the browser too; if that fails, the next person does not get it.
     assert!(js_function(&site, "signOut").await.contains("dropPush()"));
+    let drop = js_function(&site, "dropPush").await;
+    let (mark, end) = (
+        drop.find("setItem(PUSH_LEFT_KEY").unwrap(),
+        drop.find(".unsubscribe(").unwrap(),
+    );
+    assert!(mark < end, "{drop}");
+    assert!(
+        js_function(&site, "pushSub")
+            .await
+            .contains("getItem(PUSH_LEFT_KEY)")
+    );
+    assert!(
+        js_function(&site, "turnOn")
+            .await
+            .contains("removeItem(PUSH_LEFT_KEY)")
+    );
+}
+
+#[tokio::test]
+async fn a_sign_out_that_failed_says_so() {
+    let (env, _google) = GoogleEnv::new(&[OWNER]).await;
+    let set = env.sign_in().await.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let cookie = set.split(';').next().unwrap();
+    let db = rusqlite::Connection::open(env.dir.path().join("web.sqlite")).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let sign_out = || {
+        env.http
+            .post(env.url("/app/api/signout"))
+            .header("x-arr-app", "1")
+            .header("cookie", cookie)
+            .send()
+    };
+    db.execute_batch(
+        "CREATE TRIGGER stuck BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+    )
+    .unwrap();
+    let r = sign_out().await.unwrap();
+    assert_eq!(r.status(), 500);
+    assert!(r.headers().get("set-cookie").is_none());
+    assert_eq!(env.me(cookie).await.0, 200, "still signed in");
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    assert_eq!(sign_out().await.unwrap().status(), 204);
+    assert_eq!(env.me(cookie).await.0, 401);
 }
 
 #[tokio::test]

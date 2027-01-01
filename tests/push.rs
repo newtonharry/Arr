@@ -284,3 +284,22 @@ async fn a_notification_is_not_tried_for_ever() {
     assert!(r.got().is_empty());
     assert_eq!(r.waiting(), 0);
 }
+
+#[tokio::test]
+async fn what_stays_in_the_feed_for_months_is_announced_once() {
+    let r = Rig::new().await;
+    r.device("phone", "link", None).await;
+    r.push.pass(&feed(&[1])).await.unwrap();
+    assert_eq!(r.got(), ["phone"]);
+    for _ in 0..2 {
+        r.db()
+            .execute(
+                "UPDATE push_sent SET at = at - 31 * 86400 WHERE item != '__init'",
+                [],
+            )
+            .unwrap();
+        r.push.pass(&feed(&[1])).await.unwrap();
+        r.push.pass(&feed(&[1])).await.unwrap();
+        assert!(r.got().is_empty());
+    }
+}

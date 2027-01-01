@@ -205,9 +205,10 @@ impl Sessions {
         .ok()
     }
 
-    fn delete(&self, id: &str) {
+    fn delete(&self, id: &str) -> Result<()> {
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = db.execute("DELETE FROM sessions WHERE hash = ?1", [sha256_hex(id)]);
+        db.execute("DELETE FROM sessions WHERE hash = ?1", [sha256_hex(id)])?;
+        Ok(())
     }
 }
 
@@ -718,7 +719,13 @@ async fn signout(State(w): Wa, headers: HeaderMap) -> Response {
     let Some((id, _)) = w.session(&headers).await else {
         return w.unauthorized();
     };
-    w.sessions.off(move |s| s.delete(&id)).await;
+    if !matches!(w.sessions.off(move |s| s.delete(&id)).await, Some(Ok(()))) {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "could not sign you out",
+        );
+    }
     // This device's notifications end with its session. If this fails, the next pass does it.
     if let Err(e) = w.push.forget_signed_out().await {
         tracing::warn!(error = %e, "could not remove a signed-out device");

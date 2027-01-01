@@ -578,10 +578,6 @@ impl Push {
         self.with(move |db, allowed| {
             let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
             forget_signed_out(&tx, allowed)?;
-            tx.execute(
-                "DELETE FROM push_sent WHERE item != ?1 AND at < ?2",
-                rusqlite::params![INIT_MARK, now() - KEEP_SENT],
-            )?;
             let keys = |sql| -> Result<Vec<String>> {
                 let mut st = tx.prepare(sql)?;
                 let all = st.query_map([], |r| r.get(0))?;
@@ -608,10 +604,16 @@ impl Push {
             let shown = items.iter().map(|i| i.key.as_str());
             for k in shown.chain((!started).then_some(INIT_MARK)) {
                 tx.execute(
-                    "INSERT OR IGNORE INTO push_sent (item, at) VALUES (?1, ?2)",
+                    "INSERT INTO push_sent (item, at) VALUES (?1, ?2)
+                     ON CONFLICT(item) DO UPDATE SET at = ?2",
                     rusqlite::params![k, now()],
                 )?;
             }
+            // (counted from when the feed last showed it, so what stays is announced once)
+            tx.execute(
+                "DELETE FROM push_sent WHERE item != ?1 AND at < ?2",
+                rusqlite::params![INIT_MARK, now() - KEEP_SENT],
+            )?;
             let n = new.len();
             tx.commit()?;
             Ok(n)
@@ -678,7 +680,12 @@ impl Push {
     /// not able to take it; the device is forgotten when its push service says it is gone.
     async fn send(&self, m: Message) -> Result<()> {
         let payload = json!({ "title": "Arr", "body": m.body, "url": m.url }).to_string();
-        match self.try_send(&m.sub, payload.as_bytes()).await {
+        // (looking up the address is not part of the request's own time limit)
+        let sent = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.try_send(&m.sub, payload.as_bytes()),
+        );
+        match sent.await.unwrap_or_else(|e| Err(e.into())) {
             Ok(404 | 410) => {
                 self.unsubscribe(m.sub.endpoint).await?;
                 tracing::info!("a notification device is gone; forgot it");
