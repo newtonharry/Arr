@@ -1218,6 +1218,15 @@ pub struct Wanted {
     pub search_failures: i64,
 }
 
+impl Wanted {
+    /// Whether this unit is part of `scope` (a canonical id: a title, a season or an episode).
+    pub fn is_in(&self, scope: MediaId) -> bool {
+        self.media_id == scope
+            || self.target == scope
+            || matches!((scope, self.target), (MediaId::Season(k, n), MediaId::Episode(k2, n2, _)) if k == k2 && n == n2)
+    }
+}
+
 fn aired(date: Option<&str>, now: OffsetDateTime) -> bool {
     date.and_then(|d| OffsetDateTime::parse(d, &time::format_description::well_known::Rfc3339).ok())
         .is_some_and(|t| t <= now)

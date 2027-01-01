@@ -19,6 +19,12 @@ async fn patient() -> Exec {
     .await
 }
 
+fn searched(e: &Exec, query: &str) -> bool {
+    let q = format!("q={}", query.replace(' ', "+"));
+    let log = e.mock.lock().unwrap().log.clone();
+    log.iter().any(|l| l.split('&').any(|p| p == q))
+}
+
 async fn get(e: &Exec, path: &str) -> Value {
     let (s, v, text) = e.json(e.get(path)).await;
     assert_eq!(s, 200, "{path}: {text}");
@@ -28,6 +34,38 @@ async fn get(e: &Exec, path: &str) -> Value {
 async fn post(e: &Exec, path: &str, body: Value) -> (u16, Value) {
     let (s, v, _) = e.json(e.post(path).json(&body)).await;
     (s, v)
+}
+
+// ------------------------------------------------------------------ wanted, by scope
+
+#[tokio::test]
+async fn wanted_and_the_backlog_search_keep_to_a_season_or_an_episode() {
+    let e = patient().await;
+    e.add("series:tvdb:999005").await;
+    for (scope, n) in [
+        ("series:tvdb:999005", 4),
+        ("season:tvdb:999005:2", 2),
+        ("season:tvmaze:9005:2", 2),
+        ("episode:tvdb:999005:2:1", 1),
+        ("season:tvdb:999005:3", 0),
+    ] {
+        let v = get(&e, &format!("/api/v1/wanted?media_id={scope}")).await;
+        assert_eq!(v["total"], n, "{scope}: {v}");
+    }
+    let search = async |scope: &str| {
+        e.mock.lock().unwrap().log.clear();
+        let body = json!({ "name": "search_missing", "media_id": scope });
+        let (s, v) = post(&e, "/api/v1/commands", body).await;
+        assert_eq!(s, 202, "{v}");
+        e.tick().await;
+    };
+    search("episode:tvdb:999005:2:1").await;
+    assert!(searched(&e, "Parity Partial S02E01"));
+    assert!(!searched(&e, "Parity Partial S02"), "only the episode");
+    assert!(!searched(&e, "Parity Partial S02E02"), "only the episode");
+    search("season:tvdb:999005:2").await;
+    assert!(searched(&e, "Parity Partial S02"));
+    assert!(!searched(&e, "Parity Partial S01"), "only the season");
 }
 
 // ------------------------------------------------------------------ shows without a TVDB id

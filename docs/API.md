@@ -183,7 +183,8 @@ response bodies or credentials.
   when both are on the same drive. Labels are `Movies`, `TV` or `Movies and TV`; paths are never
   returned. A folder that cannot be read is left out.
 - **`GET /api/v1/wanted?media_id=&limit=&offset=`** lists monitored, aired, missing items
-  that are not being downloaded, with their search schedule. These are searched only on
+  that are not being downloaded, with their search schedule. `media_id` is a movie, a series, a
+  season or an episode. These are searched only on
   request (`search_missing`); routine acquisition is RSS.
 - **`GET /api/v1/calendar?start=&end=`** lists episodes in a window (at most 92 days), each
   with `owned`, `queued`, `missing`, `unknown` or `upcoming`. The reply also has `sport`, the
@@ -870,7 +871,7 @@ Queue actions:
   the pending command if an identical one is already queued. It needs execution enabled.
   Names:
   - `search` (movie, series, season or episode);
-  - `search_missing` (the backlog, optionally for one item, in batches of `searches_per_run`
+  - `search_missing` (the backlog, optionally for one movie, series, season or episode, in batches of `searches_per_run`
     per pass, skipping held units);
   - `rss_sync` (forced, ignoring backoff);
   - `refresh_metadata` (TVmaze episode lists);

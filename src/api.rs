@@ -2680,6 +2680,7 @@ async fn wanted(State(st): St, ApiQuery(q): ApiQuery<WantedQuery>) -> ApiResult 
     let (limit, offset) = page_bounds(q.limit, q.offset)?;
     let filter = q.media_id.as_deref().map(parse_media_id).transpose()?;
     let index = st.index();
+    let filter = filter.map(|f| index.canonical(f));
     let now = OffsetDateTime::now_utc();
     let delay = st.availability_delay_days();
     let list = st
@@ -2689,7 +2690,7 @@ async fn wanted(State(st): St, ApiQuery(q): ApiQuery<WantedQuery>) -> ApiResult 
         .map_err(internal("wanted"))?;
     let list: Vec<_> = list
         .into_iter()
-        .filter(|w| filter.is_none_or(|f| w.media_id == f || w.target == f))
+        .filter(|w| filter.is_none_or(|f| w.is_in(f)))
         .collect();
     ok(json!({
         "total": list.len(),

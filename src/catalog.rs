@@ -382,6 +382,17 @@ impl CatalogIndex {
             .map(|&i| &self.catalog.series[i])
     }
 
+    /// `id` with the series key the catalog knows the show by: the one stored ids use.
+    pub fn canonical(&self, id: MediaId) -> MediaId {
+        let key = |k| self.series(k).and_then(|s| s.id.series_key()).unwrap_or(k);
+        match id {
+            MediaId::Series(k) => MediaId::Series(key(k)),
+            MediaId::Season(k, n) => MediaId::Season(key(k), n),
+            MediaId::Episode(k, n, e) => MediaId::Episode(key(k), n, e),
+            other @ (MediaId::Movie { .. } | MediaId::Event(_)) => other,
+        }
+    }
+
     /// Other catalog movies sharing a title key, excluding `except`.
     pub fn movies_with_key(&self, key: &str, except: Option<MediaId>) -> Vec<&Movie> {
         self.movie_keys
