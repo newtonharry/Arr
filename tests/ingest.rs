@@ -1727,6 +1727,43 @@ async fn an_ffprobe_that_does_not_work_never_blames_the_release() {
 
 // ------------------------------------------------------------- the library changes meanwhile
 
+#[cfg(unix)] // a shell-script ffprobe
+#[tokio::test]
+async fn a_newer_file_put_in_place_of_the_original_during_the_import_is_kept() {
+    let (tmp, script) = scripted_ffprobe("");
+    let e = parity(
+        ExecOptions {
+            tv_extra: "revision_upgrades = true\n".into(),
+            library_extra: format!("ffprobe = '{}'\n", script.display()),
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let old = place_old_file(&e);
+    let (id, hash, proper) = grab_proper(&e).await;
+    // While the download is probed, the owned file is replaced with a better one.
+    let better = tmp.path().join("better.mkv");
+    std::fs::write(&better, b"a better copy").unwrap();
+    write_ffprobe(
+        &script,
+        &format!(
+            "case \"$*\" in *PROPER*) mv '{}' '{}';; esac",
+            better.display(),
+            old.display()
+        ),
+    );
+    e.complete(&hash);
+    e.tick().await;
+    assert!(!better.exists(), "swapped during the import");
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "import_blocked", "{:?}", g.last_error);
+    assert!(g.last_error.unwrap().contains("changed"));
+    assert_eq!(std::fs::read(&old).unwrap(), b"a better copy");
+    assert!(!old.with_file_name(format!("{proper}.mkv")).exists());
+    no_leftovers(&e.tv);
+}
+
 #[cfg(unix)] // Unix permissions
 #[tokio::test]
 async fn an_import_waits_while_the_destination_cannot_be_looked_through() {

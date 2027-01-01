@@ -231,6 +231,15 @@ fn confined(root: &Path, file: Option<&Path>, apart: &[PathBuf]) -> Result<(), R
 pub struct Replacement {
     pub file_id: i64,
     pub path: String,
+    /// The owned file's size and time when it was judged: another one put there since is not
+    /// the one being replaced.
+    pub seen: Option<(u64, i64)>,
+}
+
+/// The size and time by which a changed file is noticed; `None` when it cannot be looked at.
+fn size_and_time(p: &Path) -> Option<(u64, i64)> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    Some((m.len(), crate::fsutil::mtime(&m)))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -573,7 +582,11 @@ pub fn select(
                     .existing
                     .as_ref()
                     .and_then(|ev| ev.path.clone())
-                    .map(|path| Replacement { file_id: 0, path });
+                    .map(|path| Replacement {
+                        file_id: 0,
+                        path,
+                        seen: None,
+                    });
                 planned.push(Planned {
                     source: local_save.join(rel),
                     rel: rel.clone(),
@@ -661,10 +674,11 @@ pub fn select(
                         existing.iter().map(|ev| ev.path.as_ref()).collect();
                     match (all_replace, paths.len(), existing.len() == eps.len()) {
                         (true, 1, true) => {
-                            replace = existing[0]
-                                .path
-                                .clone()
-                                .map(|path| Replacement { file_id: 0, path });
+                            replace = existing[0].path.clone().map(|path| Replacement {
+                                file_id: 0,
+                                path,
+                                seen: None,
+                            });
                         }
                         _ => {
                             skipped.push(Skipped {
@@ -1458,7 +1472,10 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
                 .all(|x| p.targets.iter().any(|y| y.to_string() == *x))
         });
         match (check, row) {
-            (Ok(()), Some((id, _))) if covered => r.file_id = id,
+            (Ok(()), Some((id, _))) if covered => {
+                r.file_id = id;
+                r.seen = size_and_time(&root.join(&r.path));
+            }
             (Err(e), _) => {
                 return Ok(Outcome::Blocked(format!(
                     "revision replacement of {} refused at import: {e}",
@@ -2343,6 +2360,11 @@ fn publish(
         paths::check_no_symlinks(root, &old).map_err(FileError::Blocked)?;
         match std::fs::symlink_metadata(&old) {
             Ok(m) if m.file_type().is_file() => {
+                if r.seen != Some((m.len(), crate::fsutil::mtime(&m))) {
+                    let why = format!("{} changed during the import; not replaced", r.path);
+                    rollback_staged(store, s.journal, &s.staged, &why)?;
+                    return Err(FileError::Blocked(why));
+                }
                 // Where the original goes and which file it is are journaled before it moves,
                 // so a crash (or a database error) right after the move still restores it. A
                 // rename keeps the file's identity. (A random token: never another's name.)
