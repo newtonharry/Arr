@@ -4,7 +4,8 @@
 //! title and aliases, with and without a trailing year, plus franchise-prefixed alias forms
 //! the metadata implies). A name **contradicts** the item when it is clearly another
 //! release: its title differs and it carries release structure (a year for movies, season or
-//! episode numbering for TV), or, for a movie, its title matches but its year does not.
+//! episode numbering for TV), or its title matches but its year does not (a series has the
+//! years it aired in as well as its first).
 //! Obfuscated or partial names (`abc123.mkv`, `S01E02.mkv`, `movie.mkv`) are **neutral** and
 //! rely on the validated grab context. A contradiction is never overridden by the approved
 //! search title.
@@ -12,12 +13,15 @@
 use crate::catalog::{Movie, Series, movie_title_keys, series_title_keys};
 use crate::release::{self, Numbering};
 use crate::title;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub label: String,
     keys: Vec<String>,
     years: Vec<u16>,
+    /// A later year than these may still be this series: none of its air dates are known.
+    later_years: bool,
     movie: bool,
 }
 
@@ -42,17 +46,38 @@ impl Identity {
             },
             keys: movie_title_keys(m),
             years: m.year.into_iter().chain(m.secondary_year).collect(),
+            later_years: false,
             movie: true,
         }
     }
 
     pub fn series(s: &Series) -> Self {
+        let first = s.year.or(title::split_trailing_year(&s.title).1);
+        // Later seasons are sometimes named with the year they aired.
+        let aired: BTreeSet<u16> = s
+            .episodes
+            .iter()
+            .flatten()
+            .filter_map(|e| e.air_date_utc.as_deref()?.get(..4)?.parse().ok())
+            .collect();
         Identity {
             label: s.title.clone(),
             keys: series_title_keys(s, None),
-            years: vec![],
+            later_years: aired.is_empty(),
+            // (without the year it began there is nothing to tell a reboot by)
+            years: first.map_or(vec![], |y| std::iter::once(y).chain(aired).collect()),
             movie: false,
         }
+    }
+
+    /// Whether a name with this title and `year` is another movie or series.
+    fn other_year(&self, year: u16) -> bool {
+        !self.years.contains(&year)
+            && self
+                .years
+                .iter()
+                .min()
+                .is_some_and(|first| !(self.later_years && year > *first))
     }
 
     /// Judges one name (a torrent name, a folder, or a file name with its extension).
@@ -82,16 +107,20 @@ impl Identity {
                 | Numbering::PartialSeason { .. }
                 | Numbering::CompleteSeries
         );
+        let titled_with_year = key_b.is_some_and(|k| self.keys.contains(&k));
         if self.keys.contains(&key_a) {
-            if self.movie
-                && let Some(y) = p.year
-                && !self.years.is_empty()
-                && !self.years.contains(&y)
+            if let Some(y) = p.year
+                && self.other_year(y)
+                && (self.movie || !titled_with_year)
             {
-                return Check::Contradicts(format!(
-                    "'{base}' names the year {y}, not {}",
-                    self.label
-                ));
+                return Check::Contradicts(if self.movie {
+                    format!("'{base}' names the year {y}, not {}", self.label)
+                } else {
+                    format!(
+                        "'{base}' names the year {y}, not the {} series of {}",
+                        self.years[0], self.label
+                    )
+                });
             }
             if self.movie && tv_numbering {
                 return Check::Contradicts(format!(
@@ -101,7 +130,7 @@ impl Identity {
             }
             return Check::Consistent;
         }
-        if key_b.is_some_and(|k| self.keys.contains(&k)) {
+        if titled_with_year {
             return Check::Consistent;
         }
         let explicit = if self.movie {
@@ -146,6 +175,7 @@ mod tests {
             label: title.into(),
             keys: crate::catalog::title_keys(title, aliases),
             years: vec![],
+            later_years: false,
             movie: false,
         }
     }
@@ -159,6 +189,7 @@ mod tests {
             label: format!("{title} ({year})"),
             keys: crate::catalog::title_keys(title, aliases),
             years: vec![year],
+            later_years: false,
             movie: true,
         }
     }
@@ -265,5 +296,56 @@ mod tests {
             s.check("Galaxy.The.Legend.of.Arin.S01E02.1080p.WEB-DL.mkv"),
             Check::Contradicts(_)
         ));
+    }
+
+    #[test]
+    fn a_series_of_the_same_name_from_another_year_is_another_series() {
+        let show = |title: &str, year: Option<u16>, aired: &[Option<&str>]| {
+            let eps: Vec<_> = aired
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    serde_json::json!({ "season": 1, "number": i + 1, "air_date_utc": d, "has_file": false, "monitored": true })
+                })
+                .collect();
+            let s: Series = serde_json::from_value(serde_json::json!({
+                "id": "series:tvdb:1", "tvdb_id": 1, "title": title, "alternate_titles": [], "year": year,
+                "series_type": "standard", "scene_numbering": false, "monitored": true, "seasons": [],
+                "episodes": eps, "identity_conflict": false,
+                "provenance": { "source_app": "arr", "native_id": 1, "import_id": "", "observed_at": "" },
+            }))
+            .unwrap();
+            Identity::series(&s)
+        };
+        let wrong = |s: &Identity, n: &str| {
+            assert!(matches!(s.check(n), Check::Contradicts(_)), "{n}");
+        };
+        let fine = |s: &Identity, n: &str| assert_eq!(s.check(n), Check::Consistent, "{n}");
+        let reboot = show(
+            "Parity",
+            Some(2005),
+            &[Some("2005-03-01T00:00:00Z"), Some("2006-01-01T00:00:00Z")],
+        );
+        wrong(&reboot, "Parity.1963.S01E02.1080p.WEB-DL.mkv");
+        wrong(&reboot, "Parity (1963)");
+        wrong(&reboot, "Parity.2019.S01E02.1080p.mkv");
+        fine(&reboot, "Parity.2005.S01E02.1080p.mkv");
+        fine(&reboot, "Parity.S01E02.1080p.mkv");
+        // A later season named with the year it aired is still this series.
+        fine(&reboot, "Parity.2006.S02E01.1080p.mkv");
+        // The year in the title itself says which series it is.
+        let titled = show("Parity (2005)", None, &[Some("2005-03-01T00:00:00Z")]);
+        wrong(&titled, "Parity.1963.S01E02.mkv");
+        fine(&titled, "Parity.2005.S01E02.mkv");
+        // Without air dates a later year may be a later season's; an earlier one cannot be.
+        let undated = show("Parity", Some(2005), &[None]);
+        fine(&undated, "Parity.2019.S05E02.mkv");
+        wrong(&undated, "Parity.1963.S01E02.mkv");
+        // Nothing known: nothing to compare. A year that is part of the title is the title.
+        fine(&show("Parity", None, &[]), "Parity.1963.S01E02.mkv");
+        fine(
+            &show("Space 1999", Some(1975), &[None]),
+            "Space.1999.S01E02.mkv",
+        );
     }
 }
