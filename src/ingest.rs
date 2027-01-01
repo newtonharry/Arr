@@ -737,7 +737,6 @@ pub enum Outcome {
     NotReady,
 }
 
-/// Imports every due completed grab (bounded per pass).
 /// What an error from the download client says at import time: for a sport grab the typed
 /// reason (sign-in failed, unreachable, ...; the client's text goes to the log), for any other
 /// the label and the error as before.
@@ -812,6 +811,8 @@ async fn still_ours(st: &AppState, id: &str) -> Result<bool> {
         .await
 }
 
+/// Imports every due completed grab, and tries blocked ones whose backoff has passed again
+/// (bounded per pass).
 pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
     let now_s = rfc3339(now);
     // A grab whose import lease ran out is not being imported (imports run one at a time, in
@@ -831,7 +832,9 @@ pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
         .with(move |c| {
             downloads::select(
                 c,
-                "state = 'completed' AND next_attempt_at <= ?1 ORDER BY completed_at LIMIT 5",
+                // (finished downloads first: blocked imports being tried again, however many,
+                // never hold them up)
+                "state IN ('completed', 'import_blocked') AND next_attempt_at <= ?1 ORDER BY state = 'import_blocked', CASE state WHEN 'completed' THEN completed_at ELSE next_attempt_at END LIMIT 5",
                 &[&now_s],
             )
         })
@@ -877,7 +880,7 @@ async fn import_one(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<bool
         st.store
             .with(move |c| {
                 Ok(c.execute(
-                    "UPDATE grabs SET state = 'importing', lease_owner = ?2, lease_until = ?3 WHERE id = ?1 AND state = 'completed'",
+                    "UPDATE grabs SET state = 'importing', lease_owner = ?2, lease_until = ?3 WHERE id = ?1 AND state IN ('completed', 'import_blocked')",
                     params![id, owner, until],
                 )?)
             })
@@ -898,6 +901,15 @@ async fn import_one(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<bool
             Outcome::Blocked(R::Internal.encode())
         }
         Err(e) => Outcome::Blocked(format!("{e:#}")),
+    };
+    // A blocked import had its whole download: a torrent that is not ready now (its drive is
+    // away, or it is being checked) is waited for. Back among the downloads, it would be failed
+    // and blocklisted for the time it has already been in trouble.
+    let outcome = match outcome {
+        Outcome::NotReady if g.state == "import_blocked" => {
+            Outcome::Blocked(g.last_error.clone().unwrap_or_default())
+        }
+        o => o,
     };
     if matches!(outcome, Outcome::Imported { .. }) && failpoint(&g.id, "before_apply").is_err() {
         return Ok(false);
@@ -998,7 +1010,9 @@ async fn apply(st: &AppState, g: &Grab, outcome: Outcome, now: OffsetDateTime) -
                     Ok(())
                 })
                 .await?;
-            if g.last_error.as_deref() != Some(reason.as_str()) {
+            // (the same reason at every retry is one event, whatever numbers it names now)
+            let plain = |s: &str| s.replace(|c: char| c.is_ascii_digit(), "");
+            if g.last_error.as_deref().map(plain) != Some(plain(&reason)) {
                 let (media_s, target_s, gid) =
                     (g.media_id.to_string(), g.target.to_string(), g.id.clone());
                 let at = rfc3339(now);

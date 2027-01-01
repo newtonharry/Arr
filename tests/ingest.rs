@@ -1211,3 +1211,148 @@ async fn a_row_whose_files_cannot_be_looked_at_is_not_taken_as_rolled_back() {
     assert_eq!(unfinished_rows(&e), 0);
     assert!(old.is_file(), "the original is back");
 }
+
+// ------------------------------------------------------------- blocked imports try again
+
+fn hours(n: i64) -> time::OffsetDateTime {
+    time::OffsetDateTime::now_utc() + time::Duration::hours(n)
+}
+
+/// How many times the history says this grab is blocked.
+fn blocked_events(e: &Exec, id: &str) -> i64 {
+    let id = id.to_string();
+    e.state
+        .store
+        .blocking(move |c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'import_blocked' AND grab_id = ?1",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+async fn blocklisted(e: &Exec) -> usize {
+    let (_, v, _) = e.json(e.get("/api/v1/blocklist")).await;
+    v["items"].as_array().unwrap().len()
+}
+
+/// An episode whose place in the library is taken by the user's own file: its import is
+/// blocked. Returns the grab, the hash and that file.
+async fn blocked_by_a_file(e: &Exec) -> (String, String, std::path::PathBuf) {
+    let title = "Parity.Show.S01E03.1080p.WEB-DL.x264-DUP";
+    let taken = e.tv.join(format!("Parity Show/Season 1/{title}.mkv"));
+    std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+    std::fs::write(&taken, b"user's own file").unwrap();
+    let (id, hash) = grab_episode(e, 3, title, vec![(format!("{title}.mkv"), mkv(2))]).await;
+    e.complete(&hash);
+    e.tick().await;
+    assert_eq!(e.grab_row(&id).state, "import_blocked");
+    (id, hash, taken)
+}
+
+#[tokio::test]
+async fn a_blocked_import_is_tried_again_by_itself_after_its_backoff() {
+    let e = parity(ExecOptions::default(), true).await;
+    let (id, _, taken) = blocked_by_a_file(&e).await;
+    std::fs::remove_file(&taken).unwrap();
+    e.tick().await;
+    assert_eq!(e.grab_row(&id).state, "import_blocked", "not due yet");
+    e.tick_at(hours(7)).await;
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+    assert!(taken.is_file() && episode_owned(&e, 3));
+}
+
+#[tokio::test]
+async fn an_import_that_stays_blocked_is_reported_once() {
+    let e = parity(
+        ExecOptions {
+            tv_extra: "minimum_free_space_mb = 10000000\n".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let title = "Parity.Show.S01E02.1080p.WEB-DL.x264-SPACE";
+    let (id, hash) = grab_episode(&e, 2, title, vec![(format!("{title}.mkv"), mkv(2))]).await;
+    e.complete(&hash);
+    e.tick().await;
+    let first = e.grab_row(&id);
+    assert_eq!(first.state, "import_blocked");
+    for n in 1..=3 {
+        // The free space it names is never quite the same.
+        let gid = id.clone();
+        e.state
+            .store
+            .blocking(move |c| {
+                Ok(c.execute(
+                    "UPDATE grabs SET last_error = replace(last_error, '(', '(1') WHERE id = ?1",
+                    [gid],
+                )?)
+            })
+            .unwrap();
+        e.tick_at(hours(7 * n)).await;
+        let g = e.grab_row(&id);
+        assert_eq!(g.state, "import_blocked", "{:?}", g.last_error);
+        assert_eq!(g.attempts, first.attempts + n, "tried again");
+        assert!(
+            g.next_attempt_at > arr::downloads::ts(hours(7 * n)),
+            "and waits"
+        );
+    }
+    assert_eq!(blocked_events(&e, &id), 1);
+    assert_eq!(blocklisted(&e).await, 0);
+}
+
+#[tokio::test]
+async fn blocked_imports_never_hold_up_a_new_download() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (id, hash) = grab_movie(&e).await;
+    // More blocked imports than one pass takes, all long due.
+    e.state
+        .store
+        .blocking(|c| {
+            for n in 1..=6 {
+                c.execute("INSERT INTO grabs (id, media_id, target, release_ref, info_hash, title, category, save_path, remove_completed, remove_failed, origin, payload_kind, payload, state, active, next_attempt_at, completed_at, created_at, updated_at)
+                           VALUES (?1, 'series:tvdb:999002', 'episode:tvdb:999002:1:1', 'rel_x', ?2, 't', 'tv-sonarr', '/downloads', 1, 1, 'interactive', 'magnet', x'00', 'import_blocked', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    [format!("grb_{n:024}"), format!("{n:040}")])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    e.complete(&hash);
+    e.tick().await;
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+    let tried = |e: &Exec| {
+        (1..=6)
+            .filter(|n| e.grab_row(&format!("grb_{n:024}")).attempts > 0)
+            .count()
+    };
+    assert_eq!(tried(&e), 4, "the rest of the pass went to blocked ones");
+    e.tick().await;
+    assert_eq!(tried(&e), 6, "and each gets its turn");
+}
+
+#[tokio::test]
+async fn a_blocked_import_whose_torrent_is_in_trouble_is_not_failed_for_it() {
+    let e = parity(ExecOptions::default(), true).await;
+    let (id, hash, taken) = blocked_by_a_file(&e).await;
+    // The drive the download is on went away: the client reports an error, for hours.
+    e.set_state(&hash, "error", 1.0);
+    for n in [7, 8, 9] {
+        e.tick_at(hours(n)).await;
+        let g = e.grab_row(&id);
+        assert_eq!(g.state, "import_blocked", "{:?}", g.last_error);
+    }
+    assert_eq!(blocklisted(&e).await, 0);
+    assert_eq!(blocked_events(&e, &id), 1);
+    // It came back, and the user made room.
+    e.complete(&hash);
+    std::fs::remove_file(&taken).unwrap();
+    e.tick_at(hours(16)).await;
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+}
