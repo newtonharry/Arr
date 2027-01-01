@@ -444,3 +444,47 @@ async fn short_outages_between_titles_do_not_add_up_in_a_missing_search() {
     e.tick_at(after(t0, HOUR)).await;
     assert_eq!(command_state(&e, &id).await["state"], "completed");
 }
+
+// ------------------------------------------------------------------ the scheduled scan's guard
+
+#[tokio::test]
+async fn a_changed_file_counts_once_toward_the_mass_missing_guard() {
+    let e = start_exec(ExecOptions::default()).await;
+    let file = |n: u32| {
+        e.tv.join(format!(
+            "Scan Show/Season 1/Scan.Show.S01E{n:02}.720p.HDTV.x264-GRP.mkv"
+        ))
+    };
+    for n in 1..=12 {
+        put(
+            &e.tv,
+            &format!("Scan Show/Season 1/Scan.Show.S01E{n:02}.720p.HDTV.x264-GRP.mkv"),
+            &mkv(1),
+        );
+    }
+    // With the five episodes of the standard library: 17 recorded files.
+    e.add("series:tvdb:999200").await;
+    let change = |n: u32| {
+        let mut bytes = std::fs::read(file(n)).unwrap();
+        bytes.extend([0; 64]);
+        std::fs::write(file(n), bytes).unwrap();
+    };
+    (1..=6).for_each(change);
+    let now = OffsetDateTime::now_utc();
+    let report = arr::scan::scan(&e.state, now, false).await.unwrap();
+    assert_eq!(
+        (report[1].status, report[1].added, report[1].retired),
+        ("ok", 6, 6),
+        "{:?}",
+        report[1]
+    );
+    // The guard is as strict as before: four changed and six gone of 17 is too much.
+    (1..=4).for_each(change);
+    for n in 7..=12 {
+        std::fs::remove_file(file(n)).unwrap();
+    }
+    let report = arr::scan::scan(&e.state, now, false).await.unwrap();
+    assert_eq!(report[1].status, "suspect_mass_missing", "{:?}", report[1]);
+    let detail = report[1].detail.as_deref().unwrap();
+    assert!(detail.contains("retire 10 of 17"), "{detail}");
+}

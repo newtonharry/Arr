@@ -577,6 +577,8 @@ fn apply(
                     if let Some((id, ..)) = other {
                         tx.execute("UPDATE files SET present = 0 WHERE id = ?1", [id])?;
                         retired += 1;
+                        // (retired here, so not once more below)
+                        kept.insert(*id);
                     }
                     let ev = file_evidence(&f.rel, f.size, now_s);
                     let id = library::insert_file(&tx, &mid, &ev, &f.targets, None, Some(f.mtime))?;
