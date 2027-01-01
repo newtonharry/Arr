@@ -1111,3 +1111,38 @@ fn full_hd_is_a_picture_and_not_the_full_event() {
         );
     }
 }
+
+#[test]
+fn a_golf_day_is_a_round_and_a_tournament_without_an_end_lasts_its_days() {
+    let masters = |end| {
+        ev(
+            "Masters Tournament",
+            "pga-tour",
+            "2026-04-09T12:00:00Z",
+            end,
+        )
+    };
+    let k = Known::default();
+    for end in [Some("2026-04-12T21:00:00Z"), None] {
+        let e = masters(end);
+        for (name, part, contradicts) in [
+            ("Masters.Day.1", Part::Round(1), false),
+            ("Masters.Day.3.2026.04.11", Part::Round(3), false),
+            ("Masters.Day.4.Final.Round", Part::Round(4), false),
+            ("Masters.2026.04.12", Part::Round(4), false),
+            ("Masters.Day.09.04.2026", Part::Round(1), false),
+            ("Masters.Day.3", Part::Round(1), true),
+            ("Masters.Day.1.Round.2", Part::Round(1), true),
+            ("Masters.Day.3", Part::Whole, true),
+            ("Masters.2026.04.07", Part::Round(1), true),
+            ("Masters.2026.04.16", Part::Round(1), true),
+        ] {
+            assert_eq!(
+                check(&e, &k, name, part).is_some(),
+                contradicts,
+                "{end:?} {name}: {:?}",
+                check(&e, &k, name, part)
+            );
+        }
+    }
+}

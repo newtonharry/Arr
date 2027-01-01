@@ -41,8 +41,9 @@
 //!   main card, main event as a single bout, full event, full card, complete) and the Spanish and
 //!   Portuguese forms (preliminares, cartelera preliminar, cartelera principal, estelar, card
 //!   principal, card preliminar). Any part other than the one picked contradicts, whole event
-//!   included in both directions, and two different parts in one name contradict. For golf a round
-//!   number must be the round picked. For team sports `Round 12`, `Matchweek 9` and the like are
+//!   included in both directions, and two different parts in one name contradict. "Full HD" is a
+//!   picture size. For golf a round number, or a day from 1 to 4, must be the round picked.
+//!   For team sports `Round 12`, `Matchweek 9` and the like are
 //!   a competition round, compared with the stored round when there is one and tolerated
 //!   otherwise, never a part.
 //! - **Non-event markers**: the single shoulder words and the multi-word sequences the release
@@ -817,9 +818,13 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
             let (hints, _) = release::scan_parts(&w, true);
             let mut rounds: Vec<Part> = vec![];
             for h in hints {
-                if let release::PartHint::Round(n) = h
-                    && !rounds.contains(&Part::Round(n))
-                {
+                // (day N is round N, as the release matcher has it)
+                let n = match h {
+                    release::PartHint::Round(n) => n,
+                    release::PartHint::Day(n) if (1..=4).contains(&n) => n,
+                    _ => continue,
+                };
+                if !rounds.contains(&Part::Round(n)) {
                     rounds.push(Part::Round(n));
                 }
             }
@@ -870,7 +875,14 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
             .ends_at
             .as_deref()
             .and_then(|e| OffsetDateTime::parse(e, rfc).ok())
-            .map_or(start.date(), |e| e.date())
+            .map_or_else(
+                // (a tournament without a stored end still lasts its days)
+                || match sport {
+                    Sport::Golf => super::matcher::claims::golf_days(ev, start).1,
+                    _ => start.date(),
+                },
+                |e| e.date(),
+            )
             + time::Duration::days(1);
         if dates_in(&w)
             .iter()

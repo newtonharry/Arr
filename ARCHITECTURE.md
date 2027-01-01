@@ -636,8 +636,9 @@ A person picks a copy by hand; nothing is ever picked automatically.
     preliminary card, main card, main event (a single bout), full event, full card, complete,
     and the Spanish and Portuguese forms (preliminares, cartelera preliminar, cartelera
     principal, estelar, card principal, card preliminar); any part other than the one picked,
-    whole event included in both directions, or two in one name, contradicts. Golf: a round number
-    must be the round picked. Team sports: `Round 12`, `Matchweek 9` are a competition round,
+    whole event included in both directions, or two in one name, contradicts ("Full HD" is a
+    picture size, not a part). Golf: a round number, or a day from 1 to 4, must be the round
+    picked. Team sports: `Round 12`, `Matchweek 9` are a competition round,
     compared with the stored round if there is one, never a part.
   - *Markers*: the shoulder words and the multi-word shoulder sequences of the release parser
     (`Press Conference`, `Weigh In`, `Post Fight`, ...), non-event words, and season-and-episode
