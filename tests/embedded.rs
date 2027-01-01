@@ -2178,6 +2178,24 @@ async fn a_share_limit_holds_when_the_download_is_not_cleaned_up() {
         "and kept"
     );
     assert!(progress(&e, &t.info_hash).await.is_some());
+
+    // Grabbed again with a longer goal: the torrent goes on, toward that one.
+    e.state
+        .store
+        .blocking(|c| {
+            c.execute_batch(
+                "CREATE TEMP TABLE copy AS SELECT * FROM grabs;
+                 UPDATE temp.copy SET id = 'grb_ffffffffffffffffffffff01', state = 'queued', active = 1, cleanup = 'none', submitted_at = NULL, completed_at = NULL, imported_at = NULL, imported_files = 0, last_progress = NULL, next_attempt_at = '2000-01-01T00:00:00Z', seed_time_minutes = 100000;
+                 INSERT INTO grabs SELECT * FROM temp.copy;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for _ in 0..2 {
+        e.tick().await;
+        assert_eq!(paused(), [false], "seeding for the second grab");
+    }
+    assert_ne!(e.grab("grb_ffffffffffffffffffffff01").state, "queued");
 }
 
 /// A finished download whose files cannot be read for the piece check: the drive's trouble,

@@ -2351,6 +2351,12 @@ async fn finish_submit(
 }
 
 async fn confirm(st: &AppState, g: &Grab, t: &TorrentInfo, now: OffsetDateTime) -> Result<()> {
+    if let Some(engine) = st.client.as_ref().and_then(|qb| qb.embedded()) {
+        engine
+            .raise_limits(&g.info_hash, g.seed_ratio, g.seed_time_minutes)
+            .await
+            .map_err(|e| anyhow::anyhow!("raising the share limits: {}", e.describe()))?;
+    }
     update(
         st,
         &g.id,

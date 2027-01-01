@@ -286,7 +286,8 @@ torrent, so the grab fails and the release is blocklisted.
 
 **Share limits.** Effective limits are the indexer goal recorded at grab time, else
 `ratio_limit` / `seeding_time_limit_minutes`, else none. When either limit is met, the
-engine pauses the torrent, as qBittorrent's pause action does. The unchanged cleanup logic
+engine pauses the torrent, as qBittorrent's pause action does. A second grab of the same
+torrent raises its limits to that grab's goal when it is higher. The unchanged cleanup logic
 then sees a completed, stopped torrent with a met limit and removes the download. With
 clean-up off the limit holds as well: the torrent stops and its data stays.
 

@@ -1458,6 +1458,34 @@ impl Embedded {
         Ok(())
     }
 
+    /// The torrent serves (also) a grab with this seed goal: its limits are raised to it, and
+    /// one that stopped at a lower limit goes on.
+    pub async fn raise_limits(
+        &self,
+        hash: &str,
+        ratio: Option<f64>,
+        minutes: Option<i64>,
+    ) -> Result<(), UpstreamError> {
+        let hs = hash.to_ascii_lowercase();
+        let stopped: Option<bool> = self
+            .store
+            .with(move |c| {
+                Ok(c.query_row(
+                    "UPDATE embedded_torrents SET ratio_limit = MAX(ratio_limit, ?2), seeding_time_limit = MAX(seeding_time_limit, ?3)
+                     WHERE info_hash = ?1 AND (ratio_limit < ?2 OR seeding_time_limit < ?3) RETURNING stopped_at_limit IS NOT NULL",
+                    params![hs, ratio.unwrap_or(-2.0), minutes.unwrap_or(-2)],
+                    |r| r.get(0),
+                )
+                .optional()?)
+            })
+            .await
+            .map_err(db_failure)?;
+        if stopped == Some(true) {
+            self.resume(hash).await?;
+        }
+        Ok(())
+    }
+
     /// Engine state and this app's records for the given hashes (absent hashes are omitted).
     pub async fn info(&self, hashes: &[String]) -> Result<Vec<TorrentInfo>, UpstreamError> {
         let session = self.start().await?;
