@@ -361,7 +361,9 @@ if [ "$DO_ARR" = 1 ]; then
 		for f in arr arr.previous arr.new arr-update arr.update-lock; do remove_file "$d/$f"; done
 		[ "$DRY_RUN" = 1 ] || say "  removed the arr program from $d"
 	fi
-	if [ "$ARR_DATA" = 1 ]; then
+	if [ "$ARR_DATA" = 1 ] && [ -r "$ARR_CONFIG" ] && [ ! -f "$ARR_STATE/state.sqlite" ] && ! grep -q '^[[:space:]]*api_token_file' "$ARR_CONFIG"; then
+		say "  not deleting $ARR_STATE: its config.toml isn't Arr's; delete it yourself if you're sure"
+	elif [ "$ARR_DATA" = 1 ]; then
 		remove_dir "$ARR_STATE" "Arr's settings and database"
 	elif [ -n "$ARR_STATE" ]; then
 		say "  kept $ARR_STATE (delete it yourself, or run this again with --delete-data)"

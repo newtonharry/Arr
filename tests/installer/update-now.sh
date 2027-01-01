@@ -178,6 +178,16 @@ echo "== no request, no leftover: a daily run leaves no request file behind"
 run_updater "http://127.0.0.1:$oldport/releases" || fail "the daily run failed"
 [ ! -e "$state/update-requested" ] || fail "a daily run made a request file"
 
+echo "== uninstall.sh --delete-data (dry run): Arr's folder, but not one whose config.toml isn't Arr's"
+mkdir -p "$w/fresh" "$w/other"
+cp "$state/config.toml" "$w/fresh/"
+printf '[window]\nwidth = 80\n' >"$w/other/config.toml"
+for d in fresh other; do
+	sh "$repo/uninstall.sh" --yes --arr --delete-data --dry-run --bin-dir "$w/none" --state-dir "$w/$d" >"$w/$d.out" 2>&1 </dev/null || { cat "$w/$d.out"; fail "the uninstall dry run failed"; }
+done
+grep -q "would run: .*rm -rf -- $w/fresh" "$w/fresh.out" || { cat "$w/fresh.out"; fail "Arr's own folder wouldn't be deleted"; }
+! grep -q 'rm -rf' "$w/other.out" && grep -q "config.toml isn't Arr's" "$w/other.out" || { cat "$w/other.out"; fail "another program's folder would be deleted"; }
+
 echo "== turning automatic updates off removes the watcher too"
 sh "$repo/install.sh" --yes --no-auto-update --no-at-boot >"$w/out" 2>&1 </dev/null || { cat "$w/out"; fail "install.sh --no-auto-update failed"; }
 for f in arr-update.path arr-update.timer arr-update.service; do
