@@ -1205,7 +1205,7 @@ impl Embedded {
         // directory to the output folder and to each file must be a real directory or file.
         for f in std::iter::once(output.clone()).chain(t.files.iter().map(|f| output.join(f))) {
             paths::check_no_symlinks(&self.cfg.download_dir, &f)
-                .map_err(|e| invalid(format_args!("{e}; nothing is written through a symlink")))?;
+                .map_err(crate::upstream::files_in_the_way)?;
         }
         // Admission. Existing files may be resumed only by an admitted, active record of this
         // torrent at the same place: one whose files the engine itself created. A record that

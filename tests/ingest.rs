@@ -1398,6 +1398,8 @@ async fn a_blocked_import_tried_again_or_interrupted_is_not_failed_for_its_torre
         if how == "retry" {
             let (s, v, text) = e.json(e.post(&format!("/api/v1/queue/{id}/retry"))).await;
             assert_eq!((s, v["action"].as_str()), (200, Some("reimport")), "{text}");
+            let next = e.grab_row(&id).next_attempt_at;
+            assert!(next <= arr::import::rfc3339(hours(7)), "due now: {next}");
         } else {
             // Stopped part way through an attempt.
             let gid = id.clone();

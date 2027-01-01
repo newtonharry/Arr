@@ -2316,8 +2316,9 @@ fn rollback_staged(
 
 /// Puts the staged file in place on a drive without hard links (exFAT, some network and FUSE
 /// drives). The name is claimed with a new empty file, which fails when anything is there, and
-/// the rename replaces only that. What tells the file from anyone else's after a crash is
-/// journaled first: such a drive can number its files anew each time it is mounted.
+/// the rename replaces only that. Once the name is ours, and not before, what tells the file from
+/// anyone else's after a crash is journaled: its time, as such a drive can number its files anew
+/// each time it is mounted. (A stop in between leaves an empty file, which recovery keeps.)
 fn place_by_rename(
     store: &crate::store::Store,
     g: &Grab,
@@ -2329,8 +2330,8 @@ fn place_by_rename(
     };
     store.blocking(|c| {
         c.execute(
-            "UPDATE import_journal SET placed_mtime = ?2 WHERE id = ?1",
-            params![s.journal, mtime],
+            "UPDATE import_journal SET staged_ino = NULL WHERE id = ?1",
+            [s.journal],
         )?;
         Ok(())
     })?;
@@ -2339,22 +2340,24 @@ fn place_by_rename(
         .create_new(true)
         .open(&s.dest)
     {
-        // Nothing at that name is this import's: recovery must not take what is there for it.
-        store.blocking(|c| {
-            c.execute(
-                "UPDATE import_journal SET placed_mtime = NULL, staged_ino = NULL WHERE id = ?1",
-                [s.journal],
-            )?;
-            Ok(())
-        })?;
         return Ok(Err(e));
     }
-    failpoint(&g.id, "after_claim")?;
-    Ok(std::fs::rename(&s.staged, &s.dest).inspect_err(|_| {
+    let unclaim = || {
         if std::fs::symlink_metadata(&s.dest).is_ok_and(|m| m.len() == 0) {
             let _ = std::fs::remove_file(&s.dest);
         }
-    }))
+    };
+    store
+        .blocking(|c| {
+            c.execute(
+                "UPDATE import_journal SET placed_mtime = ?2 WHERE id = ?1",
+                params![s.journal, mtime],
+            )?;
+            Ok(())
+        })
+        .inspect_err(|_| unclaim())?;
+    failpoint(&g.id, "after_claim")?;
+    Ok(std::fs::rename(&s.staged, &s.dest).inspect_err(|_| unclaim()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2400,6 +2403,19 @@ fn publish(
                 })?;
                 failpoint(&g.id, "after_backup")?;
                 store.blocking(|c| journal_set(c, s.journal, "backed_up", None))?;
+                // What was moved is looked at again: another file can have taken the name between
+                // the look above and the move.
+                if size_and_time(&b) != r.seen {
+                    let why = format!("{} changed during the import; not replaced", r.path);
+                    if let Err(e) = put_back(&b, &old) {
+                        let _ = std::fs::remove_file(&s.staged);
+                        let why = format!("{why}; then it could not be put back: {e:#}");
+                        store.blocking(|c| journal_set(c, s.journal, "backed_up", Some(&why)))?;
+                        return Err(FileError::Blocked(why));
+                    }
+                    rollback_staged(store, s.journal, &s.staged, &why)?;
+                    return Err(FileError::Blocked(why));
+                }
                 backup = Some(b);
             }
             Ok(_) => {
@@ -2559,8 +2575,13 @@ fn publish(
     })?;
     failpoint(&g.id, "after_commit")?;
     if let Some(b) = backup {
-        let _ = std::fs::remove_file(&b);
-        store.blocking(|c| journal_set(c, s.journal, "backup_removed", None))?;
+        match std::fs::remove_file(&b) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                // The row stays `committed`: the next start tries again.
+                tracing::warn!("cannot remove the replaced file {}: {e}", b.display());
+            }
+            _ => store.blocking(|c| journal_set(c, s.journal, "backup_removed", None))?,
+        }
     }
     Ok(())
 }
