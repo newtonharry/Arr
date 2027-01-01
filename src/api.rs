@@ -2286,10 +2286,17 @@ fn catalog_episodes(eps: &[crate::metadata::TvmazeEpisode]) -> Vec<crate::catalo
         .collect()
 }
 
+/// With a `scope` (a season or an episode), a series whose episode list does not have it is
+/// refused before anything is stored.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each one is a separate choice of the three ways to add a series"
+)]
 async fn ensure_series(
     st: &AppState,
     l: &Loaded,
     key: SeriesKey,
+    scope: Option<MediaId>,
     body: &AddBody,
     monitor: MonitorMode,
     monitor_new: bool,
@@ -2382,6 +2389,15 @@ async fn ensure_series(
             (s, catalog_episodes(&eps))
         }
     };
+    if let Some(scope) = scope {
+        let mut listed = series.clone();
+        if !episodes.is_empty() {
+            listed.episodes = Some(episodes.clone());
+        }
+        if !scope_known(&listed, scope) {
+            return Err(not_listed(scope));
+        }
+    }
     let sid = series.id;
     let added = st
         .store
@@ -2391,7 +2407,22 @@ async fn ensure_series(
     Ok((sid, added.created, true))
 }
 
+fn not_listed(scope: MediaId) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        ErrorCode::MetadataUnavailable,
+        format!("{scope} is not in the series' episode list (refresh metadata first)"),
+    )
+}
+
 async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResult {
+    add_title(&st, body, None).await
+}
+
+/// `POST /library`. `level` is the quality profile a person picked for the title: unlike
+/// `quality_profile`, it also applies to a title that is already here. It changes only once
+/// nothing about the add can be refused any more.
+async fn add_title(st: &Arc<AppState>, body: AddBody, level: Option<&str>) -> ApiResult {
     // Library mutations are serialised: a replayed or concurrent request sees the first
     // one's result.
     let _guard = st.library_lock.lock().await;
@@ -2410,18 +2441,21 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
             let monitored = body.monitored.unwrap_or(true);
             let movie = match index.movie(tmdb).cloned() {
                 Some(m) => m,
-                None => new_movie_record(&st, &l, tmdb, &body, now).await?,
+                None => new_movie_record(st, &l, tmdb, &body, now).await?,
             };
             let added = st
                 .store
                 .with(move |c| library::add_movie(c, &movie, monitored, now))
                 .await
                 .map_err(internal("library add"))?;
+            if let Some(p) = level {
+                options::set_profile(st, id, p).await?;
+            }
             st.reload_index().await.map_err(internal("index"))?;
             let blockers = st
                 .index()
                 .movie(tmdb)
-                .map(|m| movie_acquisition_blockers(&st, &l, m, now))
+                .map(|m| movie_acquisition_blockers(st, &l, m, now))
                 .unwrap_or_default();
             json!({ "created": added.created, "media_id": id, "scope": id, "acquisition_blockers": blockers })
         }
@@ -2432,15 +2466,19 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
                 MonitorMode::All
             });
             let (sid, created, _) = ensure_series(
-                &st,
+                st,
                 &l,
                 key,
+                None,
                 &body,
                 monitor,
                 monitor != MonitorMode::None,
                 now,
             )
             .await?;
+            if let Some(p) = level {
+                options::set_profile(st, sid, p).await?;
+            }
             if !created
                 && index
                     .series(key)
@@ -2467,18 +2505,14 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
             if let Some(s) = index.series(key).filter(|s| s.episodes.is_some())
                 && !scope_known(s, id)
             {
-                return Err(ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    ErrorCode::MetadataUnavailable,
-                    format!("{id} is not in the series' episode list (refresh metadata first)"),
-                ));
+                return Err(not_listed(id));
             }
             // A series that is not active here (new, observed, released or unmonitored) is
             // (re-)managed with nothing monitored and no later seasons, so exactly the
             // requested scope becomes effective, whatever dormant native flags it carried. An
             // active series keeps its other choices.
             let (sid, created, _) =
-                ensure_series(&st, &l, key, &body, MonitorMode::None, false, now).await?;
+                ensure_series(st, &l, key, Some(id), &body, MonitorMode::None, false, now).await?;
             let scope = match id {
                 MediaId::Season(_, s) => MediaId::Season(sid.series_key().unwrap_or(key), s),
                 MediaId::Episode(_, s, e) => {
@@ -2492,11 +2526,10 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
                 .series(sid.series_key().unwrap_or(key))
                 .is_some_and(|s| scope_known(s, scope));
             if !known {
-                return Err(ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    ErrorCode::MetadataUnavailable,
-                    format!("{scope} is not in the series' episode list (refresh metadata first)"),
-                ));
+                return Err(not_listed(scope));
+            }
+            if let Some(p) = level {
+                options::set_profile(st, sid, p).await?;
             }
             st.store
                 .with(move |c| library::adopt_scope(c, scope, now))
@@ -2535,7 +2568,7 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
         None => parent,
     };
     // Files already in the library are recognised before anything is planned.
-    let scan = crate::scan::scan_item(&st, parent, now)
+    let scan = crate::scan::scan_item(st, parent, now)
         .await
         .map_err(internal("scan"))?;
     v["scan"] = scan;
@@ -5273,7 +5306,8 @@ struct QuickAddBody {
     level: Option<String>,
 }
 
-/// `POST /library` with the defaults, in-process; the reply's JSON.
+/// `POST /library` with the defaults, in-process; the reply's JSON. `profile` is the quality
+/// the person picked, for a title Arr already has and for one it adds now.
 async fn add_value(
     st: &Arc<AppState>,
     media_id: String,
@@ -5285,14 +5319,14 @@ async fn add_value(
         media_id,
         monitored: None,
         monitor,
-        quality_profile: profile,
+        quality_profile: profile.clone(),
         root_folder: None,
         search,
         metadata: None,
         native_handoff_confirmed: None,
         preserve_monitoring: None,
     };
-    let resp = library_add(State(st.clone()), ApiJson(body)).await?;
+    let resp = add_title(st, body, profile.as_deref()).await?;
     let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
         .await
         .map_err(|_| ApiError::internal("quick add", "unreadable reply"))?;
@@ -5363,14 +5397,10 @@ fn quick_outcome(v: &Value) -> (&'static str, Option<String>, String) {
 async fn quick_add(State(st): St, ApiJson(body): ApiJson<QuickAddBody>) -> ApiResult {
     st.loaded()?;
     let id = parse_media_id(&body.media_id)?;
-    // The picked level applies to a title Arr already has, and to one it adds now.
     let profile = match &body.level {
         Some(l) => Some(options::level_profile(&st, id, l)?),
         None => None,
     };
-    if let Some(p) = &profile {
-        options::apply_profile(&st, id, p).await?;
-    }
     match id {
         MediaId::Event(_) => Err(ApiError::bad_request(
             ErrorCode::InvalidMediaId,

@@ -110,6 +110,39 @@ async fn a_restore_dropped_after_the_files_moved_still_records_them() {
     arr::trash::TEST_AT.lock().unwrap().retain(|p| *p != point);
 }
 
+#[tokio::test]
+async fn a_rejected_season_or_episode_changes_nothing() {
+    let e = patient().await;
+    // A show that is not here: TVmaze lists one season of three episodes.
+    for scope in ["season:tvdb:999002:9", "episode:tvdb:999002:1:9"] {
+        for path in ["/api/v1/library", "/api/v1/quick-add"] {
+            let (s, v) = post(&e, path, json!({ "media_id": scope })).await;
+            assert_eq!(s, 404, "{path} {scope}: {v}");
+            let lib = get(&e, "/api/v1/library/series?q=parity").await;
+            assert_eq!(lib["total"], 0, "{path} {scope}: {lib}");
+        }
+    }
+    // A show that is here keeps its quality level.
+    let (s, v) = post(
+        &e,
+        "/api/v1/quick-add",
+        json!({ "media_id": "season:tvdb:372264:9", "level": "best" }),
+    )
+    .await;
+    assert_eq!(s, 404, "{v}");
+    let page = "/api/v1/show/series:tvdb:372264";
+    assert_eq!(get(&e, page).await["level"], "standard");
+    // A season it has is got at the level that was picked.
+    let (s, v) = post(
+        &e,
+        "/api/v1/quick-add",
+        json!({ "media_id": "season:tvdb:372264:2", "level": "best" }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(get(&e, page).await["level"], "best");
+}
+
 // ------------------------------------------------------------------ wanted, by scope
 
 #[tokio::test]

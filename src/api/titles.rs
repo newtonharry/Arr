@@ -586,7 +586,7 @@ pub(super) async fn follow(State(st): St, ApiJson(body): ApiJson<FollowBody>) ->
                 native_handoff_confirmed: None,
                 preserve_monitoring: None,
             };
-            ensure_series(&st, &l, key, &add, MonitorMode::None, false, now)
+            ensure_series(&st, &l, key, None, &add, MonitorMode::None, false, now)
                 .await?
                 .0
         }
