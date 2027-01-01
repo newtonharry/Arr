@@ -762,6 +762,27 @@ pub fn not_adopted_now(
     Ok(None)
 }
 
+/// From the stored rows: whether `target` (a movie, a season or an episode) is still acquired
+/// here. A season is while any of its episodes is, or while none is listed.
+pub fn still_wanted(c: &Connection, target: MediaId) -> Result<bool> {
+    let (title, covers) = match target {
+        MediaId::Season(k, _) => (MediaId::Series(k), vec![]),
+        MediaId::Episode(k, _, _) => (MediaId::Series(k), vec![target]),
+        other @ (MediaId::Movie { .. } | MediaId::Series(_) | MediaId::Event(_)) => (other, vec![]),
+    };
+    if not_adopted_now(c, title, &covers)?.is_some() {
+        return Ok(false);
+    }
+    let MediaId::Season(_, season) = target else {
+        return Ok(true);
+    };
+    Ok(c.query_row(
+        "SELECT COUNT(*) = 0 OR SUM(monitored) > 0 FROM episodes WHERE series_id = ?1 AND season = ?2",
+        params![title.to_string(), season],
+        |r| r.get(0),
+    )?)
+}
+
 /// Stops managing an item (unmonitored, hidden from library views). Files, history and
 /// ownership evidence are kept so the item is never re-acquired by mistake. Refuses while
 /// downloads for it are active.

@@ -123,7 +123,9 @@ it creates no duplicate.
     queues a `search` command. `search: false` only adds and monitors.
   - The profile and root folder are chosen automatically when exactly one exists for the
     media kind; otherwise pass them. Replays and concurrent calls are serialised with every other library
-    change (`PATCH`, `DELETE`), and grabs never duplicate.
+    change (`PATCH`, `DELETE`), and grabs never duplicate. The search runs after that, so it
+    holds nobody else up; a title stopped or removed during it is not downloaded (`409
+    not_adopted`).
   - Movies outside the catalog use Plex's metadata service (TMDB, when a key is configured,
     wins for language, aliases and release dates): title, runtime, aliases and release dates
     (primary release date as in-cinemas, plus the earliest digital and physical releases; from

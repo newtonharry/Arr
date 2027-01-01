@@ -311,6 +311,90 @@ async fn a_plan_replaced_while_it_fetches_leaves_the_new_plan_in_charge() {
     assert_eq!(queued(&e).await, 0);
 }
 
+// ------------------------------------------------------------------ during someone's search
+
+#[tokio::test]
+async fn a_search_does_not_hold_up_what_others_do() {
+    let e = patient().await;
+    matrix(&e);
+    let gate = hold_query(&e, MATRIX_SEARCH);
+    let adding = tokio::spawn(
+        e.post("/api/v1/quick-add")
+            .json(&json!({ "media_id": "movie:tmdb:603" }))
+            .send(),
+    );
+    wait_for("the search", || searched(&e, MATRIX_SEARCH)).await;
+    for (path, body) in [
+        (
+            "/api/v1/library",
+            json!({ "media_id": "series:tvdb:999002", "search": false }),
+        ),
+        (
+            "/api/v1/follow",
+            json!({ "media_id": "series:tvdb:269613", "on": true }),
+        ),
+        (
+            "/api/v1/stop",
+            json!({ "media_id": "season:tvdb:372264:1" }),
+        ),
+        ("/api/v1/remove", json!({ "media_id": "movie:tmdb:194" })),
+    ] {
+        let (s, v) = tokio::time::timeout(Duration::from_secs(60), post(&e, path, body))
+            .await
+            .unwrap_or_else(|_| panic!("{path} waited for the search"));
+        assert!(s == 200 || s == 201, "{path}: {s} {v}");
+    }
+    gate.notify_one();
+    let r = adding.await.unwrap().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["outcome"], "on_its_way", "{v}");
+    assert_eq!(queued(&e).await, 1);
+}
+
+/// A title stopped while it is being searched for stays stopped, whether the search finds a
+/// copy or not.
+#[tokio::test]
+async fn a_title_stopped_during_its_search_is_not_downloaded_or_asked_for_again() {
+    for found in [true, false] {
+        let e = patient().await;
+        if found {
+            matrix(&e);
+        }
+        let gate = hold_query(&e, MATRIX_SEARCH);
+        let adding = tokio::spawn(
+            e.post("/api/v1/quick-add")
+                .json(&json!({ "media_id": "movie:tmdb:603" }))
+                .send(),
+        );
+        wait_for("the search", || searched(&e, MATRIX_SEARCH)).await;
+        let stop = post(&e, "/api/v1/stop", json!({ "media_id": "movie:tmdb:603" }));
+        let (s, v) = tokio::time::timeout(Duration::from_secs(60), stop)
+            .await
+            .expect("stop waited for the search");
+        assert_eq!(s, 200, "{v}");
+        gate.notify_one();
+        let r = adding.await.unwrap().unwrap();
+        let (s, v) = (r.status().as_u16(), r.json::<Value>().await.unwrap());
+        if found {
+            assert_eq!(
+                (s, v["error"]["code"].as_str()),
+                (409, Some("not_adopted")),
+                "{v}"
+            );
+        }
+        assert_eq!(queued(&e).await, 0);
+        assert_eq!(active_requests(&e).await, Vec::<String>::new(), "{found}");
+        let lib = get(&e, "/api/v1/library/movies?q=matrix").await;
+        let monitored = lib["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tmdb_id"] == 603 && m["monitored"] == true);
+        assert!(!monitored, "{lib}");
+    }
+}
+
 // ------------------------------------------------------------------ executing a stored plan
 
 #[tokio::test]

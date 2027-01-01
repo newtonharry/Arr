@@ -824,5 +824,10 @@ pub(super) async fn remove_title(st: &Arc<AppState>, media_id: &str, cancel: boo
     }
     let resp = super::library_remove(State(st.clone()), Ok(Path(id.to_string()))).await?;
     let _ = axum::body::to_bytes(resp.into_body(), 64 * 1024).await;
+    // (a search that ended before the title left may have registered a retry)
+    st.store
+        .with(move |c| worker::cancel_requests(c, mine, "removed by a person", now))
+        .await
+        .map_err(internal("requests"))?;
     ok(json!({ "media_id": id, "managed": false, "cancelled": cancelled }))
 }

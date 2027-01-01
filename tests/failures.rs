@@ -411,7 +411,7 @@ async fn leased_commands_are_requeued_after_restart_and_removal_waits_for_downlo
 // (the general parts of the coexistence suite's adoption races)
 
 #[tokio::test]
-async fn a_release_sent_during_an_add_is_ordered_after_it_and_refused_by_its_download() {
+async fn a_release_sent_during_the_search_of_an_add_is_not_held_up_and_wins() {
     let e = start_exec(ExecOptions::default()).await;
     let title = "Slow.Horses.S01E02.1080p.WEB-DL.x264-UM";
     let (_, ep2) = e.publish(
@@ -422,11 +422,13 @@ async fn a_release_sent_during_an_add_is_ordered_after_it_and_refused_by_its_dow
         false,
     );
     e.search_results("Slow Horses S01E02", vec![ep2]);
-    // A request for a monitored episode, held in its automatic search by a slow indexer.
-    e.mock.lock().unwrap().slow_queries.push((
-        "Slow Horses S01E02".into(),
-        std::time::Duration::from_millis(1500),
-    ));
+    // A request for a monitored episode, held in its automatic search by the indexer.
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    e.mock
+        .lock()
+        .unwrap()
+        .held_queries
+        .push(("Slow Horses S01E02".into(), gate.clone()));
     let add = tokio::spawn(
         e.post("/api/v1/library")
             .json(&json!({ "media_id": "episode:tvdb:372264:1:2" }))
@@ -448,18 +450,21 @@ async fn a_release_sent_during_an_add_is_ordered_after_it_and_refused_by_its_dow
     }
     assert!(in_search(), "the add reached its search");
 
-    // The removal cannot fall between the add's checks and its changes: it runs after the
-    // add, whose download it then finds active.
-    let (s, v, text) = e.json(e.delete("/api/v1/library/series:tvdb:372264")).await;
-    let added = add.await.unwrap().unwrap();
-    assert_eq!(added.status().as_u16(), 201);
+    // The add has made its changes, so the removal need not wait for the search. What the
+    // search then finds is refused, because the series has left.
+    let (s, _, text) = e.json(e.delete("/api/v1/library/series:tvdb:372264")).await;
+    assert_eq!(s, 200, "{text}");
+    gate.notify_one();
+    let r = add.await.unwrap().unwrap();
+    let s = r.status().as_u16();
+    let v: serde_json::Value = r.json().await.unwrap();
     assert_eq!(
         (s, v["error"]["code"].as_str()),
-        (409, Some("active_downloads")),
-        "{text}"
+        (409, Some("not_adopted")),
+        "{v}"
     );
-    let (_, q, _) = e.json(e.get("/api/v1/queue")).await;
-    assert_eq!(q["items"].as_array().map(Vec::len), Some(1), "{q}");
+    let (_, q, _) = e.json(e.get("/api/v1/queue?all=true")).await;
+    assert_eq!(q["items"].as_array().map(Vec::len), Some(0), "{q}");
 }
 
 #[tokio::test]

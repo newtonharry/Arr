@@ -37,7 +37,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
@@ -191,10 +191,14 @@ pub struct AppState {
     index: RwLock<Arc<CatalogIndex>>,
     /// Serialises index reloads, so an older snapshot never replaces a newer one.
     index_lock: tokio::sync::Mutex<()>,
+    /// One plan is executed at a time.
     plans_lock: tokio::sync::Mutex<()>,
     /// Serialises library mutations (add, PATCH, DELETE): each one checks and changes
-    /// monitoring against the state the previous one left.
+    /// monitoring against the state the previous one left. Never held during an indexer
+    /// search.
     library_lock: tokio::sync::Mutex<()>,
+    /// The titles being searched for now (see `acquire`).
+    searching: Mutex<HashMap<MediaId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serialises managed setup (validation against the active settings and activation).
     pub(crate) setup_lock: tokio::sync::Mutex<()>,
     slots: Arc<Semaphore>,
@@ -322,6 +326,7 @@ impl AppState {
             index_lock: tokio::sync::Mutex::new(()),
             plans_lock: tokio::sync::Mutex::new(()),
             library_lock: tokio::sync::Mutex::new(()),
+            searching: Mutex::new(HashMap::new()),
             setup_lock: tokio::sync::Mutex::new(()),
             slots: Arc::new(Semaphore::new(cfg.max_concurrent_requests)),
             started_at: now,
@@ -449,9 +454,18 @@ impl AppState {
             .is_some_and(|c| c.embedded_semantics())
     }
 
+    /// The lock for searches of one title (a movie, or a whole series).
+    fn title_lock(&self, id: MediaId) -> Arc<tokio::sync::Mutex<()>> {
+        let title = plan_media(self.index().canonical(id));
+        let mut all = self.searching.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|_, l| Arc::strong_count(l) > 1);
+        all.entry(title).or_default().clone()
+    }
+
     /// Search-and-grab for one target: a fresh plan (superseding an active one), executed
     /// when `execute` and execution is enabled. Explicit requests that find nothing are
-    /// remembered and retried with backoff.
+    /// remembered and retried with backoff. One runs at a time per title, so the second of two
+    /// requests for the same thing finds what the first one queued.
     pub async fn acquire(
         &self,
         requested: MediaId,
@@ -460,6 +474,8 @@ impl AppState {
         origin: &'static str,
         now: OffsetDateTime,
     ) -> Result<Acquired, ApiError> {
+        let lock = self.title_lock(requested);
+        let _one = lock.lock().await;
         let mut last = self
             .acquire_once(requested, revisions, execute, origin, now)
             .await?;
@@ -637,7 +653,10 @@ impl AppState {
         );
         self.store
             .with(move |c| {
-                if open {
+                if open && !library::still_wanted(c, target)? {
+                    // Stopped or removed during the search: that ended the request.
+                    worker::settle_request(c, target, "cancelled", "no longer wanted", now)
+                } else if open {
                     worker::remember_request(c, target, media, &summary, now, retry, expiry)
                 } else {
                     worker::settle_request(c, target, "satisfied", &summary, now)
@@ -2468,7 +2487,7 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
 async fn add_title(st: &Arc<AppState>, body: AddBody, level: Option<&str>) -> ApiResult {
     // Library mutations are serialised: a replayed or concurrent request sees the first
     // one's result.
-    let _guard = st.library_lock.lock().await;
+    let guard = st.library_lock.lock().await;
     let l = st.loaded()?;
     let id = parse_media_id(&body.media_id)?;
     let now = OffsetDateTime::now_utc();
@@ -2628,6 +2647,9 @@ async fn add_title(st: &Arc<AppState>, body: AddBody, level: Option<&str>) -> Ap
         .await
         .map_err(internal("scan"))?;
     v["scan"] = scan;
+    // The library is changed: others need not wait for the search. Someone may stop or remove
+    // the title meanwhile, so the search and every grab look again at what is stored.
+    drop(guard);
     if body.search {
         let scope: MediaId = v["scope"]
             .as_str()
