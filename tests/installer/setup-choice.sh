@@ -20,8 +20,8 @@
 #   - --no-service says how to start Arr right after the page; a busy port stops before the
 #     page, naming --port (on 127.0.0.1 and on the page's IPv6 address); a page that fails
 #     doesn't claim that nothing was saved;
-#   - a Plex address with the token in it is refused without showing it, and the token isn't sent
-#     on when Plex's address redirects.
+#   - a Plex address with the token in it is refused without showing it (given as --plex-url=...
+#     too), and the token isn't sent on when Plex's address redirects, whatever .curlrc says.
 #
 # No case can reach a real Plex: curl refuses Plex's port 32400. --yes and --terminal try it
 # (refused); every other case that gets to the terminal setup gives a closed Plex address.
@@ -251,17 +251,23 @@ if unattended --yes --plex-url "$noplex/web/index.html?X-Plex-Token=ci-plex-toke
 grep -q "give only Plex's address" "$out" || { cat "$out"; fail "the address wasn't explained"; }
 ! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token in the address was shown"; }
 [ ! -e "$HOME/.local/bin/arr" ] || fail "it installed Arr before refusing the address"
+if unattended --yes "--plex-url=$noplex/?X-Plex-Token=ci-plex-token"; then cat "$out"; fail "--plex-url=... was accepted"; fi
+grep -qF 'Unknown option: --plex-url (see --help)' "$out" || { cat "$out"; fail "the unknown option wasn't named"; }
+! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token in an unknown option was shown"; }
 
-echo "== a Plex address that redirects: the token isn't sent on"
-fresh
+echo "== a Plex address that redirects: the token isn't sent on, also with \"location\" in .curlrc"
 rport=$(freeport)
 python3 "$repo/tests/installer/redirplex.py" "$rport" "$(freeport)" "$w/redir.log" &
 redir=$!
 i=0
 until curl -fsS -o /dev/null "http://127.0.0.1:$rport/identity" 2>/dev/null; do i=$((i + 1)); [ "$i" -lt 30 ] || fail "the redirecting stand-in didn't start"; sleep 0.2; done
-if unattended --yes --plex-url "http://127.0.0.1:$rport" --plex-token ci-plex-token --port "$port"; then cat "$out"; fail "a redirecting Plex address was accepted"; fi
-[ ! -e "$w/redir.log" ] || { cat "$w/redir.log"; fail "the request with the token followed the redirect"; }
-grep -q 'sent the request on to another address' "$out" || { cat "$out"; fail "the redirect wasn't explained"; }
+for curlrc in "" location location-trusted; do
+	fresh
+	echo "$curlrc" >"$HOME/.curlrc"
+	if unattended --yes --plex-url "http://127.0.0.1:$rport" --plex-token ci-plex-token --port "$port"; then cat "$out"; fail "a redirecting Plex address was accepted (.curlrc: $curlrc)"; fi
+	[ ! -e "$w/redir.log" ] || { cat "$w/redir.log"; fail "the request with the token followed the redirect (.curlrc: $curlrc)"; }
+	grep -q 'sent the request on to another address' "$out" || { cat "$out"; fail "the redirect wasn't explained (.curlrc: $curlrc)"; }
+done
 kill "$redir"; redir=""
 
 echo "== --browser --no-service: not asked, and says how to start Arr right after the page"
