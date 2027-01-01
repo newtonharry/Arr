@@ -395,6 +395,55 @@ async fn a_title_stopped_during_its_search_is_not_downloaded_or_asked_for_again(
     }
 }
 
+/// The same for a season whose episodes are not listed here.
+#[tokio::test]
+async fn an_unlisted_season_stopped_during_its_search_is_not_downloaded_or_asked_for_again() {
+    for found in [true, false] {
+        let e = patient().await;
+        if found {
+            two_episodes(&e);
+        }
+        let season = "season:tvdb:999005:2";
+        e.add(season).await;
+        e.state
+            .store
+            .blocking(|c| {
+                c.execute(
+                    "DELETE FROM episodes WHERE season = 2 AND series_id = 'series:tvdb:999005'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        e.state.reload_index().await.unwrap();
+        let gate = hold_query(&e, "Parity Partial S02");
+        let plan = json!({ "media_id": season, "execute": true });
+        let run = tokio::spawn(e.post("/api/v1/plans").json(&plan).send());
+        wait_for("the search", || searched(&e, "Parity Partial S02")).await;
+        let (s, v) = post(&e, "/api/v1/stop", json!({ "media_id": season })).await;
+        assert_eq!(s, 200, "{v}");
+        gate.notify_one();
+        let r = run.await.unwrap().unwrap();
+        assert_eq!(r.status().as_u16(), 201);
+        let v: Value = r.json().await.unwrap();
+        let refused = &v["plan"]["execution"]["refused"];
+        let codes: Vec<&str> = refused
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["code"].as_str().unwrap())
+            .collect();
+        let want: &[&str] = if found {
+            &["not_adopted", "not_adopted"]
+        } else {
+            &[]
+        };
+        assert_eq!(codes, want, "{v}");
+        assert_eq!(queued(&e).await, 0);
+        assert_eq!(active_requests(&e).await, Vec::<String>::new(), "{found}");
+    }
+}
+
 // ------------------------------------------------------------------ executing a stored plan
 
 #[tokio::test]

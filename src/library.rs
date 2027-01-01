@@ -743,14 +743,24 @@ pub fn not_adopted_now(
     let mut stmt = c.prepare(
         "SELECT monitored FROM episodes WHERE series_id = ?1 AND season = ?2 AND number = ?3",
     )?;
+    let mut unlisted = c.prepare(
+        "SELECT monitored FROM seasons WHERE series_id = ?1 AND season = ?2
+         AND NOT EXISTS (SELECT 1 FROM episodes WHERE series_id = ?1 AND season = ?2)",
+    )?;
     for t in covers {
         match *t {
             // As in the index check: a listed episode must be monitored; one the stored list
-            // does not know yet is covered by its monitored series.
+            // does not know yet is covered by its monitored series. When none of its season is
+            // listed, a stop of that season shows only on the season itself.
             MediaId::Episode(_, s, e) => {
-                let m: Option<bool> = stmt
+                let mut m: Option<bool> = stmt
                     .query_row(params![key, s, e], |r| r.get(0))
                     .optional()?;
+                if m.is_none() {
+                    m = unlisted
+                        .query_row(params![key, s], |r| r.get(0))
+                        .optional()?;
+                }
                 if m == Some(false) {
                     return Ok(Some(format!("{t} is no longer monitored here")));
                 }
@@ -763,7 +773,7 @@ pub fn not_adopted_now(
 }
 
 /// From the stored rows: whether `target` (a movie, a season or an episode) is still acquired
-/// here. A season is while any of its episodes is, or while none is listed.
+/// here. A season is while any of its episodes is; when none is listed, its own flag decides.
 pub fn still_wanted(c: &Connection, target: MediaId) -> Result<bool> {
     let (title, covers) = match target {
         MediaId::Season(k, _) => (MediaId::Series(k), vec![]),
@@ -777,7 +787,8 @@ pub fn still_wanted(c: &Connection, target: MediaId) -> Result<bool> {
         return Ok(true);
     };
     Ok(c.query_row(
-        "SELECT COUNT(*) = 0 OR SUM(monitored) > 0 FROM episodes WHERE series_id = ?1 AND season = ?2",
+        "SELECT COALESCE(SUM(monitored) > 0, (SELECT monitored FROM seasons WHERE series_id = ?1 AND season = ?2), 1)
+         FROM episodes WHERE series_id = ?1 AND season = ?2",
         params![title.to_string(), season],
         |r| r.get(0),
     )?)
