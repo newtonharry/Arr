@@ -2971,7 +2971,14 @@ pub async fn retry(st: &AppState, id: &str) -> Result<(Grab, &'static str), Acti
     let now = ts(OffsetDateTime::now_utc());
     let action = match (g.state.as_str(), g.cleanup.as_str()) {
         ("import_blocked", _) => {
-            update(st, &g.id, "UPDATE grabs SET state = 'completed', next_attempt_at = ?2, updated_at = ?2 WHERE id = ?1", vec![text(now)]).await?;
+            // (it stays `import_blocked`, so that a torrent in trouble is waited for)
+            update(
+                st,
+                &g.id,
+                "UPDATE grabs SET next_attempt_at = ?2 WHERE id = ?1",
+                vec![text(now)],
+            )
+            .await?;
             "reimport"
         }
         ("queued" | "unconfirmed", _) => {
@@ -3816,11 +3823,12 @@ pub fn counts(c: &Connection) -> Result<BTreeMap<String, i64>> {
     Ok(out)
 }
 
-/// Startup recovery: a grab left `importing` by a crash returns to `completed` (the import
+/// Startup recovery: a grab left `importing` by a crash returns to `completed`, or to
+/// `import_blocked` when it was blocked before (only that leaves a `last_error`; the import
 /// journal is rolled back separately); an `unconfirmed` add is reconciled on the next pass.
 pub fn recover(c: &Connection, now: OffsetDateTime) -> Result<usize> {
     let n = c.execute(
-        "UPDATE grabs SET state = 'completed', lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE state = 'importing'",
+        "UPDATE grabs SET state = CASE WHEN last_error IS NULL THEN 'completed' ELSE 'import_blocked' END, lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE state = 'importing'",
         [ts(now)],
     )?;
     c.execute(

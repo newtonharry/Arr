@@ -1388,6 +1388,39 @@ async fn a_blocked_import_whose_torrent_is_in_trouble_is_not_failed_for_it() {
     assert_eq!(g.state, "imported", "{:?}", g.last_error);
 }
 
+#[tokio::test]
+async fn a_blocked_import_tried_again_or_interrupted_is_not_failed_for_its_torrent() {
+    for how in ["retry", "restart", "lease"] {
+        let mut e = parity(ExecOptions::default(), true).await;
+        let (id, hash, _) = blocked_by_a_file(&e).await;
+        e.set_state(&hash, "error", 1.0);
+        e.tick_at(hours(7)).await;
+        if how == "retry" {
+            let (s, v, text) = e.json(e.post(&format!("/api/v1/queue/{id}/retry"))).await;
+            assert_eq!((s, v["action"].as_str()), (200, Some("reimport")), "{text}");
+        } else {
+            // Stopped part way through an attempt.
+            let gid = id.clone();
+            e.state
+                .store
+                .blocking(move |c| {
+                    Ok(c.execute("UPDATE grabs SET state = 'importing', lease_owner = 'w_gone', lease_until = '2026-01-01T00:00:00Z' WHERE id = ?1", [gid])?)
+                })
+                .unwrap();
+            if how == "restart" {
+                e.restart().await;
+            }
+        }
+        let before = e.grab_row(&id).attempts;
+        e.tick_at(hours(8)).await;
+        assert_eq!(e.grab_row(&id).attempts, before + 1, "{how}: tried");
+        e.tick_at(hours(9)).await;
+        let g = e.grab_row(&id);
+        assert_eq!(g.state, "import_blocked", "{how}: {:?}", g.last_error);
+        assert_eq!(blocklisted(&e).await, 0, "{how}");
+    }
+}
+
 // ------------------------------------------------------------- a library without hard links
 
 /// Makes the library behave, for this grab, like a drive without hard links (exFAT, say).

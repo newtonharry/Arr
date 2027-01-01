@@ -832,12 +832,12 @@ async fn still_ours(st: &AppState, id: &str) -> Result<bool> {
 pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
     let now_s = rfc3339(now);
     // A grab whose import lease ran out is not being imported (imports run one at a time, in
-    // the worker): it goes back to `completed` and is tried again now, not only after a restart.
+    // the worker): it goes back to what it was and is tried again now, not only after a restart.
     let n2 = now_s.clone();
     st.store
         .with(move |c| {
             c.execute(
-                "UPDATE grabs SET state = 'completed', lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE state = 'importing' AND lease_until <= ?1",
+                "UPDATE grabs SET state = CASE WHEN last_error IS NULL THEN 'completed' ELSE 'import_blocked' END, lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE state = 'importing' AND lease_until <= ?1",
                 [n2],
             )?;
             Ok(())
@@ -862,14 +862,14 @@ pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
             Ok(false) => {}
             Err(e) => {
                 // An error part way (the database refusing a write) leaves the grab
-                // `importing`: it goes back to `completed`, tried again after a while.
+                // `importing`: it goes back to what it was, tried again after a while.
                 let (id, owner) = (g.id.clone(), st.worker.instance.clone());
                 let (n, retry) = (rfc3339(now), rfc3339(now + Duration::from_secs(300)));
                 let _ = st
                     .store
                     .with(move |c| {
                         c.execute(
-                            "UPDATE grabs SET state = 'completed', lease_owner = NULL, lease_until = NULL, next_attempt_at = ?3, updated_at = ?4 WHERE id = ?1 AND state = 'importing' AND lease_owner = ?2",
+                            "UPDATE grabs SET state = CASE WHEN last_error IS NULL THEN 'completed' ELSE 'import_blocked' END, lease_owner = NULL, lease_until = NULL, next_attempt_at = ?3, updated_at = ?4 WHERE id = ?1 AND state = 'importing' AND lease_owner = ?2",
                             params![id, owner, retry, n],
                         )?;
                         Ok(())
