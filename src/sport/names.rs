@@ -90,6 +90,15 @@ pub fn team_keys(rows: &[TeamRow], ev: &EventRow) -> Vec<TeamKey> {
     out
 }
 
+/// The code of a team ("LIV"), folded, as the league's list has it.
+pub fn code_of(teams: &[TeamRow], id: &str) -> Option<String> {
+    teams
+        .iter()
+        .find(|t| t.id == id)
+        .and_then(|t| t.abbreviation.as_deref())
+        .map(title::fold_chars)
+}
+
 fn contiguous(hay: &[String], needle: &[String]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }

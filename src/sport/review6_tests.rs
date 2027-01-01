@@ -2162,3 +2162,63 @@ fn another_fighter_of_the_same_surname_is_not_this_one() {
         assert!(sure(&v), "{who}: {v:?}");
     }
 }
+
+#[test]
+fn livs_code_on_liverpools_own_game_is_not_golf() {
+    let judge_game = |home: &str, away: &str, title: &str| {
+        let mut ev = stored(
+            "event:premier-league:7004",
+            &format!("{home} v {away}"),
+            "2026-11-07T15:00:00Z",
+        );
+        (ev.home_id, ev.home_name) = (Some("1".into()), Some(home.into()));
+        (ev.away_id, ev.away_name) = (Some("2".into()), Some(away.into()));
+        ev.season = None;
+        ev.round = None;
+        let coded = |id: &str, name: &str| TeamRow {
+            abbreviation: Some(name[..3].to_uppercase()),
+            ..team("premier-league", id, name)
+        };
+        let teams = vec![coded("1", home), coded("2", away)];
+        let cx = Context::new(
+            catalog::find("premier-league").unwrap(),
+            &ev,
+            &teams,
+            &[],
+            false,
+            true,
+            known_spans(true),
+            true,
+        );
+        judge(
+            &release::parse(title, Some(at("2026-11-07T20:00:00Z"))),
+            &ev,
+            &cx,
+        )
+    };
+    let v = judge_game(
+        "Liverpool",
+        "Chelsea",
+        "EPL 2026 11 07 Liverpool vs Chelsea 1080p WEB-DL H264-DARKSPORT [EN, DAZN LIV]",
+    );
+    assert!(sure(&v), "{v:?}");
+    for (home, away, title) in [
+        (
+            "Everton",
+            "Chelsea",
+            "EPL 2026 11 07 Everton vs Chelsea 1080p WEB-DL H264-DARKSPORT [EN, DAZN LIV]",
+        ),
+        (
+            "Liverpool",
+            "Chelsea",
+            "EPL 2026 11 07 Liverpool vs Chelsea 1080p WEB-DL H264-DARKSPORT [LIV Golf]",
+        ),
+    ] {
+        let v = judge_game(home, away, title);
+        assert_eq!(
+            v.refusal(),
+            Some(RefusalCode::AmbiguousLeague),
+            "{title}: {v:?}"
+        );
+    }
+}

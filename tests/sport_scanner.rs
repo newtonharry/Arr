@@ -1038,3 +1038,53 @@ fn a_side_ends_at_the_next_separator() {
     assert!(check(&ajax, &k, "P.S.V. vs Ajax", Part::Whole).is_some());
     assert!(check(&ajax, &k, "Stuttgart vs Ajax", Part::Whole).is_none());
 }
+
+#[test]
+fn liv_is_liverpool_only_beside_the_other_team_of_its_game() {
+    let coded = |id: &str, name: &str, code: &str| TeamRow {
+        abbreviation: Some(code.into()),
+        ..team(id, name)
+    };
+    let teams = vec![
+        coded("1", "Chelsea", "CHE"),
+        coded("2", "Everton", "EVE"),
+        coded("3", "Liverpool", "LIV"),
+        coded("4", "Arsenal", "ARS"),
+    ];
+    let of = |home: (&str, &str), away: (&str, &str)| {
+        let (mut e, _) = game();
+        e.name = format!("{} v {}", home.1, away.1);
+        (e.home_id, e.home_name) = (Some(home.0.into()), Some(home.1.into()));
+        (e.away_id, e.away_name) = (Some(away.0.into()), Some(away.1.into()));
+        e
+    };
+    let k = Known {
+        teams,
+        others: vec![],
+    };
+    let liv = of(("3", "Liverpool"), ("1", "Chelsea"));
+    let other = of(("1", "Chelsea"), ("2", "Everton"));
+    for (name, contradicts) in [
+        ("EPL.2026.11.07.LIV.vs.CHE.1080p", false),
+        ("CHE.v.LIV.1080p", false),
+        ("Liverpool.vs.Chelsea.1080p.DAZN.LIV", false),
+        // golf, another opponent, or nothing to go by
+        ("LIV.Golf.Adelaide.Round.1", true),
+        ("LIV.Golf.2026.Chelsea", true),
+        ("LIV.Adelaide.Round.1", true),
+        ("LIV.vs.EVE.1080p", true),
+        ("LIV.vs.Arsenal.1080p", true),
+        ("LIV.1080p", true),
+    ] {
+        assert_eq!(
+            check(&liv, &k, name, Part::Whole).is_some(),
+            contradicts,
+            "{name}: {:?}",
+            check(&liv, &k, name, Part::Whole)
+        );
+    }
+    // A game Liverpool is not in.
+    for name in ["LIV.vs.CHE.1080p", "Chelsea.vs.Everton.LIV"] {
+        assert!(check(&other, &k, name, Part::Whole).is_some(), "{name}");
+    }
+}

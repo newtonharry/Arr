@@ -49,9 +49,9 @@
 //!   parser has (`Press Conference`, `Weigh In`, `Post Fight`, ...) over adjacent words across
 //!   any separator, non-event words, and season-and-episode patterns (`S01E02`, `S01.E02`,
 //!   `S01 E02`, `1x02`, `Episode 2`, `Ep 2`).
-//! - **Other competitions** (catalogue aliases that are not part of the event's own name), other
-//!   sports' labels (soccer, basketball, golf, mma), and, for golf, a known major that is not the
-//!   event's own.
+//! - **Other competitions** (catalogue aliases that are not part of the event's own name, nor the
+//!   code of one of its teams beside the other team: see `own_teams_code`), other sports' labels
+//!   (soccer, basketball, golf, mma), and, for golf, a known major that is not the event's own.
 //!
 //! Component boundaries are hard: a date, a season or a pair never runs from one path component
 //! into the next. Every folder of every entry is judged (a folder holding only text files too);
@@ -734,6 +734,27 @@ fn pairs_of(w: &[&str]) -> Vec<(Vec<String>, Vec<String>)> {
     out
 }
 
+/// Whether `word`, a competition's name ("LIV"), is the stored code of one of the event's own two
+/// teams here: the name has the other team too, by its code or in full. ("LIV.vs.CHE" is
+/// Liverpool and Chelsea. "LIV.Adelaide" and "LIV.vs.EVE" are not that game, whatever they are.)
+fn own_teams_code(word: &str, words: &[String], ev: &EventRow, known: &Known) -> bool {
+    let (Some(home), Some(away)) = (&ev.home_id, &ev.away_id) else {
+        return false;
+    };
+    let code = |id: &String| names::code_of(&known.teams, id);
+    let other = match (code(home), code(away)) {
+        (Some(c), _) if c == word => away,
+        (_, Some(c)) if c == word => home,
+        _ => return false,
+    };
+    code(other).is_some_and(|c| words.contains(&c))
+        || names::team_keys(&known.teams, ev)
+            .iter()
+            .filter(|k| &k.id == other)
+            .flat_map(|k| &k.variants)
+            .any(|v| words.windows(v.len()).any(|x| x == v.as_slice()))
+}
+
 /// What one name inside a payload claims about this event, compared with the stored event and the
 /// part picked (see the module's list). `None`: nothing in it contradicts.
 pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) -> Option<Reason> {
@@ -869,7 +890,9 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
             }) {
                 continue;
             }
-            if w.windows(seq.len()).any(|x| x == seq.as_slice()) {
+            if w.windows(seq.len()).any(|x| x == seq.as_slice())
+                && !(seq.len() == 1 && own_teams_code(&seq[0], &words, ev, known))
+            {
                 return says(Claim::AnotherCompetition);
             }
         }

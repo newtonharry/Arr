@@ -467,14 +467,24 @@ fn judge_one(r: &SportRelease, ev: &EventRow, cx: &Context) -> Verdict {
                     alone || left + right > 0
                 })
         };
+        // "LIV" beside the event's own competition is Liverpool's code when Liverpool plays.
+        let own_named = r.leagues.iter().any(|l| l.slug == cx.league.slug);
+        let own_code = |h: &release::LeagueHit| {
+            own_named
+                && h.words.len() == 1
+                && [&ev.home_id, &ev.away_id]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| names::code_of(cx.teams, id).as_ref() == h.words.first())
+        };
         r.leagues
             .iter()
             .copied()
             .filter(|l| {
                 l.slug == cx.league.slug
-                    || r.league_hits
-                        .iter()
-                        .any(|h| h.slug == l.slug && !inside(h, occurrences(l.slug) == 1))
+                    || r.league_hits.iter().any(|h| {
+                        h.slug == l.slug && !own_code(h) && !inside(h, occurrences(l.slug) == 1)
+                    })
             })
             .collect()
     } else {
@@ -607,9 +617,7 @@ fn cap_feeds(v: Verdict, r: &SportRelease, ev: &EventRow, cx: &Context) -> Verdi
     let own: Vec<String> = [&ev.home_id, &ev.away_id]
         .into_iter()
         .flatten()
-        .filter_map(|id| cx.teams.iter().find(|t| &t.id == id))
-        .filter_map(|t| t.abbreviation.as_deref())
-        .map(crate::title::fold_chars)
+        .filter_map(|id| names::code_of(cx.teams, id))
         .collect();
     if codes.iter().any(|c| !own.iter().any(|o| o == c)) {
         m.unverified = true;

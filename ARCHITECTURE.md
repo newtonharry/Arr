@@ -642,7 +642,8 @@ A person picks a copy by hand; nothing is ever picked automatically.
   - *Markers*: the shoulder words and the multi-word shoulder sequences of the release parser
     (`Press Conference`, `Weigh In`, `Post Fight`, ...), non-event words, and season-and-episode
     patterns (`S01E02`, `S01.E02`, `S01 E02`, `1x02`, `Episode 2`, `Ep 2`).
-  - *Other competitions* (catalogue aliases not part of the event's own name), other sports'
+  - *Other competitions* (catalogue aliases not part of the event's own name; "LIV" is Liverpool
+    when it is the code of one of the event's teams and the other team is named too), other sports'
     labels, and for golf a known major that is not the event's own.
   Component boundaries are hard (no date, season or pair runs across one); every folder of every
   entry is judged, the base name only of a video. Videos are counted over every extension the code
