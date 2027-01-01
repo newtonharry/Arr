@@ -285,6 +285,17 @@ fn the_publish_time_is_checked_whatever_the_title_says() {
     let _ = published_for(None, &nba);
 }
 
+#[test]
+fn a_golf_copy_with_no_round_in_its_title_answers_for_no_round() {
+    let golf = event("event:lpga-tour:80");
+    for (part, want) in [("", false), ("Full HD ", false), ("Round 3 ", true)] {
+        let title = format!("LPGA DOW Invitational 2023 {part}1080p WEB-DL-NX");
+        let v = judge_with(&title, Some("2023-07-22T01:00:00Z"), &golf, false);
+        let m = v.matched().unwrap_or_else(|| panic!("{title}: {v:?}"));
+        assert_eq!(m.part_established, want, "{title}: {m:?}");
+    }
+}
+
 // ----------------------------------------------------------------------------------------- C15
 
 #[test]

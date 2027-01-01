@@ -743,8 +743,8 @@ fn clean_side(side: &[String], left_side: bool) -> Vec<String> {
 /// The two sides of every pair separator in the words: up to five words each way, stopping at a
 /// technical word, a number or the next separator (cleaned by `clean_side`). A `v` or an `x`
 /// right after another separator is an initial ("Jones vs V. Pereira"); so is one before the
-/// names of a card with another separator, unless the word before it is a fighter (`fighter`;
-/// `None` for a game).
+/// names of a card with another separator, unless the word before it ends a fighter's name
+/// (`fighter`; `None` for a game).
 fn pairs_of(w: &[&str], fighter: Option<&dyn Fn(&str) -> bool>) -> Vec<(Vec<String>, Vec<String>)> {
     let written = |x: &str| matches!(x, "vs" | "versus" | "v" | "x");
     let several = w.iter().filter(|x| written(x)).count() > 1;
@@ -872,9 +872,21 @@ fn same_surname_only(side: &[String], event: &str) -> bool {
     };
     let head = names::tokens(head);
     let from = side[..end].iter().take_while(|w| head.contains(w)).count();
+    let said = &side[from..=end];
+    // (a given name cut short or in full is the same one: "Alex" and "Alexander")
+    let short_form = |f: &[String]| {
+        let (Some(a), Some(b)) = (said.first(), f.first()) else {
+            return false;
+        };
+        said.len() > 1
+            && f.len() > 1
+            && said[1..] == f[1..]
+            && a.len().min(b.len()) >= 3
+            && (a.starts_with(b.as_str()) || b.starts_with(a.as_str()))
+    };
     !same
         .iter()
-        .any(|f| names::same_fighter(&side[from..=end], f))
+        .any(|f| names::same_fighter(said, f) || short_form(f))
 }
 
 /// What one name inside a payload claims about this event, compared with the stored event and the
@@ -1085,12 +1097,23 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
     let stored_fighter = |x: &str| {
         this_words.iter().any(|t| t == x) || known.others.iter().flatten().any(|o| o == x)
     };
+    // (the only separator the name itself writes is one behind any name: the other is a hyphen,
+    // as in "UFC 334 - Holloway v Lopes")
+    let written = crate::title::tokens(name);
+    let only_one = written
+        .iter()
+        .filter(|x| matches!(x.as_str(), "vs" | "versus" | "v" | "x"))
+        .count()
+        == 1;
+    let ends_a_side = |x: &str| {
+        stored_fighter(x) || only_one && !noise(x) && !x.bytes().all(|b| b.is_ascii_digit())
+    };
     let pairs = pairs_of(
         &w,
         if league.teams {
             None
         } else {
-            Some(&stored_fighter)
+            Some(&ends_a_side)
         },
     );
     if !pairs.is_empty() {

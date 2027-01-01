@@ -630,7 +630,7 @@ A person picks a copy by hand; nothing is ever picked automatically.
     resolving to another team of the
     league contradicts even if the other side is right; a fighter does when the side's last word
     is the surname of a fighter in another stored event within a year and not of this event, or
-    of a fighter of this event behind another given name or initial (`names::same_fighter`); a
+    of a fighter of this event behind another given name or initial (`names::same_fighter`; "Alex" and "Alexander" are one); a
     side that resolves to nobody (given names, initials) is tolerated. No shared words is never a
     contradiction by itself.
   - *Parts* (fight cards): prelims, prelim, preliminary card, preliminaries, early prelims, early
@@ -735,7 +735,7 @@ own title carries, and a wrong file under an event is the failure it exists to a
   other card within a day, or the card's place ("PFL Tampa"), give a `likely`.
 - **A golf tournament** needs its name (all of the title's name words are the event's) and a day
   inside it (the source's end date is early by an evening, so the last day is allowed), and `Day N`
-  must agree with the date.
+  must agree with the date. A title with no round answers a request for no round.
 - **The contract of phases C and D: no recommendation, no assurance.** Six rounds did not make
   a `sure` that automation can trust, and nothing automatic exists yet. The matcher keeps its
   internal `sure` / `likely` and every reason, exactly as below (the automatic phase will need

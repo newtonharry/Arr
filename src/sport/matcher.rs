@@ -941,7 +941,8 @@ fn judge_golf(r: &SportRelease, ev: &EventRow, cx: &Context, start: OffsetDateTi
         reason,
         vec!["league", "tournament", "date"],
         false,
-        true,
+        // (with no round in the title it could be any of them)
+        r.part != PartHint::None,
         false,
     )
 }

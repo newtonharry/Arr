@@ -1304,6 +1304,13 @@ fn a_file_of_another_fighter_of_the_same_surname_is_refused() {
         // other fighters, with a `v` and another separator
         (&short, "Oliveira v Jones - 1080p", true),
         (&short, "Pereira v Lopes - 1080p", true),
+        // one `v`, and a hyphen that only sets the card's number apart
+        (&short, "UFC 334 - Holloway v Lopes 1080p", true),
+        (&short, "UFC 334 - Pereira v Jones 1080p", false),
+        (&alex, "UFC Fight Night - V Pereira vs Jones", true),
+        // a given name cut short, or in full
+        (&alex, "UFC.Alexander.Pereira.vs.Jonathan.Jones", false),
+        (&alex, "UFC.Alexander.Pereira.vs.Roy.Jones", true),
     ] {
         let part = if name.contains("Main") {
             Part::Main
