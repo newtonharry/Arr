@@ -2549,6 +2549,10 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
                 }
             }
             other => {
+                st.store
+                    .with(move |c| library::end_hold(c, other))
+                    .await
+                    .map_err(internal("hold"))?;
                 let a = st.acquire(other, false, true, "automatic", now).await?;
                 v["plan"] = json!(a.plan);
             }
@@ -3346,6 +3350,12 @@ async fn create_plan(
     if execute && let Some(why) = downloads::not_adopted(&st, &[canonical]) {
         return Err(ApiError::conflict(ErrorCode::NotAdopted, why));
     }
+    if execute {
+        st.store
+            .with(move |c| library::end_hold(c, canonical))
+            .await
+            .map_err(internal("hold"))?;
+    }
     let idem = key.map(|k| (k, fingerprint));
     if !canonical_body.replan {
         // Returning the active plan still binds a new key to it (atomically).
@@ -3496,6 +3506,11 @@ async fn cancel_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> A
 async fn execute_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> ApiResult {
     let id = plan_id(p)?;
     let plan = st.execute_plan(&id, "automatic").await?;
+    let target = plan.target;
+    st.store
+        .with(move |c| library::end_hold(c, target))
+        .await
+        .map_err(internal("hold"))?;
     st.track_request(&plan, OffsetDateTime::now_utc())
         .await
         .map_err(internal("request"))?;

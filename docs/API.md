@@ -843,7 +843,10 @@ Queue actions:
   - `torrent_and_data` journals and removes our torrent and its tracked files. It never
     touches library files, and answers `409 seed_criteria_unmet` unless the seed goal is met
     or `ignore_seed_criteria` is set.
-  - Without `research`, the targets wait 24 h before an automatic search.
+  - Without `research`, the targets wait 24 h before an automatic search. That includes a
+    `search` command that is waiting out an outage (it skips them and lists them in
+    `result.held`) and the retries of a request (it waits until the hold is over). Asking for
+    one of them again ends its wait.
 - **`POST /api/v1/queue/{id}/retry`** answers with an `action`:
   - `reimport` for `import_blocked`;
   - `resubmit` for pending submissions;

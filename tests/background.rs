@@ -462,6 +462,171 @@ async fn a_search_that_runs_out_of_time_in_an_outage_keeps_what_it_found() {
     assert_expired_with_its_results(&command_state(&e, &id).await);
 }
 
+const HELD: &str = "episode:tvdb:372264:2:3";
+
+/// Releases a search can find: all of season 2, and its episodes 3 and 4 by themselves.
+fn season_two_releases(e: &Exec) {
+    season_two_pack(e);
+    for n in [3, 4] {
+        let name = format!("Slow.Horses.S02E{n:02}.1080p.WEB-DL.x264-FOUND");
+        let files = vec![(format!("{name}.mkv"), mkv(1))];
+        let (_, r) = e.publish(&name, &name, files, 1.5, false);
+        e.search_results(&format!("Slow Horses S02E{n:02}"), vec![r]);
+    }
+}
+
+/// What the active downloads are for.
+fn downloading(e: &Exec) -> Vec<String> {
+    let ids: Vec<String> = e
+        .state
+        .store
+        .blocking(|c| {
+            Ok(c.prepare("SELECT id FROM grabs WHERE active = 1")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    ids.iter()
+        .flat_map(|id| e.grab_row(id).targets)
+        .map(|t| t.target.to_string())
+        .collect()
+}
+
+/// RSS brings season 2's episode 3. Returns the download.
+async fn episode_from_rss(e: &Exec) -> String {
+    let item = offer(e, "Slow.Horses.S02E03.1080p.WEB-DL.x264-RSS");
+    let r = sync(e, &[item]).await;
+    assert_eq!(r["grabbed"], 1, "{r}");
+    assert_eq!(downloading(e), [HELD]);
+    e.state
+        .store
+        .blocking(|c| Ok(c.query_row("SELECT id FROM grabs WHERE active = 1", [], |r| r.get(0))?))
+        .unwrap()
+}
+
+async fn cancel(e: &Exec, grab: &str, research: bool) {
+    let (s, _, text) = e
+        .json(
+            e.post(&format!("/api/v1/queue/{grab}/cancel"))
+                .json(&json!({ "research": research })),
+        )
+        .await;
+    assert_eq!(s, 200, "{text}");
+}
+
+async fn a_waiting_search_leaves_alone_what_was_cancelled_meanwhile(scope: &str) {
+    let e = start_exec(ExecOptions::default()).await;
+    season_two_releases(&e);
+    set_mode(&e, Mode::Status(503));
+    let t0 = OffsetDateTime::now_utc();
+    let id = command(&e, "search", Some(scope)).await;
+    e.tick_at(t0).await;
+    set_mode(&e, Mode::Normal);
+    let grab = episode_from_rss(&e).await;
+    cancel(&e, &grab, false).await;
+    e.tick_at(after(t0, 2 * MINUTE)).await;
+    let c = command_state(&e, &id).await;
+    assert_eq!(c["state"], "completed", "{scope}: {c}");
+    assert_eq!(c["result"]["held"][0]["target"], HELD, "{scope}: {c}");
+    // The rest of the season is still searched, one episode at a time.
+    let rest: &[&str] = if scope == HELD {
+        &[]
+    } else {
+        &["episode:tvdb:372264:2:4"]
+    };
+    assert_eq!(downloading(&e), rest, "{scope}: {c}");
+}
+
+#[tokio::test]
+async fn a_waiting_episode_search_leaves_it_alone_once_cancelled() {
+    a_waiting_search_leaves_alone_what_was_cancelled_meanwhile(HELD).await;
+}
+
+#[tokio::test]
+async fn a_waiting_season_search_leaves_out_a_cancelled_episode() {
+    a_waiting_search_leaves_alone_what_was_cancelled_meanwhile("season:tvdb:372264:2").await;
+}
+
+#[tokio::test]
+async fn a_waiting_series_search_leaves_out_a_cancelled_episode() {
+    a_waiting_search_leaves_alone_what_was_cancelled_meanwhile("series:tvdb:372264").await;
+}
+
+#[tokio::test]
+async fn asking_again_searches_for_a_cancelled_download_through_an_outage() {
+    for scope in [HELD, "season:tvdb:372264:2"] {
+        let e = start_exec(ExecOptions::default()).await;
+        season_two_releases(&e);
+        let t0 = OffsetDateTime::now_utc();
+        let grab = episode_from_rss(&e).await;
+        cancel(&e, &grab, false).await;
+        set_mode(&e, Mode::Status(503));
+        command(&e, "search", Some(scope)).await;
+        e.tick_at(t0).await;
+        set_mode(&e, Mode::Normal);
+        e.tick_at(after(t0, 2 * MINUTE)).await;
+        assert!(downloading(&e).contains(&HELD.to_string()), "{scope}");
+    }
+}
+
+/// Asks for `scope` now, as a person does.
+async fn plan(e: &Exec, scope: &str) {
+    let (s, _, text) = e
+        .json(
+            e.post("/api/v1/plans")
+                .json(&json!({ "media_id": scope, "execute": true })),
+        )
+        .await;
+    assert_eq!(s, 201, "{text}");
+}
+
+async fn a_request_waits_while_something_of_it_was_cancelled(scope: &str) {
+    let e = start_exec(ExecOptions::default()).await;
+    let t0 = OffsetDateTime::now_utc();
+    plan(&e, scope).await;
+    season_two_releases(&e);
+    let grab = episode_from_rss(&e).await;
+    cancel(&e, &grab, false).await;
+    e.tick_at(after(t0, 62 * MINUTE)).await;
+    assert!(downloading(&e).is_empty(), "{scope}: {:?}", downloading(&e));
+    let r = request(&e).await;
+    assert_eq!(
+        (&r["target"], &r["state"], &r["attempts"]),
+        (&json!(scope), &json!("active"), &json!(1)),
+        "{r}"
+    );
+    let (_, v, _) = e
+        .json(e.get(&format!("/api/v1/wanted?media_id={HELD}")))
+        .await;
+    assert_eq!(r["next_attempt_at"], v["items"][0]["next_search_at"], "{r}");
+    // Once the day is over, the request goes on.
+    e.tick_at(after(instant(&r["next_attempt_at"]), MINUTE))
+        .await;
+    assert!(downloading(&e).contains(&HELD.to_string()), "{scope}");
+}
+
+#[tokio::test]
+async fn an_episode_request_waits_once_its_download_was_cancelled() {
+    a_request_waits_while_something_of_it_was_cancelled(HELD).await;
+}
+
+#[tokio::test]
+async fn a_season_request_waits_once_an_episode_of_it_was_cancelled() {
+    a_request_waits_while_something_of_it_was_cancelled("season:tvdb:372264:2").await;
+}
+
+#[tokio::test]
+async fn a_request_made_after_a_cancel_is_retried_as_usual() {
+    let e = start_exec(ExecOptions::default()).await;
+    let grab = episode_from_rss(&e).await;
+    cancel(&e, &grab, false).await;
+    let t0 = OffsetDateTime::now_utc();
+    plan(&e, HELD).await;
+    season_two_releases(&e);
+    e.tick_at(after(t0, 62 * MINUTE)).await;
+    assert_eq!(downloading(&e), [HELD]);
+}
+
 #[tokio::test]
 async fn a_series_search_repeats_only_what_the_outage_cut_off() {
     let e = start_exec(ExecOptions::default()).await;

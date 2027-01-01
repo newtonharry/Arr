@@ -306,7 +306,8 @@ targets) until it is imported, failed, cancelled or released.
   queued. An incomplete torrent is stopped.
 - **User actions:** pause/resume (our torrent only); cancel (keep by default; remove the
   torrent; or remove torrent and data); retry (re-import, resubmit, re-evaluate cleanup, or
-  search for an alternative). After a cancel, automatic searches of its targets wait 24 h.
+  search for an alternative). After a cancel, automatic searches of its targets wait 24 h,
+  also those already waiting for a retry, unless a person asks for them again.
 
 ## Completed-download import
 

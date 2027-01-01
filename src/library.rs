@@ -1377,6 +1377,55 @@ pub fn record_search(
     Ok(())
 }
 
+/// Every unit an automatic search leaves alone at `now` (see `hold_search`), and until when.
+pub fn holds(c: &Connection, now: OffsetDateTime) -> Result<HashMap<MediaId, String>> {
+    let now = now_s(now);
+    let mut out = HashMap::new();
+    let mut stmt = c.prepare("SELECT id, next_search_at FROM media WHERE next_search_at > ?1")?;
+    for row in stmt.query_map([&now], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
+        let (id, until) = row?;
+        if let Ok(id) = id.parse() {
+            out.insert(id, until);
+        }
+    }
+    let mut stmt = c.prepare(
+        "SELECT series_id, season, number, next_search_at FROM episodes WHERE next_search_at > ?1",
+    )?;
+    for row in stmt.query_map([&now], |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })? {
+        let (series, season, number, until) = row?;
+        if let Ok(series) = series.parse() {
+            out.insert(episode_id(series, season, number), until);
+        }
+    }
+    Ok(out)
+}
+
+/// Ends the holds on a title, a season or an episode: a person asked for it again.
+pub fn end_hold(c: &Connection, scope: MediaId) -> Result<()> {
+    match scope {
+        MediaId::Episode(k, s, e) => c.execute(
+            "UPDATE episodes SET next_search_at = NULL WHERE series_id = ?1 AND season = ?2 AND number = ?3",
+            params![MediaId::Series(k).to_string(), s, e],
+        )?,
+        MediaId::Season(k, s) => c.execute(
+            "UPDATE episodes SET next_search_at = NULL WHERE series_id = ?1 AND season = ?2",
+            params![MediaId::Series(k).to_string(), s],
+        )?,
+        MediaId::Series(_) => c.execute(
+            "UPDATE episodes SET next_search_at = NULL WHERE series_id = ?1",
+            [scope.to_string()],
+        )?,
+        MediaId::Movie { .. } => c.execute(
+            "UPDATE media SET next_search_at = NULL WHERE id = ?1",
+            [scope.to_string()],
+        )?,
+        MediaId::Event(_) => 0,
+    };
+    Ok(())
+}
+
 /// Postpones automatic searches for targets (cancel cooldown) without counting a failure.
 pub fn hold_search(c: &Connection, targets: &[MediaId], until: OffsetDateTime) -> Result<()> {
     let until = now_s(until);

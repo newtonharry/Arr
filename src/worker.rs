@@ -13,7 +13,7 @@
 //! until they succeed or expire.
 
 use crate::api::AppState;
-use crate::catalog::Episode;
+use crate::catalog::{CatalogIndex, Episode};
 use crate::ids::{MediaId, SeriesKey};
 use crate::import::rfc3339;
 use crate::library;
@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -233,7 +233,8 @@ pub fn queue_command(
 }
 
 /// As `queue_command`, for a person who asks: a command that is waiting out an outage is tried
-/// again at the next pass, as if for the first time.
+/// again at the next pass, as if for the first time, and a search also covers what was held
+/// after a cancel.
 pub fn ask_command(
     c: &Connection,
     name: &str,
@@ -241,6 +242,9 @@ pub fn ask_command(
     now: &str,
 ) -> Result<String> {
     let id = queue_command(c, name, media_id, now)?;
+    if let ("search", Some(scope)) = (name, media_id) {
+        library::end_hold(c, scope)?;
+    }
     c.execute(
         "UPDATE commands SET next_attempt_at = NULL, outages = 0 WHERE id = ?1 AND state = 'queued'",
         [&id],
@@ -893,8 +897,16 @@ async fn run_command(st: &AppState, cmd: &Command, now: OffsetDateTime) -> Comma
                     .unwrap_or_default();
                 let earlier = results.len();
                 let mut targets = search_targets(st, id, now);
-                targets.retain(|t| results.iter().all(|r| r["target"] != json!(t)));
-                if targets.is_empty() && results.is_empty() {
+                let new = |t: &MediaId| results.iter().all(|r| r["target"] != json!(t));
+                targets.retain(new);
+                let mut held = vec![];
+                if cmd.outages > 0 {
+                    // A try nobody asked for: what was cancelled while it waited is left alone.
+                    let holds = st.store.with(move |c| library::holds(c, now)).await?;
+                    (targets, held) = without_held(&st.index(), &holds, targets, now);
+                    targets.retain(new);
+                }
+                if targets.is_empty() && results.is_empty() && held.is_empty() {
                     return Ok(CommandOutcome::Done(json!({ "searched": 0, "note": "nothing wanted for this item" })));
                 }
                 let mut put_off = put_off(cmd);
@@ -914,7 +926,11 @@ async fn run_command(st: &AppState, cmd: &Command, now: OffsetDateTime) -> Comma
                         Err(e) => results.push(json!({ "target": t, "error": { "code": e.code, "message": e.message } })),
                     }
                 }
-                CommandOutcome::Done(json!({ "results": results }))
+                let mut done = json!({ "results": results });
+                if !held.is_empty() {
+                    done["held"] = json!(held);
+                }
+                CommandOutcome::Done(done)
             }
             "search_missing" => search_missing(st, cmd, media, now).await?,
             "rss_sync" => CommandOutcome::Done(json!(crate::rss::sync(st, now, true).await?)),
@@ -1031,6 +1047,61 @@ fn search_targets(st: &AppState, id: MediaId, now: OffsetDateTime) -> Vec<MediaI
         // Nothing is searched for a sport event on a schedule in this phase: a person picks.
         MediaId::Event(_) => vec![],
     }
+}
+
+/// What a search of `target` would look for, each by itself: a season's missing episodes, or
+/// the target.
+fn units_of(index: &CatalogIndex, target: MediaId, now: OffsetDateTime) -> Vec<MediaId> {
+    match target {
+        MediaId::Season(k, n) => index
+            .series(k)
+            .into_iter()
+            .flat_map(|s| {
+                s.episodes
+                    .iter()
+                    .flatten()
+                    .filter(|e| {
+                        e.season == n
+                            && e.monitored
+                            && !e.has_file
+                            && !e.queued
+                            && aired(e.air_date_utc.as_deref(), now)
+                    })
+                    .map(|e| library::episode_id(s.id, n, e.number))
+            })
+            .collect(),
+        MediaId::Episode(k, s, n) => vec![
+            index
+                .series(k)
+                .map_or(target, |x| library::episode_id(x.id, s, n)),
+        ],
+        MediaId::Movie { .. } | MediaId::Series(_) | MediaId::Event(_) => vec![target],
+    }
+}
+
+/// `targets` without the units on hold, and those units. A season with one on hold becomes its
+/// other missing episodes, so the held one is not searched with its season.
+fn without_held(
+    index: &CatalogIndex,
+    holds: &HashMap<MediaId, String>,
+    targets: Vec<MediaId>,
+    now: OffsetDateTime,
+) -> (Vec<MediaId>, Vec<Value>) {
+    let (mut free, mut held) = (vec![], vec![]);
+    for t in targets {
+        let units = units_of(index, t, now);
+        if !units.iter().any(|u| holds.contains_key(u)) {
+            free.push(t);
+            continue;
+        }
+        for u in units {
+            match holds.get(&u) {
+                Some(until) => held.push(json!({ "target": u, "until": until })),
+                None => free.push(u),
+            }
+        }
+    }
+    (free, held)
 }
 
 pub(crate) fn aired(date: Option<&str>, now: OffsetDateTime) -> bool {
@@ -1299,6 +1370,23 @@ async fn requests_pass(st: &AppState, now: OffsetDateTime) -> Result<Value> {
         let Ok(target) = t.parse::<MediaId>() else {
             continue;
         };
+        // Nothing of the request is searched while something of it is on hold after a cancel.
+        let holds = st.store.with(move |c| library::holds(c, now)).await?;
+        let units = units_of(&st.index(), target, now);
+        if let Some(until) = units.iter().filter_map(|u| holds.get(u)).max() {
+            done.push(json!({ "target": target, "held_until": until }));
+            let until = until.clone();
+            st.store
+                .with(move |c| {
+                    Ok(c.execute(
+                        "UPDATE requests SET next_attempt_at = ?2 WHERE target = ?1",
+                        params![t, until],
+                    )
+                    .map(|_| ())?)
+                })
+                .await?;
+            continue;
+        }
         match st.acquire(target, false, true, "automatic", now).await {
             Ok(a) => done.push(json!({ "target": target, "state": a.plan.state, "grabs": a.plan.execution.grabs.len() })),
             Err(e) if is_outage(&e) => {
