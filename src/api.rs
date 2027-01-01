@@ -4047,7 +4047,9 @@ async fn setup_apply(State(st): St, body: Bytes) -> ApiResult {
         .map_err(internal("active grabs"))?;
     let conflicts = crate::setup::replace_conflicts(
         active.as_deref().map(|l| l.origin),
+        active.as_deref().map(|l| &l.settings),
         &prepared.normalized.settings,
+        &st.cfg,
         &st.index(),
         &grabs,
     );
