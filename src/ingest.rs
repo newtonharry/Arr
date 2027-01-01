@@ -59,6 +59,9 @@ const EXCLUDED_DIRS: &[&str] = &[
     "extrafanart",
     "plex versions",
 ];
+/// A movie's other videos smaller than one part in this many of the largest are clips (a release
+/// group's intro), not a second film or a part of one.
+const MOVIE_CLIP_RATIO: u64 = 100;
 const LEASE: Duration = Duration::from_secs(30 * 60);
 
 pub fn root_for(lib: &LibraryConfig, media: MediaKind) -> Option<&Path> {
@@ -508,6 +511,19 @@ pub fn select(
             continue;
         }
         videos.push((f, rel));
+    }
+    if matches!(g.media_id, MediaId::Movie { .. }) {
+        let largest = videos.iter().map(|(f, _)| f.size).max().unwrap_or(0);
+        videos.retain(|(f, rel)| {
+            let keep = f.size >= largest / MOVIE_CLIP_RATIO;
+            if !keep {
+                skipped.push(Skipped {
+                    file: rel.clone(),
+                    reason: "a short clip beside the movie".into(),
+                });
+            }
+            keep
+        });
     }
     let mut planned: Vec<Planned> = vec![];
     let targets: Vec<MediaId> = g.targets.iter().map(|t| t.target).collect();
@@ -3029,5 +3045,24 @@ mod tests {
             true,
         );
         assert!(s.blocker.is_some());
+        // A release group's intro clip beside the movie is skipped.
+        let sized = |name: &str, size| FileEntry {
+            size,
+            ..entry(name)
+        };
+        let s = select(
+            &g,
+            &[
+                sized("a/GROUP.mkv", 2_887_110),
+                sized("a/matrix.mkv", 5_603_247_736),
+            ],
+            Path::new("/dl"),
+            &item,
+            true,
+        );
+        assert!(s.blocker.is_none());
+        assert_eq!(s.planned.len(), 1);
+        assert_eq!(s.planned[0].rel, "a/matrix.mkv");
+        assert_eq!(s.skipped[0].file, "a/GROUP.mkv");
     }
 }
