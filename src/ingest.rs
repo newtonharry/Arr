@@ -20,7 +20,7 @@ use crate::ids::MediaId;
 use crate::import::rfc3339;
 use crate::library;
 use crate::paths;
-use crate::probe::{self, Probe};
+use crate::probe::{self, Probe, ProbeError};
 use crate::quality::Quality;
 use crate::release::{self, Numbering, Revision};
 use crate::settings::{MediaKind, MediaManagement};
@@ -1534,7 +1534,14 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
                 probes.push(pr);
                 ok_planned.push(p);
             }
-            Err(e) => media_failures.push(format!("{}: {e}", p.rel)),
+            // ffprobe itself in trouble says nothing about the download: never blocklist for it.
+            Err(ProbeError::Tool(e)) => {
+                return Ok(Outcome::Blocked(format!(
+                    "{}: the file could not be checked: {e}",
+                    p.rel
+                )));
+            }
+            Err(ProbeError::Media(e)) => media_failures.push(format!("{}: {e}", p.rel)),
         }
     }
     if ok_planned.is_empty() {
@@ -1815,7 +1822,11 @@ async fn import_event(
     }
     let pr = match probe::run(&lib.ffprobe, &canonical, lib.probe_timeout).await {
         Ok(pr) => pr,
-        Err(err) => {
+        Err(ProbeError::Tool(err)) => {
+            tracing::warn!(grab = %g.id, "sport download could not be checked: {err}");
+            return Ok(Outcome::Blocked(R::ProbeFailed.encode()));
+        }
+        Err(ProbeError::Media(err)) => {
             tracing::warn!(grab = %g.id, "sport download failed the media probe: {err}");
             return Ok(Outcome::Failed("invalid_media", R::NotPlayable.encode()));
         }

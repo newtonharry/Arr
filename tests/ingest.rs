@@ -1676,3 +1676,51 @@ async fn an_original_that_could_not_be_put_back_is_put_back_by_the_next_attempt(
     assert_ne!(std::fs::read(&new).unwrap(), original);
     no_leftovers(&e.tv);
 }
+
+// ------------------------------------------------------------- ffprobe itself in trouble
+
+#[cfg(unix)] // a shell-script ffprobe
+#[tokio::test]
+async fn an_ffprobe_that_does_not_work_never_blames_the_release() {
+    let (_tmp, script) = scripted_ffprobe("");
+    let e = start_exec(ExecOptions {
+        library_extra: format!("ffprobe = '{}'\n", script.display()),
+        ..Default::default()
+    })
+    .await;
+    let (id, hash) = grab_movie(&e).await;
+    e.complete(&hash);
+    let mut at = 0;
+    for (what, broken) in [
+        ("gone", None),
+        ("killed", Some("kill -9 $$")),
+        (
+            "a library is missing",
+            Some("echo 'ffprobe: error while loading shared libraries: x.so' >&2; exit 127"),
+        ),
+        (
+            "the drive failed",
+            Some("echo 'file:/x.mkv: Input/output error' >&2; exit 1"),
+        ),
+        ("no answer", Some("exit 0")),
+    ] {
+        match broken {
+            None => std::fs::remove_file(&script).unwrap(),
+            Some(s) => write_ffprobe(&script, s),
+        }
+        e.tick_at(hours(at)).await;
+        at += 7;
+        let g = e.grab_row(&id);
+        assert_eq!(
+            g.state, "import_blocked",
+            "{what}: {:?} {:?}",
+            g.failure, g.last_error
+        );
+        assert!(g.last_error.unwrap().contains("ffprobe"), "{what}");
+        assert_eq!(blocklisted(&e).await, 0, "{what}");
+    }
+    write_ffprobe(&script, "");
+    e.tick_at(hours(at)).await;
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+}

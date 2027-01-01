@@ -45,6 +45,32 @@ impl Probe {
     }
 }
 
+/// Why there is no answer about a file.
+#[derive(Debug)]
+pub enum ProbeError {
+    /// ffprobe looked at the file, and it is not usable media.
+    Media(String),
+    /// ffprobe could not do its work (missing, stopped, out of time, the drive failing): this
+    /// says nothing about the file, and a later try may succeed.
+    Tool(String),
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProbeError::Media(why) | ProbeError::Tool(why) => f.write_str(why),
+        }
+    }
+}
+
+/// What ffprobe says of a file it could not get at, rather than of what is in it.
+const NOT_THE_MEDIA: &[&str] = &[
+    "Input/output error",
+    "No such file or directory",
+    "Permission denied",
+    "Resource temporarily unavailable",
+];
+
 /// Preflight for the media-validation dependency: runs `ffprobe -version` (bounded, empty
 /// environment). Media validation is never skipped, so a missing or broken ffprobe is an
 /// error that says how to fix it; nothing is downloaded.
@@ -117,7 +143,8 @@ pub fn validate(file: &Path, roots: &[&Path]) -> Result<PathBuf, String> {
 }
 
 /// Runs ffprobe on an already validated canonical path.
-pub async fn run(ffprobe: &Path, file: &Path, timeout: Duration) -> Result<Probe, String> {
+pub async fn run(ffprobe: &Path, file: &Path, timeout: Duration) -> Result<Probe, ProbeError> {
+    use ProbeError::{Media, Tool};
     let mut cmd = tokio::process::Command::new(ffprobe);
     cmd.args([
         "-v",
@@ -177,11 +204,13 @@ pub async fn run(ffprobe: &Path, file: &Path, timeout: Duration) -> Result<Probe
     cmd.creation_flags(job::CREATE_NO_WINDOW | job::CREATE_SUSPENDED);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("cannot start ffprobe: {}", e.kind()))?;
+        .map_err(|e| Tool(format!("cannot start ffprobe: {}", e.kind())))?;
     #[cfg(windows)]
     let _job = {
-        let job = job::confine(&child, cpu).map_err(|e| format!("cannot limit ffprobe: {e}"))?;
-        job::resume(child.id().unwrap_or(0)).map_err(|e| format!("cannot start ffprobe: {e}"))?;
+        let job =
+            job::confine(&child, cpu).map_err(|e| Tool(format!("cannot limit ffprobe: {e}")))?;
+        job::resume(child.id().unwrap_or(0))
+            .map_err(|e| Tool(format!("cannot start ffprobe: {e}")))?;
         job
     };
     let stdout = child.stdout.take().expect("piped");
@@ -191,27 +220,48 @@ pub async fn run(ffprobe: &Path, file: &Path, timeout: Duration) -> Result<Probe
             read_first(stdout, MAX_STDOUT),
             read_first(stderr, MAX_STDERR)
         )
-        .map_err(|e| format!("cannot read ffprobe output: {}", e.kind()))?;
+        .map_err(|e| Tool(format!("cannot read ffprobe output: {}", e.kind())))?;
         let status = child
             .wait()
             .await
-            .map_err(|e| format!("ffprobe failed: {}", e.kind()))?;
-        Ok::<_, String>((status, out, err))
+            .map_err(|e| Tool(format!("ffprobe failed: {}", e.kind())))?;
+        Ok::<_, ProbeError>((status, out, err))
     };
     let (status, out, err) = match tokio::time::timeout(timeout, work).await {
         Ok(r) => r?,
-        Err(_) => return Err(format!("ffprobe exceeded {} s", timeout.as_secs())),
+        Err(_) => {
+            return Err(Tool(format!(
+                "ffprobe exceeded {} s ([library] probe_timeout_secs)",
+                timeout.as_secs()
+            )));
+        }
     };
+    // ffprobe itself answers 0 or 1. Anything else is a signal, or a program that never got
+    // going (a missing library, say).
+    if !matches!(status.code(), Some(0 | 1)) {
+        return Err(Tool(format!("ffprobe did not finish ({status})")));
+    }
+    let text = String::from_utf8_lossy(&err);
+    if let Some(why) = NOT_THE_MEDIA
+        .iter()
+        .find(|w| text.lines().any(|l| l.trim_end().ends_with(**w)))
+    {
+        return Err(Tool(format!("ffprobe could not read the file ({why})")));
+    }
     if !status.success() {
-        return Err(format!(
+        return Err(Media(format!(
             "unreadable media ({})",
             first_line(&err).as_deref().unwrap_or("ffprobe failed")
-        ));
+        )));
     }
     if let Some(line) = first_line(&err) {
-        return Err(format!("media errors while reading packets ({line})"));
+        return Err(Media(format!(
+            "media errors while reading packets ({line})"
+        )));
     }
-    parse(&out)
+    let answer = serde_json::from_slice(&out)
+        .map_err(|_| Tool("ffprobe gave no usable answer".to_string()))?;
+    parse(&answer).map_err(Media)
 }
 
 /// The first `max` bytes of `from`, read to its end: a program whose output is no longer read
@@ -357,9 +407,7 @@ fn first_line(err: &[u8]) -> Option<String> {
     Some(r.chars().take(160).collect())
 }
 
-fn parse(out: &[u8]) -> Result<Probe, String> {
-    let v: serde_json::Value =
-        serde_json::from_slice(out).map_err(|_| "ffprobe output is not JSON".to_string())?;
+fn parse(v: &serde_json::Value) -> Result<Probe, String> {
     let stream = v["streams"]
         .as_array()
         .and_then(|s| s.first())
@@ -426,6 +474,7 @@ mod tests {
 
     #[test]
     fn parses_and_rejects() {
+        let parse = |out: &[u8]| parse(&serde_json::from_slice(out).unwrap());
         let ok = br#"{"streams":[{"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"nb_read_packets":"1440"}],"format":{"format_name":"matroska,webm","duration":"60.0"}}"#;
         let p = parse(ok).unwrap();
         assert_eq!((p.width, p.height, p.packets), (1920, 1080, 1440));
