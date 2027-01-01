@@ -627,6 +627,44 @@ async fn a_request_made_after_a_cancel_is_retried_as_usual() {
     assert_eq!(downloading(&e), [HELD]);
 }
 
+/// Both ways to ask for another release search the season here: a download from RSS is for its
+/// season, and more of the season is missing.
+async fn looking_for_another_release_runs_a_waiting_search_at_once(retry: bool) {
+    let e = start_exec(ExecOptions::default()).await;
+    set_mode(&e, Mode::Status(503));
+    let t0 = OffsetDateTime::now_utc();
+    let id = command(&e, "search", Some("season:tvdb:372264:2")).await;
+    for m in [0, 1, 3] {
+        e.tick_at(after(t0, m * MINUTE)).await;
+    }
+    set_mode(&e, Mode::Normal);
+    let grab = episode_from_rss(&e).await;
+    if retry {
+        e.state
+            .store
+            .blocking(|c| Ok(c.execute("UPDATE grabs SET state = 'failed', active = 0", [])?))
+            .unwrap();
+        e.state.reload_index().await.unwrap();
+        let (s, v, text) = e.json(e.post(&format!("/api/v1/queue/{grab}/retry"))).await;
+        assert_eq!((s, &v["action"]), (200, &json!("search")), "{text}");
+    } else {
+        cancel(&e, &grab, true).await;
+    }
+    e.tick_at(after(t0, 4 * MINUTE)).await;
+    let c = command_state(&e, &id).await;
+    assert_eq!(c["state"], "completed", "{c}");
+}
+
+#[tokio::test]
+async fn cancelling_to_find_another_release_runs_a_waiting_search_at_once() {
+    looking_for_another_release_runs_a_waiting_search_at_once(false).await;
+}
+
+#[tokio::test]
+async fn retrying_a_failed_download_runs_a_waiting_search_at_once() {
+    looking_for_another_release_runs_a_waiting_search_at_once(true).await;
+}
+
 #[tokio::test]
 async fn a_series_search_repeats_only_what_the_outage_cut_off() {
     let e = start_exec(ExecOptions::default()).await;

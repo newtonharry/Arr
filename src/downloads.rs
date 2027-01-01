@@ -2947,7 +2947,7 @@ pub async fn cancel_locked(st: &AppState, id: &str, o: CancelOptions) -> Result<
             }
             if was_active {
                 if research {
-                    crate::worker::queue_command(&tx, "search", Some(target), &now_s)?;
+                    crate::worker::ask_command(&tx, "search", Some(target), &now_s)?;
                 } else {
                     library::hold_search(&tx, &targets, now + CANCEL_COOLDOWN)?;
                 }
@@ -2992,7 +2992,7 @@ pub async fn retry(st: &AppState, id: &str) -> Result<(Grab, &'static str), Acti
             let now2 = now.clone();
             st.store
                 .with(move |c| {
-                    crate::worker::queue_command(c, "search", Some(target), &now2)?;
+                    crate::worker::ask_command(c, "search", Some(target), &now2)?;
                     Ok(())
                 })
                 .await?;
