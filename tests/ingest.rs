@@ -1847,6 +1847,71 @@ async fn a_newer_file_put_in_place_of_the_original_during_the_import_is_kept() {
     no_leftovers(&e.tv);
 }
 
+#[cfg(unix)] // a shell-script ffprobe
+#[tokio::test]
+async fn a_newer_file_put_in_place_of_the_original_during_the_scan_is_kept() {
+    let (tmp, script) = scripted_ffprobe("");
+    let e = parity(
+        ExecOptions {
+            tv_extra: "revision_upgrades = true\n".into(),
+            library_extra: format!("ffprobe = '{}'\n", script.display()),
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let old = place_old_file(&e);
+    let (id, hash, _) = grab_proper(&e).await;
+    // The scan before the import has the owned file to probe, and it is replaced meanwhile.
+    e.state
+        .store
+        .blocking(|c| Ok(c.execute("UPDATE files SET probe = NULL", [])?))
+        .unwrap();
+    let better = tmp.path().join("better.mkv");
+    std::fs::write(&better, mkv(4)).unwrap();
+    write_ffprobe(
+        &script,
+        &format!(
+            "case \"$*\" in *{OLD}*) [ ! -f '{0}' ] || mv '{0}' '{1}';; esac",
+            better.display(),
+            old.display()
+        ),
+    );
+    e.complete(&hash);
+    e.tick().await;
+    assert!(!better.exists(), "swapped during the scan");
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "import_blocked", "{:?}", g.last_error);
+    assert!(g.last_error.unwrap().contains("changed"));
+    assert_eq!(std::fs::read(&old).unwrap(), mkv(4));
+    no_leftovers(&e.tv);
+}
+
+#[tokio::test]
+async fn an_owned_file_with_no_recorded_time_is_still_upgraded() {
+    let e = parity(revisions(), true).await;
+    let old = place_old_file(&e);
+    // A name the scan does not attribute, so it never fills in the time.
+    let odd = old.with_file_name("old copy.mkv");
+    std::fs::rename(&old, &odd).unwrap();
+    e.state
+        .store
+        .blocking(|c| {
+            Ok(c.execute(
+                "UPDATE files SET path = 'Parity Show/Season 1/old copy.mkv', mtime = NULL WHERE path LIKE 'Parity Show/%'",
+                [],
+            )?)
+        })
+        .unwrap();
+    let (id, hash, proper) = grab_proper(&e).await;
+    e.complete(&hash);
+    e.tick().await;
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+    assert!(!odd.exists());
+    assert!(odd.with_file_name(format!("{proper}.mkv")).is_file());
+}
+
 #[cfg(unix)] // Unix permissions
 #[tokio::test]
 async fn an_import_waits_while_the_destination_cannot_be_looked_through() {

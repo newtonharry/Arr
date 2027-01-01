@@ -1449,32 +1449,39 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
                 .and_then(|q| crate::decision::revision_rule(ev.as_ref(), q, grab_revision))
         };
         let (path, ms) = (r.path.clone(), media_s.clone());
-        let row: Option<(i64, Vec<String>)> = st
+        type Row = (i64, Option<i64>, Option<i64>, Vec<String>);
+        let row: Option<Row> = st
             .store
             .with(move |c| {
-                let id: Option<i64> = c
+                let file: Option<(i64, Option<i64>, Option<i64>)> = c
                     .query_row(
-                        "SELECT id FROM files WHERE media_id = ?1 AND path = ?2 AND present = 1",
+                        "SELECT id, size, mtime FROM files WHERE media_id = ?1 AND path = ?2 AND present = 1",
                         params![ms, path],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                let Some(id) = id else { return Ok(None) };
+                let Some((id, size, mtime)) = file else {
+                    return Ok(None);
+                };
                 let mut stmt = c.prepare("SELECT target FROM file_targets WHERE file_id = ?1")?;
                 let targets = stmt
                     .query_map([id], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(Some((id, targets)))
+                Ok(Some((id, size, mtime, targets)))
             })
             .await?;
-        let covered = row.as_ref().is_some_and(|(_, t)| {
+        let covered = row.as_ref().is_some_and(|(.., t)| {
             t.iter()
                 .all(|x| p.targets.iter().any(|y| y.to_string() == *x))
         });
         match (check, row) {
-            (Ok(()), Some((id, _))) if covered => {
+            (Ok(()), Some((id, size, mtime, _))) if covered => {
                 r.file_id = id;
-                r.seen = size_and_time(&root.join(&r.path));
+                // What was judged is the file as recorded: one swapped in since the scan looked
+                // is not it. (What the record does not say is taken from the disk.)
+                r.seen = size_and_time(&root.join(&r.path)).filter(|(s, t)| {
+                    size.is_none_or(|x| x as u64 == *s) && mtime.is_none_or(|x| x == *t)
+                });
             }
             (Err(e), _) => {
                 return Ok(Outcome::Blocked(format!(
