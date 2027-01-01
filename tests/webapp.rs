@@ -2271,6 +2271,35 @@ async fn notification_routes_need_a_sign_in_and_check_their_input() {
     assert_eq!(count(), 0);
 }
 
+/// The body of a top-level function of app.js. There is no JavaScript runtime in the tests, so
+/// what a function does, and in which order, is checked in its text.
+async fn js_function(site: &Site, name: &str) -> String {
+    let r = site.plain(Method::GET, "/app/app.js").send().await.unwrap();
+    let js = r.text().await.unwrap();
+    let (_, rest) = js
+        .split_once(&format!("function {name}("))
+        .unwrap_or_else(|| panic!("app.js has no {name}"));
+    rest.split("\n}\n").next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn the_sign_in_screen_is_never_behind_an_open_title() {
+    let e = exec().await;
+    let site = serve(e.state.clone()).await;
+    let body = js_function(&site, "showSignin").await;
+    let at = |what: &str| {
+        body.find(what)
+            .unwrap_or_else(|| panic!("no {what} in {body}"))
+    };
+    // The sheet and its questions go first: closing it also sets the page's title.
+    assert!(at("closeSheet();") < at("document.title ="));
+    assert!(at("closeSheet();") < at("setView("));
+    let close = js_function(&site, "closeSheet").await;
+    for want in ["P.shown = false", "P.confirm = false", "P.del = null"] {
+        assert!(close.contains(want), "{want}");
+    }
+}
+
 #[tokio::test]
 async fn the_service_worker_is_served_to_the_app_scope() {
     let e = exec().await;

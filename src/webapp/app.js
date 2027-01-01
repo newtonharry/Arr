@@ -2334,6 +2334,7 @@ function movieBody() {
 
 // ---------- sign in ----------
 function showSignin(data) {
+  closeSheet(); // an open title, or its question, would cover this screen and keep it out of reach
   S.out = true; authGen++; token++; S.feedEtag = ''; S.ideasEtag = ''; dropFeed();
   clearTimeout(pollT); clearTimeout(retryT); clearTimeout(watchT); watchT = 0;
   setBanner(''); S.setup = false;
