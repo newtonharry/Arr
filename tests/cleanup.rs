@@ -917,6 +917,8 @@ async fn a_download_kept_while_the_clean_up_waited_for_it_is_not_removed() {
 #[tokio::test]
 async fn a_finished_grab_whose_import_failed_still_owes_its_seeding() {
     const FAILED: &str = "state = 'failed', cleanup = 'seeding', seed_ratio = 3.0, imported_at = NULL, imported_files = 0";
+    const KEPT: &str =
+        "state = 'failed', cleanup = 'disabled', imported_at = NULL, imported_files = 0";
     let e = start_exec(ExecOptions::default()).await;
     let i = imported_movie(&e).await;
     another_grab(&e, &i.id, OTHER, FAILED);
@@ -932,13 +934,24 @@ async fn a_finished_grab_whose_import_failed_still_owes_its_seeding() {
         e.tick().await;
     }
     assert!(!i.source.exists());
-    // Incomplete, it owes nothing.
+    // Kept because failed downloads are not removed, it stays.
     let e = start_exec(ExecOptions::default()).await;
     let i = imported_movie(&e).await;
-    another_grab(&e, &i.id, OTHER, FAILED);
-    e.set_state(&i.hash, "pausedDL", 0.5);
-    cancel(&e, &i.id, "torrent_and_data").await;
-    assert!(!e.fake.lock().unwrap().torrents.contains_key(&i.hash));
+    another_grab(&e, &i.id, OTHER, KEPT);
+    e.seeded(&i.hash, 3.5, 9000, true);
+    for _ in 0..2 {
+        e.tick().await;
+    }
+    assert_untouched(&e, &i);
+    // Incomplete, it owes nothing.
+    for other in [FAILED, KEPT] {
+        let e = start_exec(ExecOptions::default()).await;
+        let i = imported_movie(&e).await;
+        another_grab(&e, &i.id, OTHER, other);
+        e.set_state(&i.hash, "pausedDL", 0.5);
+        cancel(&e, &i.id, "torrent_and_data").await;
+        assert!(!e.fake.lock().unwrap().torrents.contains_key(&i.hash));
+    }
 }
 
 #[tokio::test]

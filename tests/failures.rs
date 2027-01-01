@@ -884,8 +884,11 @@ async fn another_kind_of_client_problem_starts_its_own_half_hour() {
     let (id, hash) = downloading_episode(&e, 2, "KIND").await;
     let t0 = OffsetDateTime::now_utc();
     let min = |m: u64| t0 + Duration::from_secs(m * 60);
+    e.tick_at(t0).await;
+    assert!(e.grab_row(&id).stalled_since.is_some());
     e.set_state(&hash, "missingFiles", 0.2);
     e.tick_at(min(0)).await;
+    assert!(e.grab_row(&id).stalled_since.is_none(), "not a stall");
     e.tick_at(min(29)).await;
     e.set_state(&hash, "error", 0.2);
     e.tick_at(min(30)).await;

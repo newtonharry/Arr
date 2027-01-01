@@ -1534,6 +1534,10 @@ async fn remove_superseded(st: &AppState, id: &str) {
     let Ok(Some(t)) = our_torrent(st, &g).await else {
         return;
     };
+    // (complete by now: its seed goal is the cleanup pass's to judge)
+    if t.progress >= 1.0 {
+        return;
+    }
     // (shared with another download: the cleanup pass looks at it again)
     if !matches!(other_use(st, &g, Some(&t), None).await, Ok(None)) {
         return;
@@ -2033,7 +2037,7 @@ async fn other_use(
         .with(move |c| {
             select(
                 c,
-                "info_hash = ?1 AND id != ?2 AND (active = 1 OR cleanup = 'seeding' OR (state = 'imported' AND cleanup IN ('disabled', 'blocked', 'kept'))) ORDER BY active DESC",
+                "info_hash = ?1 AND id != ?2 AND (active = 1 OR cleanup = 'seeding' OR (state IN ('imported', 'failed') AND cleanup IN ('disabled', 'blocked', 'kept'))) ORDER BY active DESC",
                 &[&hash, &gid],
             )
         })
@@ -2044,6 +2048,10 @@ async fn other_use(
             return Ok(Some(OtherUse::Going {
                 unsent: o.state == "queued" || (engine && o.state == "unconfirmed"),
             }));
+        }
+        // (a download that failed incomplete owes nothing)
+        if o.state == "failed" && t.is_some_and(|t| t.progress < 1.0) {
+            continue;
         }
         if o.cleanup != "seeding" {
             return Ok(Some(OtherUse::Finished));
@@ -2625,6 +2633,7 @@ pub async fn poll(
                 stalled_since.get_or_insert_with(|| ts(now));
             }
             ClientState::Error | ClientState::MissingFiles => {
+                stalled_since = None;
                 problem_since.get_or_insert_with(|| ts(now));
             }
             _ => stalled_since = None,

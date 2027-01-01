@@ -1467,16 +1467,38 @@ impl Embedded {
         minutes: Option<i64>,
     ) -> Result<(), UpstreamError> {
         let hs = hash.to_ascii_lowercase();
+        let (ratio, minutes) = (ratio.unwrap_or(-2.0), minutes.unwrap_or(-2));
+        let (any_ratio, any_minutes) = (self.cfg.ratio_limit, self.cfg.seeding_time_limit_minutes);
         let stopped: Option<bool> = self
             .store
             .with(move |c| {
-                Ok(c.query_row(
-                    "UPDATE embedded_torrents SET ratio_limit = MAX(ratio_limit, ?2), seeding_time_limit = MAX(seeding_time_limit, ?3)
-                     WHERE info_hash = ?1 AND (ratio_limit < ?2 OR seeding_time_limit < ?3) RETURNING stopped_at_limit IS NOT NULL",
-                    params![hs, ratio.unwrap_or(-2.0), minutes.unwrap_or(-2)],
-                    |r| r.get(0),
-                )
-                .optional()?)
+                let Some((own_ratio, own_minutes, stopped)) = c
+                    .query_row(
+                        "SELECT ratio_limit, seeding_time_limit, stopped_at_limit IS NOT NULL FROM embedded_torrents WHERE info_hash = ?1",
+                        [&hs],
+                        |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+                    )
+                    .optional()?
+                else {
+                    return Ok(None);
+                };
+                // (compared as they apply: -2 stands for the configured limit)
+                let more_ratio =
+                    effective(ratio, any_ratio, -2.0) > effective(own_ratio, any_ratio, -2.0);
+                let more_minutes =
+                    effective(minutes, any_minutes, -2) > effective(own_minutes, any_minutes, -2);
+                if !more_ratio && !more_minutes {
+                    return Ok(None);
+                }
+                c.execute(
+                    "UPDATE embedded_torrents SET ratio_limit = ?2, seeding_time_limit = ?3 WHERE info_hash = ?1",
+                    params![
+                        hs,
+                        if more_ratio { ratio } else { own_ratio },
+                        if more_minutes { minutes } else { own_minutes }
+                    ],
+                )?;
+                Ok(Some(stopped))
             })
             .await
             .map_err(db_failure)?;
@@ -2357,6 +2379,62 @@ mod tests {
                 )?)
             })
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_second_goal_never_lowers_the_configured_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, store, mut cfg) = quiet_engine(tmp.path());
+        cfg.ratio_limit = Some(2.0);
+        cfg.seeding_time_limit_minutes = Some(60);
+        let e = Embedded::new(cfg, store.clone());
+        store
+            .blocking(|c| {
+                c.execute(
+                    "INSERT INTO embedded_torrents (info_hash, name, category, tags, save_path, output_folder, multi_file, ratio_limit, seeding_time_limit, admitted_at, added_at, updated_at)
+                     VALUES ('aa', 'n', 'c', 't', 's', 'o', 0, -2.0, -2, 'x', 'x', 'x')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // (-2: the configured limit)
+        for (ratio, minutes, want) in [
+            (Some(1.0), Some(30), (-2.0, -2)),
+            (Some(3.0), Some(30), (3.0, -2)),
+            (None, Some(90), (3.0, 90)),
+            (None, None, (3.0, 90)),
+        ] {
+            e.raise_limits("AA", ratio, minutes).await.unwrap();
+            let got: (f64, i64) = store
+                .blocking(|c| {
+                    Ok(c.query_row(
+                        "SELECT ratio_limit, seeding_time_limit FROM embedded_torrents",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(got, want, "{ratio:?} {minutes:?}");
+        }
+        // A limit below the configured one gives way to a download that has none of its own.
+        store
+            .blocking(|c| {
+                c.execute("UPDATE embedded_torrents SET ratio_limit = 1.0", [])?;
+                Ok(())
+            })
+            .unwrap();
+        e.raise_limits("aa", None, None).await.unwrap();
+        let ratio: f64 = store
+            .blocking(|c| {
+                Ok(
+                    c.query_row("SELECT ratio_limit FROM embedded_torrents", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(ratio, -2.0);
     }
 
     #[tokio::test]
