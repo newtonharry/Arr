@@ -141,6 +141,13 @@ jobs:
           if (Test-Path $env:ARR_BIN_DIR) { "still there: $env:ARR_BIN_DIR"; exit 1 }
           $path = (Get-ItemProperty HKCU:\Environment).Path
           if (($path -split ';') -contains $env:ARR_BIN_DIR) { "still on PATH: $path"; exit 1 }
+      # What the uninstaller deletes in folders shared with other things, and which releases the
+      # updater tries again, in temporary folders with stand-ins for the scheduled tasks.
+      - name: Uninstaller and updater (with stand-ins)
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests\installer\windows.ps1 target\release\arr.exe dist
+          if ($LASTEXITCODE) { exit 1 }
       # The real Plex install the setup page runs (this runner is an administrator, so
       # Windows doesn't need to ask), then the uninstaller removes Plex again.
       - name: Plex install and removal
