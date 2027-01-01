@@ -478,7 +478,7 @@ async fn unknown_revision_fails_closed_and_import_time_recheck_protects_the_orig
         .store
         .blocking(|c| {
             Ok(c.execute(
-                "UPDATE files SET revision_version = NULL, revision_real = NULL WHERE path LIKE '%-OLD.mkv'",
+                "UPDATE files SET revision_version = NULL, revision_real = NULL WHERE path LIKE 'Parity Show/%'",
                 [],
             )?)
         })
@@ -533,7 +533,7 @@ async fn unknown_revision_fails_closed_and_import_time_recheck_protects_the_orig
         .store
         .blocking(|c| {
             Ok(c.execute(
-                "UPDATE files SET revision_version = 2 WHERE path LIKE '%-OLD.mkv'",
+                "UPDATE files SET revision_version = 2 WHERE path LIKE 'Parity Show/%'",
                 [],
             )?)
         })
@@ -1675,6 +1675,49 @@ async fn an_original_that_could_not_be_put_back_is_put_back_by_the_next_attempt(
     assert!(new.is_file() && !old.exists());
     assert_ne!(std::fs::read(&new).unwrap(), original);
     no_leftovers(&e.tv);
+}
+
+#[cfg(unix)] // a shell-script ffprobe
+#[tokio::test]
+async fn a_file_that_took_the_name_is_not_removed_by_recovery_without_hard_links() {
+    let (tmp, script) = scripted_ffprobe("");
+    let mut e = parity(
+        ExecOptions {
+            tv_extra: "revision_upgrades = true\ncopy_using_hardlinks = false\n".into(),
+            library_extra: format!("ffprobe = '{}'\n", script.display()),
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let old = place_old_file(&e);
+    let (id, hash, proper) = grab_proper(&e).await;
+    // An empty file takes the new name while the staged copy is probed, and the original cannot
+    // go back at once.
+    let theirs = old.with_file_name(format!("{proper}.mkv"));
+    let waiting = tmp.path().join("theirs.mkv");
+    std::fs::write(&waiting, b"").unwrap();
+    write_ffprobe(
+        &script,
+        &format!(
+            "case \"$*\" in *.um-import-*) mv '{}' '{}';; esac",
+            waiting.display(),
+            theirs.display()
+        ),
+    );
+    no_hard_links(&id);
+    arr::ingest::CRASH_AT
+        .lock()
+        .unwrap()
+        .push((id.clone(), "no_restore"));
+    e.complete(&hash);
+    e.tick().await;
+    assert_eq!(unfinished_rows(&e), 1);
+    assert!(theirs.is_file() && !old.exists());
+    e.restart().await;
+    assert_eq!(unfinished_rows(&e), 0);
+    assert!(theirs.is_file(), "never this import's");
+    assert!(old.is_file(), "the original is back");
 }
 
 // ------------------------------------------------------------- ffprobe itself in trouble

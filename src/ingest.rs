@@ -2332,6 +2332,14 @@ fn place_by_rename(
         .create_new(true)
         .open(&s.dest)
     {
+        // Nothing at that name is this import's: recovery must not take what is there for it.
+        store.blocking(|c| {
+            c.execute(
+                "UPDATE import_journal SET placed_mtime = NULL, staged_ino = NULL WHERE id = ?1",
+                [s.journal],
+            )?;
+            Ok(())
+        })?;
         return Ok(Err(e));
     }
     failpoint(&g.id, "after_claim")?;
