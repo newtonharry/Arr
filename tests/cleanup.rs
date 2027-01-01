@@ -880,3 +880,36 @@ async fn a_cancelled_grabs_missing_library_copy_still_keeps_the_download() {
     assert!(why.contains("is missing"), "{why}");
     assert_untouched(&e, &i);
 }
+
+#[tokio::test]
+async fn a_download_kept_while_the_clean_up_waited_for_it_is_not_removed() {
+    use arr::downloads::{CancelOptions, Removal, cancel_locked};
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    e.seeded(&i.hash, 2.5, 9000, true);
+    let worker = &e.state.worker;
+    let guard = worker.grabs.lock().await;
+    worker.set_cleanup_cursor("");
+    let st = e.state.clone();
+    let pass = tokio::spawn(async move {
+        arr::downloads::cleanup(&st, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    });
+    // (the pass has picked the download, and can get no further than the lock)
+    while worker.cleanup_cursor() != i.id {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let keep = CancelOptions {
+        blocklist: false,
+        removal: Removal::Keep,
+        ignore_seed_criteria: false,
+        research: false,
+        only_unfinished: false,
+    };
+    assert!(cancel_locked(&e.state, &i.id, keep).await.is_ok());
+    drop(guard);
+    pass.await.unwrap();
+    assert_eq!(e.grab_row(&i.id).cleanup, "kept");
+    assert_untouched(&e, &i);
+}

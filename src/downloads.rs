@@ -3671,7 +3671,7 @@ pub async fn cleanup(st: &AppState, now: OffsetDateTime) -> Result<CleanupReport
                     }
                 }
             }
-            _ => {
+            "seeding" => {
                 let Some(t) = info else {
                     set_cleanup(
                         st,
@@ -3755,6 +3755,8 @@ pub async fn cleanup(st: &AppState, now: OffsetDateTime) -> Result<CleanupReport
                     }
                 }
             }
+            // Changed since it was picked (cancelled and kept, say): not to be removed.
+            _ => {}
         }
     }
     Ok(report)
