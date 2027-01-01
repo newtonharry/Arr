@@ -167,6 +167,13 @@ cp "$w/root/bin/id" "$w/notools/id"
 if PATH="$w/notools" ARR_RELEASES_URL="http://127.0.0.1:$oldport/releases" /bin/sh "$bin/arr-update" >"$w/upd" 2>&1; then :; fi
 [ ! -e "$state/update-status.json" ] || fail "root wrote the status itself with no way to become the account"
 
+echo "== as root where Arr runs as root too, the status is written (by root)"
+sed "s/^OWNER=.*/OWNER='root'/" "$bin/arr-update" >"$w/root-update"
+rm -f "$FAKE_DIR/setpriv.log"
+PATH="$w/root/bin:$PATH" ARR_RELEASES_URL="http://127.0.0.1:$oldport/releases" sh "$w/root-update" >"$w/upd" 2>&1 </dev/null || { cat "$w/upd"; fail "the updater of a root install failed"; }
+[ ! -e "$FAKE_DIR/setpriv.log" ] || fail "root tried to become root"
+status_is up_to_date || fail "the updater of a root install wrote no status"
+
 echo "== no request, no leftover: a daily run leaves no request file behind"
 run_updater "http://127.0.0.1:$oldport/releases" || fail "the daily run failed"
 [ ! -e "$state/update-requested" ] || fail "a daily run made a request file"

@@ -1795,7 +1795,6 @@ if [ "$KIND" = launchd ]; then TRIGGER="$STATE_DIR/update-queue/requested"; else
 owner_sh 'if [ -f "$1" ] || [ -L "$1" ]; then rm -f "$1"; fi' "$TRIGGER" 2>/dev/null || true
 # status STATE FROM TO: a new file renamed over the old one, so Arr never reads half of it.
 status() {
-	[ "$(id -u)" != 0 ] || { [ -n "$OWNER" ] && [ "$OWNER" != root ]; } || return 0
 	json=$(printf '{"state":"%s","from":"%s","to":"%s","at":"%s"}' "$1" "${2#v}" "${3#v}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
 	printf '%s\n' "$json" | owner_sh 'd=$(dirname "$1"); f=$(mktemp "$d/.update-status.XXXXXX") || exit 0; cat >"$f" && chmod 644 "$f" && mv -f "$f" "$1" || rm -f "$f"' "$STATUS_FILE" 2>/dev/null || true
 	return 0
