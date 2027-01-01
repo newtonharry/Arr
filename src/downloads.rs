@@ -3318,12 +3318,13 @@ async fn prepare_removal_checked(
     let local_save = paths::client_to_local(save_root, local_root, &t.save_path)
         .ok_or("the torrent's save path is outside the mapped download directory")?;
     // Imported library copies must be committed and present before their source goes.
-    // (also those of a finished download that shares the torrent and would lose its source too)
+    // (also those of every other download of the torrent, which would lose their source too;
+    // one that was cancelled is 'none' or 'kept')
     let (gid, hash) = (g.id.clone(), g.info_hash.clone());
     let (pending, committed, own) = st
         .store
         .with(move |c| {
-            const GRABS: &str = "(grab_id = ?1 OR grab_id IN (SELECT id FROM grabs WHERE info_hash = ?2 AND state = 'imported' AND cleanup = 'seeding'))";
+            const GRABS: &str = "(grab_id = ?1 OR grab_id IN (SELECT id FROM grabs WHERE info_hash = ?2 AND cleanup IN ('seeding', 'none', 'kept')))";
             let pending: i64 = c.query_row(
                 &format!("SELECT COUNT(*) FROM import_journal WHERE {GRABS} AND state NOT IN ('committed', 'backup_removed', 'rolled_back')"),
                 [&gid, &hash],

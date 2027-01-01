@@ -837,3 +837,27 @@ async fn with_qbittorrent_only_an_incomplete_file_has_the_incomplete_suffix() {
         assert_eq!(suffixed.exists(), complete, "complete: {complete}");
     }
 }
+
+#[tokio::test]
+async fn a_cancelled_grabs_missing_library_copy_still_keeps_the_download() {
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    another_grab(&e, &i.id, NEW, DOWNLOADING);
+    std::fs::remove_file(&i.dest).unwrap();
+    cancel(&e, &i.id, "torrent_and_data").await;
+    assert_eq!(e.grab_row(&i.id).cleanup, "none");
+    let (s, v, _) = e
+        .json(
+            e.post(&format!("/api/v1/queue/{NEW}/cancel"))
+                .json(&json!({ "remove": "torrent_and_data", "ignore_seed_criteria": true })),
+        )
+        .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (409, Some("cleanup_blocked")),
+        "{v}"
+    );
+    let why = v["error"]["message"].as_str().unwrap();
+    assert!(why.contains("is missing"), "{why}");
+    assert_untouched(&e, &i);
+}
