@@ -80,12 +80,6 @@ pub fn safe_rel(name: &str) -> Option<PathBuf> {
     }
 }
 
-pub fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
-    let mut s = p.as_os_str().to_os_string();
-    s.push(suffix);
-    PathBuf::from(s)
-}
-
 /// Fails if any existing component of `path` below `root` is a symlink, or `path` is not
 /// below `root`. Missing trailing components are allowed.
 pub fn check_no_symlinks(root: &Path, path: &Path) -> Result<(), String> {

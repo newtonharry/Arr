@@ -802,10 +802,10 @@ async fn a_strangers_file_beside_the_download_survives_its_removal() {
     assert_eq!(std::fs::read(&beside).unwrap(), b"someone else's");
 }
 
-/// qBittorrent can name an incomplete file `<name>.!qB`: that one is the download's, and a
-/// `.!qB` file beside a finished one is not.
+/// qBittorrent can name an incomplete file `<name>.!qB`, and deletes its own files itself: one
+/// that is still there afterwards is someone else's.
 #[tokio::test]
-async fn with_qbittorrent_only_an_incomplete_file_has_the_incomplete_suffix() {
+async fn with_qbittorrent_a_file_with_the_incomplete_suffix_is_left_alone() {
     for complete in [true, false] {
         let e = start_exec(ExecOptions::legacy()).await;
         let file = format!("{NAME}.mkv");
@@ -834,8 +834,27 @@ async fn with_qbittorrent_only_an_incomplete_file_has_the_incomplete_suffix() {
         e.tick().await;
         assert_eq!(e.grab_row(&id).cleanup, "cleaned");
         assert!(!e.downloads.join(&file).exists());
-        assert_eq!(suffixed.exists(), complete, "complete: {complete}");
+        assert!(suffixed.exists(), "complete: {complete}");
     }
+}
+
+#[tokio::test]
+async fn a_removal_journaled_by_an_older_version_leaves_a_strangers_file_alone() {
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    let beside = e.downloads.join(format!("{NAME}/{NAME}.mkv.!qB"));
+    std::fs::write(&beside, b"someone else's").unwrap();
+    let entry = |p: &PathBuf| json!({ "path": p, "size": std::fs::metadata(p).unwrap().len(), "ino": ino(p) });
+    let files = json!([entry(&i.source), entry(&beside)]).to_string();
+    e.state
+        .store
+        .blocking(move |c| Ok(c.execute("UPDATE grabs SET cleanup = 'removing', cleanup_files = ?1, cleanup_at = '2026-01-01T00:00:00Z'", [files])?))
+        .unwrap();
+    e.fake.lock().unwrap().torrents.remove(&i.hash);
+    e.tick().await;
+    assert_eq!(e.grab_row(&i.id).cleanup, "cleaned");
+    assert!(!i.source.exists());
+    assert_eq!(std::fs::read(&beside).unwrap(), b"someone else's");
 }
 
 #[tokio::test]

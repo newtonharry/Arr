@@ -3396,47 +3396,40 @@ async fn prepare_removal_checked(
                 f.name.chars().take(80).collect::<String>()
             )
         })?;
-        // qBittorrent can be set to name a file `<name>.!qB` until it is complete. Only then is
-        // such a file the download's; with a file of the plain name there as well, which of the
-        // two is cannot be told, and neither is tracked (qBittorrent removes its own).
-        let suffixed = paths::with_suffix(&rel, ".!qB");
-        let there = |p: &Path| std::fs::symlink_metadata(local_save.join(p)).is_ok();
-        let candidate = if qb.qbit().is_some() && f.progress < 1.0 && there(&suffixed) {
-            (!there(&rel)).then_some(suffixed)
-        } else {
-            Some(rel)
-        };
-        if let Some(candidate) = candidate {
-            let abs = local_save.join(&candidate);
-            // (by where the file really is: a link in its path does not hide a library root)
-            let sport = st.cfg.library.as_ref().and_then(|l| l.sport_root());
-            let mut inside = library_roots.iter().any(|r| abs.starts_with(r));
-            if !inside && let Some(s) = &sport {
-                // (the sport root is also compared by where it and the file really are; a path
-                // that cannot be resolved stops the removal rather than being guessed at)
-                inside = paths::resolved(&abs)?.starts_with(paths::resolved(s)?);
+        let abs = local_save.join(&rel);
+        // (by where the file really is: a link in its path does not hide a library root)
+        let sport = st.cfg.library.as_ref().and_then(|l| l.sport_root());
+        let mut inside = library_roots.iter().any(|r| abs.starts_with(r));
+        if !inside && let Some(s) = &sport {
+            // (the sport root is also compared by where it and the file really are; a path
+            // that cannot be resolved stops the removal rather than being guessed at)
+            inside = paths::resolved(&abs)?.starts_with(paths::resolved(s)?);
+        }
+        if inside {
+            return Err("a torrent file maps into a library root".into());
+        }
+        match paths::check_no_symlinks(local_root, &abs) {
+            Ok(()) => {}
+            Err(e) => return Err(format!("{}: {e}", rel.display())),
+        }
+        // qBittorrent deletes its own files, and can name an incomplete one `<name>.!qB`: what
+        // is at the plain name then may be someone else's, so neither is tracked.
+        if qb.qbit().is_some() && f.progress < 1.0 {
+            continue;
+        }
+        match std::fs::symlink_metadata(&abs) {
+            Ok(m) if m.file_type().is_file() => {
+                let ino = crate::fsutil::file_id(&abs)
+                    .map_err(|e| format!("{}: {}", rel.display(), e.kind()))?
+                    .1;
+                out.push(TrackedFile {
+                    path: abs,
+                    size: m.len(),
+                    ino,
+                });
             }
-            if inside {
-                return Err("a torrent file maps into a library root".into());
-            }
-            match paths::check_no_symlinks(local_root, &abs) {
-                Ok(()) => {}
-                Err(e) => return Err(format!("{}: {e}", candidate.display())),
-            }
-            match std::fs::symlink_metadata(&abs) {
-                Ok(m) if m.file_type().is_file() => {
-                    let ino = crate::fsutil::file_id(&abs)
-                        .map_err(|e| format!("{}: {}", candidate.display(), e.kind()))?
-                        .1;
-                    out.push(TrackedFile {
-                        path: abs,
-                        size: m.len(),
-                        ino,
-                    });
-                }
-                Ok(_) => return Err(format!("{} is not a regular file", candidate.display())),
-                Err(_) => {}
-            }
+            Ok(_) => return Err(format!("{} is not a regular file", rel.display())),
+            Err(_) => {}
         }
     }
     Ok(out)
@@ -3492,6 +3485,8 @@ fn finish_removal(
         }
         paths::check_no_symlinks(local_root, &f.path)?;
         match std::fs::symlink_metadata(&f.path) {
+            // (journaled by an older version, which guessed at this name: it may be anyone's)
+            Ok(_) if f.path.extension().is_some_and(|e| e == "!qB") => {}
             Ok(m)
                 if m.file_type().is_file()
                     && m.len() == f.size
