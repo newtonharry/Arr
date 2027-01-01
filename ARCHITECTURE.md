@@ -425,7 +425,8 @@ pass:
    (1 minute, doubling to an hour) and goes on with the units it had not searched;
 2. runs the downloads pass: submit, poll, import, cleanup, plan states;
 3. runs due tasks: `rss_sync`, `requests`, `refresh_metadata` (fresh TVmaze episode
-   lists and TMDB movie release evidence, 25 items per run each), `rescan`, `prune`, `bin`,
+   lists and TMDB movie release evidence, 25 items per run each, those asked about longest ago
+   first, whether or not that succeeded), `rescan`, `prune`, `bin`,
    and last `sports` (every 15 minutes it looks at which followed sport leagues are due; it
    never fails the pass and stops early when the schedule source is failing).
 

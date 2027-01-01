@@ -1333,6 +1333,21 @@ pub async fn refresh_metadata(
     Ok(json!({ "series": series, "movies": movies }))
 }
 
+/// Gives a title its turn in the refresh order before its provider is asked, so one that cannot
+/// be refreshed goes to the back like the others instead of staying first for ever.
+async fn take_turn(st: &AppState, id: &str, now: OffsetDateTime) -> Result<()> {
+    let (id, now) = (id.to_string(), ts(now));
+    st.store
+        .with(move |c| {
+            c.execute(
+                "UPDATE media SET refreshed_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+            Ok(())
+        })
+        .await
+}
+
 /// Movie release evidence, status and runtime from Plex or TMDB (fresh), when configured.
 /// Without either, availability still advances with the clock from the recorded release dates.
 async fn refresh_movies(
@@ -1346,16 +1361,17 @@ async fn refresh_movies(
         );
     };
     let only_s = only.map(|m| m.to_string());
-    let rows: Vec<(String, String)> = st
+    let ids: Vec<String> = st
         .store
         .with(move |c| {
-            let mut stmt = c.prepare("SELECT id, data FROM media WHERE kind = 'movie' AND managed = 1 AND (?1 IS NULL OR id = ?1) ORDER BY COALESCE(refreshed_at, ''), id LIMIT ?2")?;
-            let rows = stmt.query_map(params![only_s, METADATA_PER_RUN as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut stmt = c.prepare("SELECT id FROM media WHERE kind = 'movie' AND managed = 1 AND (?1 IS NULL OR id = ?1) ORDER BY COALESCE(refreshed_at, ''), id LIMIT ?2")?;
+            let rows = stmt.query_map(params![only_s, METADATA_PER_RUN as i64], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
         .await?;
     let mut results = vec![];
-    for (id, data) in rows {
+    for id in ids {
+        take_turn(st, &id, now).await?;
         let Ok(MediaId::Movie { tmdb: tmdb_id }) = id.parse::<MediaId>() else {
             continue;
         };
@@ -1380,30 +1396,45 @@ async fn refresh_movies(
                 continue;
             }
         };
-        let Ok(mut movie) = serde_json::from_str::<crate::catalog::Movie>(&data) else {
-            continue;
-        };
-        let release = fetched.release();
-        // Only evidence the provider actually states replaces what is recorded. "On sale today"
-        // (Plex) is an observation, so it never moves an earlier recorded date forward.
-        movie.in_cinemas = release.in_cinemas.or(movie.in_cinemas);
-        movie.physical_release = release.physical_release.or(movie.physical_release);
-        movie.digital_release = match (release.digital_release, movie.digital_release) {
-            (Some(new), Some(old)) if fetched.observed_digital => Some(new.min(old)),
-            (new, old) => new.or(old),
-        };
-        movie.status = fetched.status.clone().or(movie.status);
-        movie.runtime_minutes = fetched.runtime.filter(|r| *r > 0).or(movie.runtime_minutes);
-        let (id2, now_s, json_s) = (id.clone(), ts(now), serde_json::to_string(&movie)?);
-        st.store
+        let (id2, now_s) = (id.clone(), ts(now));
+        let stored = st
+            .store
             .with(move |c| {
-                c.execute(
-                    "UPDATE media SET data = ?2, refreshed_at = ?3, updated_at = ?3 WHERE id = ?1",
-                    params![id2, json_s, now_s],
+                // The row as it is now, not as it was before the provider was asked: what was
+                // changed meanwhile (the quality level, say) stays.
+                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let data: Option<String> = tx
+                    .query_row("SELECT data FROM media WHERE id = ?1", [&id2], |r| r.get(0))
+                    .optional()?;
+                let Some(mut movie) =
+                    data.and_then(|d| serde_json::from_str::<crate::catalog::Movie>(&d).ok())
+                else {
+                    return Ok(None);
+                };
+                let release = fetched.release();
+                // Only evidence the provider actually states replaces what is recorded. "On sale
+                // today" (Plex) is an observation, so it never moves an earlier recorded date
+                // forward.
+                movie.in_cinemas = release.in_cinemas.or(movie.in_cinemas);
+                movie.physical_release = release.physical_release.or(movie.physical_release);
+                movie.digital_release = match (release.digital_release, movie.digital_release) {
+                    (Some(new), Some(old)) if fetched.observed_digital => Some(new.min(old)),
+                    (new, old) => new.or(old),
+                };
+                movie.status = fetched.status.clone().or(movie.status);
+                movie.runtime_minutes =
+                    fetched.runtime.filter(|r| *r > 0).or(movie.runtime_minutes);
+                tx.execute(
+                    "UPDATE media SET data = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id2, serde_json::to_string(&movie)?, now_s],
                 )?;
-                Ok(())
+                tx.commit()?;
+                Ok(Some(movie))
             })
             .await?;
+        let Some(movie) = stored else {
+            continue;
+        };
         results.push(json!({ "movie": id, "digital_release": movie.digital_release, "physical_release": movie.physical_release, "in_cinemas": movie.in_cinemas }));
     }
     st.reload_index().await?;
@@ -1437,6 +1468,7 @@ async fn refresh_series(
     let index = st.index();
     let mut results = vec![];
     for id in ids {
+        take_turn(st, &id, now).await?;
         let Ok(mid) = id.parse::<MediaId>() else {
             continue;
         };
@@ -1496,17 +1528,9 @@ async fn refresh_series(
                 })
             })
             .collect();
-        let (id2, now_s) = (id.clone(), ts(now));
         let r = st
             .store
-            .with(move |c| {
-                let r = library::upsert_episodes(c, mid, &list, now)?;
-                c.execute(
-                    "UPDATE media SET refreshed_at = ?2 WHERE id = ?1",
-                    params![id2, now_s],
-                )?;
-                Ok(r)
-            })
+            .with(move |c| library::upsert_episodes(c, mid, &list, now))
             .await
             .context("episode upsert")?;
         results.push(json!({ "series": id, "added": r.added, "updated": r.updated, "skipped": r.skipped, "held_back": r.held_back, "hold": r.hold, "divergence": r.divergence }));

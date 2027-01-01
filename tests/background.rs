@@ -54,6 +54,156 @@ async fn command_state(e: &Exec, id: &str) -> Value {
     v["command"].clone()
 }
 
+// ------------------------------------------------------------------ metadata refresh
+
+async fn with_tmdb() -> Exec {
+    start_exec(ExecOptions {
+        tmdb: true,
+        plex: false,
+        library: false,
+        ..Default::default()
+    })
+    .await
+}
+
+fn known_movie(e: &Exec, tmdb: u32) {
+    e.mock.lock().unwrap().tmdb_movies.insert(
+        tmdb.to_string(),
+        tmdb_movie_with(tmdb, "Known Movie", 2001, "2001-03-01"),
+    );
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_a_quality_profile_changed_while_it_was_asking() {
+    let e = with_tmdb().await;
+    e.add_movie(700001, "Known Movie", 2001, 100, "English", &[])
+        .await;
+    known_movie(&e, 700001);
+    let (reached, answer) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    e.mock.lock().unwrap().tmdb_held = Some((reached.clone(), answer.clone()));
+    let id: arr::ids::MediaId = "movie:tmdb:700001".parse().unwrap();
+    let (st, now) = (e.state.clone(), OffsetDateTime::now_utc());
+    let refresh =
+        tokio::spawn(async move { arr::worker::refresh_metadata(&st, Some(id), now).await });
+    reached.notified().await;
+    e.state
+        .store
+        .with(move |c| arr::library::set_quality_profile(c, id, "picked meanwhile", now))
+        .await
+        .unwrap();
+    answer.notify_one();
+    let report = refresh.await.unwrap().unwrap();
+    assert!(report["movies"][0].get("error").is_none(), "{report}");
+    let index = e.state.index();
+    let m = index.movie(700001).unwrap();
+    assert_eq!(m.quality_profile.as_deref(), Some("picked meanwhile"));
+    assert_eq!(m.digital_release.as_deref(), Some("2001-03-01"));
+    assert_eq!(m.runtime_minutes, Some(1), "the refresh itself was stored");
+}
+
+/// The titles a refresh report lists as done.
+fn refreshed(report: &Value, kind: &str, key: &str) -> Vec<String> {
+    report[kind]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r.get("error").is_none())
+        .map(|r| r[key].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn titles_without_metadata_do_not_keep_others_from_being_refreshed() {
+    let e = with_tmdb().await;
+    let now = OffsetDateTime::now_utc();
+    // More than one run's worth of titles that no provider knows, all before the known ones.
+    e.state
+        .store
+        .with(move |c| {
+            for n in 1..=30u32 {
+                let m = arr::library::new_movie(
+                    700100 + n,
+                    format!("Unknown Movie {n}"),
+                    Some(2001),
+                    None,
+                    None,
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                    "test",
+                    now,
+                );
+                arr::library::add_movie(c, &m, true, now)?;
+                let s = arr::library::new_series(
+                    arr::ids::SeriesKey::Tvdb(300100 + n),
+                    format!("Unknown Show {n}"),
+                    Some(2001),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "test",
+                    now,
+                );
+                let none = arr::library::MonitorMode::None;
+                arr::library::add_series(c, &s, &[], none, false, now)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    known_movie(&e, 700900);
+    e.add_movie(700900, "Known Movie", 2001, 100, "English", &[])
+        .await;
+    e.add("series:tvdb:372264").await;
+    let first = arr::worker::refresh_metadata(&e.state, None, now)
+        .await
+        .unwrap();
+    assert!(refreshed(&first, "movies", "movie").is_empty(), "{first}");
+    let second = arr::worker::refresh_metadata(&e.state, None, after(now, 12 * HOUR))
+        .await
+        .unwrap();
+    assert_eq!(
+        refreshed(&second, "movies", "movie"),
+        ["movie:tmdb:700900"],
+        "{second}"
+    );
+    assert_eq!(
+        refreshed(&second, "series", "series"),
+        ["series:tvdb:372264"],
+        "{second}"
+    );
+}
+
+#[tokio::test]
+async fn a_title_its_provider_always_fails_on_does_not_end_every_refresh() {
+    let e = with_tmdb().await;
+    for (id, title) in [(700001, "Failing Movie"), (700900, "Known Movie")] {
+        e.add_movie(id, title, 2001, 100, "English", &[]).await;
+    }
+    known_movie(&e, 700900);
+    e.mock.lock().unwrap().tmdb_failing = vec!["700001".into()];
+    let now = OffsetDateTime::now_utc();
+    // A failing provider still ends the run: it is asked once, not once per title.
+    let first = arr::worker::refresh_metadata(&e.state, None, now)
+        .await
+        .unwrap();
+    assert_eq!(first["movies"].as_array().unwrap().len(), 1, "{first}");
+    let second = arr::worker::refresh_metadata(&e.state, None, after(now, 12 * HOUR))
+        .await
+        .unwrap();
+    assert_eq!(
+        refreshed(&second, "movies", "movie"),
+        ["movie:tmdb:700900"],
+        "{second}"
+    );
+}
+
 // ------------------------------------------------------------------ explicit requests
 
 async fn request(e: &Exec) -> Value {
