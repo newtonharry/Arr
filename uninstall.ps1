@@ -43,11 +43,15 @@ function Uninstall-Arr {
 	# folder the config names, a link to somewhere else, a video or another very large file in it.
 	function Held($dir) {
 		foreach ($n in $named) { if ("$n\".StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase)) { return "it holds $n, which Arr's config names" } }
-		$odd = @(Get-Item -LiteralPath $dir -Force) + @(Get-ChildItem -LiteralPath $dir -Recurse -Force) | Where-Object {
-			($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (-not $_.PSIsContainer -and (
-				$_.Extension -match '^\.(mkv|mp4|m4v|avi|mov|wmv|ts|m2ts|mpg|mpeg|webm|iso)$' -or
-				($_.Length -gt 500MB -and $_.Name -notmatch '\.(sqlite|db)')))
-		} | Select-Object -First 1
+		# A link is not looked into: what it points to may be elsewhere, large or not there.
+		if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return 'it is a link' }
+		try {
+			$odd = Get-ChildItem -LiteralPath $dir -Recurse -Force | Where-Object {
+				($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (-not $_.PSIsContainer -and (
+					$_.Extension -match '^\.(mkv|mp4|m4v|avi|mov|wmv|ts|m2ts|mpg|mpeg|webm|iso)$' -or
+					($_.Length -gt 500MB -and $_.Name -notmatch '\.(sqlite|db)')))
+			} | Select-Object -First 1
+		} catch { return "it can't be looked through ($($_.Exception.Message))" }
 		if ($odd) { return "$($odd.FullName) is a link, a video or a very large file" }
 		return ''
 	}

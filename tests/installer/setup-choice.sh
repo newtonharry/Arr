@@ -254,8 +254,10 @@ grep -q "give only Plex's address" "$out" || { cat "$out"; fail "the address was
 if unattended --yes "--plex-url=$noplex/?X-Plex-Token=ci-plex-token"; then cat "$out"; fail "--plex-url=... was accepted"; fi
 grep -qF 'Unknown option: --plex-url (see --help)' "$out" || { cat "$out"; fail "the unknown option wasn't named"; }
 ! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token in an unknown option was shown"; }
-if unattended --yes --plex-url --plex-token ci-plex-token; then cat "$out"; fail "--plex-url without an address was accepted"; fi
-! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token after an option without its value was shown"; }
+for token in ci-plex-token -ci-plex-token; do
+	if unattended --yes --plex-url --plex-token "$token"; then cat "$out"; fail "--plex-url without an address was accepted"; fi
+	! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token after an option without its value was shown ($token)"; }
+done
 
 echo "== a Plex address that redirects: the token isn't sent on, also with \"location\" in .curlrc"
 rport=$(freeport)

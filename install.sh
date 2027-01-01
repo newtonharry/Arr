@@ -142,7 +142,7 @@ while [ $# -gt 0 ]; do
 	--allow-email) ALLOW_EMAILS="$ALLOW_EMAILS${ALLOW_EMAILS:+,}$2"; REMOTE=1; shift ;;
 	-h | --help) usage; exit 0 ;;
 	# Without what follows "=", and nothing that isn't an option: it may be a token.
-	-*) echo "Unknown option: ${1%%=*} (see --help)" >&2; exit 2 ;;
+	--[a-z]*) echo "Unknown option: ${1%%=*} (see --help)" >&2; exit 2 ;;
 	*) echo "Unexpected argument; is the value of an option missing? (see --help)" >&2; exit 2 ;;
 	esac
 	shift
