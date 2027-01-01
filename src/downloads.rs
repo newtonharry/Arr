@@ -3535,6 +3535,12 @@ pub async fn cleanup(st: &AppState, now: OffsetDateTime) -> Result<CleanupReport
     };
     let (save_root, local_root) = (save_root.to_string(), local_root.to_path_buf());
     let cname = client_name(st);
+    if let Some(engine) = qb.embedded()
+        && let Err(e) = engine.enforce_share_limits().await
+    {
+        report.client_error = Some(format!("{} {}", qb.label(), e.describe()));
+        return Ok(report);
+    }
     // A window of at most CLEANUP_BATCH downloads per pass that moves on each pass (by id,
     // from where the last one stopped, wrapping round), so downloads that keep seeding for a
     // long time never hold back the ones after them.

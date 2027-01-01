@@ -1418,6 +1418,26 @@ impl Embedded {
         Ok(out)
     }
 
+    /// Observes every complete torrent that is seeding, so that its share limit holds also when
+    /// no download is waiting to be cleaned up after it (clean-up off, or a download that was
+    /// kept). An engine that has not started is left so.
+    pub async fn enforce_share_limits(&self) -> Result<(), UpstreamError> {
+        let Some(session) = self.session.get() else {
+            return Ok(());
+        };
+        let _ops = self.ops.lock().await;
+        let all: Vec<Arc<ManagedTorrent>> =
+            session.with_torrents(|it| it.map(|(_, t)| t.clone()).collect());
+        for h in all {
+            let stats = h.stats();
+            if stats.finished && matches!(stats.state, TorrentStatsState::Live) {
+                self.observe(session, &h.info_hash().as_string(), &h)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// One observation (callers hold `ops`): counters recorded from one reading of one live
     /// state, the share limit enforced, the client view built.
     async fn observe(

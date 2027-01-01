@@ -2137,6 +2137,49 @@ async fn a_pack_already_in_the_engine_is_checked_for_the_next_grab_and_its_selec
     assert_eq!(e.grab(&first).imported_files, 3);
 }
 
+/// The engine has no share limits of its own, so Arr stops a torrent that reached its limit,
+/// also one that no clean-up looks at any more.
+#[tokio::test]
+async fn a_share_limit_holds_when_the_download_is_not_cleaned_up() {
+    let e = start(Default::default()).await;
+    let title = "The.Matrix.1999.1080p.WEB-DL.x264-UM";
+    let (t, r) = e
+        .publish(title, vec![(format!("{title}.mkv"), mkv(3))], 8.0, false)
+        .await;
+    e.search_results("The Matrix 1999", vec![r]);
+    let (_, v, text) = execute(&e, "movie:tmdb:603").await;
+    let id = v["plan"]["execution"]["grabs"][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("{text}"))
+        .to_string();
+    e.until(&id, "imported", |g| g.state == "imported").await;
+    // Imported with clean-up off; its limit (seconds of seeding here) is reached now.
+    e.state
+        .store
+        .blocking(|c| {
+            c.execute("UPDATE grabs SET cleanup = 'disabled'", [])?;
+            c.execute("UPDATE embedded_torrents SET seeding_time_limit = 0", [])?;
+            Ok(())
+        })
+        .unwrap();
+    // (asking this app about the torrent would enforce the limit, so the engine is asked)
+    let paused = || {
+        e.engine()
+            .session()
+            .unwrap()
+            .with_torrents(|it| it.map(|(_, h)| h.is_paused()).collect::<Vec<_>>())
+    };
+    assert_eq!(paused(), [false]);
+    e.tick().await;
+    assert_eq!(paused(), [true], "stopped at its limit");
+    assert_eq!(e.grab(&id).cleanup, "disabled");
+    assert!(
+        e.downloads.join(format!("{title}.mkv")).is_file(),
+        "and kept"
+    );
+    assert!(progress(&e, &t.info_hash).await.is_some());
+}
+
 /// A peer that hands out `info` (a bencoded info dictionary) as the metadata of its hash to
 /// whoever connects, over the extension protocol. Raw BitTorrent wire protocol on loopback.
 async fn metadata_peer(info: Vec<u8>) -> SocketAddr {
