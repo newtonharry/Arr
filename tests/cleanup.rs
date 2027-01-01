@@ -539,6 +539,26 @@ fn another_grab(e: &Exec, of: &str, id: &str, set: &str) {
         .unwrap();
 }
 
+/// Grabs the release of `id` once more, as a person picking it by hand does.
+async fn grab_again(e: &Exec, id: &str) -> String {
+    let g = e.grab_row(id);
+    let link = e
+        .state
+        .store
+        .blocking(|c| arr::downloads::load_link(c, &g.release_ref, Some(g.target)))
+        .unwrap()
+        .unwrap();
+    let req = arr::downloads::EnqueueRequest {
+        link,
+        plan_id: None,
+        origin: "interactive",
+    };
+    match arr::downloads::enqueue(&e.state, req).await {
+        Ok(g) => g.id,
+        Err(_) => panic!("refused"),
+    }
+}
+
 const NEW: &str = "grb_ffffffffffffffffffffff01";
 const OTHER: &str = "grb_ffffffffffffffffffffff02";
 const DOWNLOADING: &str = "state = 'downloading', active = 1, cleanup = 'none', cleanup_detail = NULL, imported_at = NULL, completed_at = NULL, imported_files = 0";
@@ -982,20 +1002,60 @@ async fn a_shared_download_cancelled_but_kept_keeps_the_torrent() {
     cancel(&e, &i.id, "torrent_and_data").await;
     assert_untouched(&e, &i);
 
-    // Kept first and grabbed again later, it is the later download's to clean up.
+    // Also when the same torrent is grabbed again beside the two.
     let e = start_exec(ExecOptions::default()).await;
     let i = imported_movie(&e).await;
-    another_grab(
-        &e,
-        &i.id,
-        OTHER,
-        "state = 'cancelled', cleanup = 'kept', imported_at = NULL, imported_files = 0, updated_at = '2000-01-01T00:00:00Z'",
-    );
-    e.seeded(&i.hash, 3.5, 9000, true);
+    another_grab(&e, &i.id, NEW, DOWNLOADING);
+    cancel(&e, NEW, "keep").await;
+    let third = grab_again(&e, &i.id).await;
+    e.tick().await;
+    cancel(&e, &i.id, "torrent_and_data").await;
+    cancel(&e, &third, "torrent_and_data").await;
     for _ in 0..2 {
         e.tick().await;
     }
-    assert!(!i.source.exists());
+    assert_eq!(e.grab_row(NEW).cleanup, "kept");
+    assert_untouched(&e, &i);
+}
+
+#[tokio::test]
+async fn a_download_cancelled_and_grabbed_again_is_cleaned_up_like_any_other() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (hash, r) = e.publish(
+        NAME,
+        NAME,
+        vec![(format!("{NAME}.mkv"), mkv(2))],
+        8.0,
+        false,
+    );
+    e.search_results("The Matrix 1999", vec![r]);
+    let (s, v, text) = e
+        .json(
+            e.post("/api/v1/plans")
+                .json(&json!({ "media_id": "movie:tmdb:603", "execute": true })),
+        )
+        .await;
+    assert_eq!(s, 201, "{text}");
+    let first = v["plan"]["execution"]["grabs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.tick().await;
+    cancel(&e, &first, "keep").await;
+    assert_eq!(e.grab_row(&first).cleanup, "kept");
+    let again = grab_again(&e, &first).await;
+    e.tick().await;
+    e.complete(&hash);
+    e.tick().await;
+    assert_eq!(e.grab_row(&again).state, "imported");
+    let source = e.downloads.join(format!("{NAME}/{NAME}.mkv"));
+    assert!(source.is_file());
+    e.seeded(&hash, 3.5, 9000, true);
+    for _ in 0..2 {
+        e.tick().await;
+    }
+    assert!(!source.exists());
+    assert_eq!(e.grab_row(&again).cleanup, "cleaned");
 }
 
 #[tokio::test]

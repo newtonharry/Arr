@@ -1298,6 +1298,15 @@ pub async fn enqueue(st: &AppState, req: EnqueueRequest) -> Result<Grab, Enqueue
             if let Some(g) = dup {
                 return Ok(Err(("duplicate_torrent", format!("the torrent is already tracked by {g}"))));
             }
+            // A torrent that only cancelled downloads left in the client is this one's now, to
+            // clean up like any other. One kept beside a finished download stays kept.
+            tx.execute(
+                "UPDATE grabs SET cleanup = 'none', cleanup_detail = 'grabbed again; that download has the torrent now'
+                 WHERE info_hash = ?1 AND state = 'cancelled' AND cleanup = 'kept'
+                   AND NOT EXISTS (SELECT 1 FROM grabs WHERE info_hash = ?1 AND state IN ('imported', 'failed')
+                                   AND cleanup IN ('seeding', 'disabled', 'blocked', 'kept'))",
+                [&hash],
+            )?;
             tx.execute(
                 "INSERT INTO grabs (id, media_id, target, plan_id, release_ref, info_hash, title, indexer_id, size, quality, revision_version, revision_real, full_season, category, save_path, seed_ratio, seed_time_minutes, remove_completed, remove_failed, origin, payload_kind, payload, state, active, attempts, next_attempt_at, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 'queued', 1, 0, ?23, ?23, ?23)",
@@ -2024,7 +2033,7 @@ const OTHER_USE: &str =
 /// does. A finished one does while its clean-up is off, blocked or was declined, and while its
 /// own share limit and seed goal are not known to be met; one that failed (its import) or was
 /// replaced owes that seeding too, unless it was incomplete. So does one that was cancelled and
-/// kept while `g` used the torrent as well. `t` is the torrent as the
+/// kept, until the torrent is grabbed again with nothing else using it (`enqueue`). `t` is the torrent as the
 /// client reports it, `None` when the client no longer has it (then nothing is left to seed).
 async fn other_use(
     st: &AppState,
@@ -2053,13 +2062,6 @@ async fn other_use(
         // (a download that failed incomplete owes nothing)
         if o.state == "failed" && o.completed_at.is_none() && o.progress.is_none_or(|p| p < 1.0) {
             continue;
-        }
-        // Cancelled and kept before `g` was grabbed, it was taken up again by that.
-        if o.state == "cancelled" && o.cleanup == "kept" {
-            let (kept, grabbed) = (parse_ts(&o.updated_at), parse_ts(&g.created_at));
-            if kept < grabbed {
-                continue;
-            }
         }
         if o.cleanup != "seeding" {
             return Ok(Some(OtherUse::Finished));
