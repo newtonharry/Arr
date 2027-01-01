@@ -63,12 +63,15 @@ sleep 1
 
 # The service manager is a stand-in, so Arr is started here, once, for the health check.
 "$arr" init --state-dir "$state" --listen "127.0.0.1:$port" >/dev/null
-"$arr" serve --config "$state/config.toml" >"$w/serve.log" 2>&1 &
-i=0
-until curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1; do
-	i=$((i + 1)); [ "$i" -lt 30 ] || { cat "$w/serve.log"; fail "Arr didn't start"; }
-	sleep 1
-done
+serve_on() { # serve_on ADDRESS
+	"$arr" serve --config "$state/config.toml" >"$w/serve.log" 2>&1 &
+	i=0
+	until curl -fsS "http://$1:$port/api/v1/health" >/dev/null 2>&1; do
+		i=$((i + 1)); [ "$i" -lt 30 ] || { cat "$w/serve.log"; fail "Arr didn't start"; }
+		sleep 1
+	done
+}
+serve_on 127.0.0.1
 
 echo "== the installer adds the watcher and an updater that knows the request file"
 : >"$calls"
@@ -177,6 +180,13 @@ status_is up_to_date || fail "the updater of a root install wrote no status"
 echo "== no request, no leftover: a daily run leaves no request file behind"
 run_updater "http://127.0.0.1:$oldport/releases" || fail "the daily run failed"
 [ ! -e "$state/update-requested" ] || fail "a daily run made a request file"
+
+echo "== Arr on one address that isn't 127.0.0.1: a re-run asks it there"
+pkill -f "serve --config $w/"
+sleep 1
+sed -i "s/^listen = .*/listen = \"127.0.0.2:$port\"/" "$state/config.toml"
+serve_on 127.0.0.2
+sh "$repo/install.sh" --yes --auto-update --no-at-boot >"$w/out" 2>&1 </dev/null || { cat "$w/out"; fail "a re-run didn't find Arr on its own address"; }
 
 echo "== uninstall.sh --delete-data (dry run): Arr's folder, but not one whose config.toml isn't Arr's"
 mkdir -p "$w/fresh" "$w/other"

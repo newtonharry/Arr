@@ -486,7 +486,7 @@ function Install-Arr {
 		elseif (Confirm 'Install new versions of Arr automatically (checked every hour)?' 'n') { $AutoUpdate = '1' }
 		else { $AutoUpdate = '0' }
 	}
-	$api = "http://127.0.0.1:$Port"
+	$api = "http://$(Get-ApiAddress (Get-Conf $Config 'server' 'listen') $Port)"
 	$log = Join-Path $StateDir 'arr.log'
 
 	# The public address, when remote access is set up; ngrok comes back too after an uninstall
@@ -1626,6 +1626,16 @@ function Find-FFprobe {
 	return $null
 }
 
+# The address to ask Arr on, from its listen setting: the one it listens on, or loopback when that
+# is every address (or can't be told).
+function Get-ApiAddress($listen, $port) {
+	if ("$listen" -match '^(\[[0-9A-Fa-f:.]+\]|[0-9.]+):\d+$') {
+		if ($Matches[1] -eq '[::]') { return "[::1]:$port" }
+		if ($Matches[1] -ne '0.0.0.0') { return "$($Matches[1]):$port" }
+	}
+	return "127.0.0.1:$port"
+}
+
 # Waits up to $seconds for Arr to answer its health check (as $version, if given).
 function Wait-Healthy($api, $version, $seconds) {
 	$deadline = (Get-Date).AddSeconds($seconds)
@@ -1698,7 +1708,22 @@ function Get-ArrAsset($url, $out, $name, $repo, $release, $fallback) {
 	Invoke-WebRequest -UseBasicParsing $asset.url -Headers @{ Accept = 'application/octet-stream' } -OutFile $out
 }
 $arr = Join-Path $BinDir 'arr.exe'
+# Where Arr answers: the address and port it listens on, as its config says now (it may have been
+# edited since this was written), or loopback when that is every address or can't be told.
 $api = "http://127.0.0.1:$Port"
+try {
+	$section = ''
+	foreach ($line in [IO.File]::ReadAllLines((Join-Path $StateDir 'config.toml'))) {
+		if ($line -match '^\s*\[') { $section = $line -replace '#.*$', '' -replace '\s', '' }
+		elseif ($section -eq '[server]' -and $line -match '^\s*listen\s*=\s*["''](\[[0-9A-Fa-f:.]+\]|[0-9.]+):(\d+)["'']') {
+			$at = $Matches[1]
+			$api = "http://127.0.0.1:$($Matches[2])"
+			if ($at -eq '[::]') { $api = "http://[::1]:$($Matches[2])" }
+			elseif ($at -ne '0.0.0.0') { $api = "http://${at}:$($Matches[2])" }
+			break
+		}
+	}
+} catch {}
 # An install that starts at boot has its tasks registered by an administrator, who let you start
 # and stop them. This needs no administrator rights: if Windows still refuses to start the
 # task, ending Arr (as you, it's your process) makes Windows start it again within a minute,

@@ -322,6 +322,12 @@ conf() {
 		}' "$CONFIG" 2>/dev/null || true
 }
 conf_port() { p=$(conf server listen); p=${p##*:}; printf '%s' "${p:-8787}"; }
+# The address to ask Arr on: the one it listens on, or loopback when that is every address.
+conf_host() {
+	h=$(conf server listen); h=${h%:*}
+	case "$h" in "" | 0.0.0.0) h=127.0.0.1 ;; "[::]") h="[::1]" ;; esac
+	printf '%s' "$h"
+}
 # Runs a command as the user Arr runs as (under sudo, not as root).
 as_run() {
 	if [ "$(id -u)" = 0 ] && [ "$RUN_AS" != root ]; then sudo -u "$RUN_AS" "$@"; else "$@"; fi
@@ -1668,10 +1674,12 @@ fi
 UNDO_BIN=0 SNAP=""
 rm -rf "$tmp/snap"
 }
-API="http://127.0.0.1:$PORT"
+API="http://$(conf_host):$PORT"
+# Arr's own API: -g for an IPv6 address, and never through a proxy.
+api_fetch() { fetch -g --noproxy '*' "$@"; }
 healthy() {
 	i=0
-	until fetch --max-time 3 -o /dev/null "$API/api/v1/health" 2>/dev/null; do
+	until api_fetch --max-time 3 -o /dev/null "$API/api/v1/health" 2>/dev/null; do
 		i=$((i + 1))
 		[ $i -lt 30 ] || return 1
 		sleep 1
@@ -1851,11 +1859,26 @@ restart() {
 		fi ;;
 	esac
 }
+# Where Arr answers: the address and port it listens on, as its config says now (it may have been
+# edited since this was written), or loopback when it listens on every address. Only numbers are
+# taken from that file; without a usable answer it is loopback and the port baked in above.
+API="127.0.0.1:$PORT"
+listen=$(owner_sh 'cat "$1"' "$CONFIG" 2>/dev/null | awk '
+	/^[ \t]*\[/ { h = $0; sub(/#.*/, "", h); gsub(/[ \t]/, "", h); cur = h; next }
+	cur == "[server]" && /^[ \t]*listen[ \t]*=/ {
+		sub(/^[^=]*=[ \t]*/, ""); q = substr($0, 1, 1); v = substr($0, 2)
+		print substr(v, 1, index(v, q) - 1); exit }') || listen=
+case "$listen" in
+*[!]0-9A-Fa-f.:[]*) ;;
+0.0.0.0:[0-9]*) API="127.0.0.1:${listen##*:}" ;;
+"[::]:"[0-9]*) API="[::1]:${listen##*:}" ;;
+?*:[0-9]*) API=$listen ;;
+esac
 # Waits up to 30 seconds for Arr to answer its health check as version $1. Each request
 # has its own short timeout, so a server that accepts but never answers can't stall this.
 healthy() {
 	start=$(date +%s)
-	until curl -fsS --max-time 3 "http://127.0.0.1:$PORT/api/v1/health" 2>/dev/null |
+	until curl -fsS -g --noproxy '*' --max-time 3 "http://$API/api/v1/health" 2>/dev/null |
 		grep -q "\"version\": *\"${1#v}\""; do
 		[ $(($(date +%s) - start)) -lt 30 ] || return 1
 		sleep 1
@@ -2041,7 +2064,7 @@ if grep -q '^\[plex\]' "$CONFIG"; then
 	grep -q '^tv = ' "$CONFIG" || media=movies
 	i=0
 	while :; do
-		fetch -X POST -H @"$tmp/api.header" -H "Content-Type: application/json" -d "{\"media\":\"$media\"}" \
+		api_fetch -X POST -H @"$tmp/api.header" -H "Content-Type: application/json" -d "{\"media\":\"$media\"}" \
 			-o "$tmp/boot.json" "$API/api/v1/setup/plex/bootstrap" || die "Plex import failed; see: $logs"
 		grep -q '"done": *true' "$tmp/boot.json" && break
 		i=$((i + 1))
