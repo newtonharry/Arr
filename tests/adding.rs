@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use time::OffsetDateTime;
 use tower::ServiceExt;
+
+const MATRIX: &str = "The.Matrix.1999.1080p.WEB-DL.x264-UM";
+const MATRIX_SEARCH: &str = "The Matrix 1999";
 const RELOADED: &str =
     "The Matrix Reloaded (2003)/The.Matrix.Reloaded.2003.1080p.WEB-DL.x264-OLD.mkv";
 
@@ -23,6 +26,23 @@ async fn patient() -> Exec {
         ..Default::default()
     })
     .await
+}
+
+fn publish(e: &Exec, title: &str, gib: f64) -> (String, Value) {
+    e.publish(
+        title,
+        title,
+        vec![(format!("{title}.mkv"), mkv(2))],
+        gib,
+        false,
+    )
+}
+
+/// The Matrix can be found and fetched.
+fn matrix(e: &Exec) -> String {
+    let (hash, rel) = publish(e, MATRIX, 0.05);
+    e.search_results(MATRIX_SEARCH, vec![rel]);
+    hash
 }
 
 async fn wait_for(what: &str, ready: impl Fn() -> bool) {
@@ -39,6 +59,10 @@ fn searched(e: &Exec, query: &str) -> bool {
     let q = format!("q={}", query.replace(' ', "+"));
     let log = e.mock.lock().unwrap().log.clone();
     log.iter().any(|l| l.split('&').any(|p| p == q))
+}
+
+fn fetched(e: &Exec) -> usize {
+    e.mock.lock().unwrap().downloads.len()
 }
 
 /// Sends a request in-process and drops it once `until` holds, as a server does whose caller
@@ -77,6 +101,34 @@ async fn post(e: &Exec, path: &str, body: Value) -> (u16, Value) {
     (s, v)
 }
 
+async fn queued(e: &Exec) -> usize {
+    get(e, "/api/v1/queue?all=true").await["items"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+async fn active_requests(e: &Exec) -> Vec<String> {
+    get(e, "/api/v1/requests").await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["state"] == "active")
+        .map(|r| r["target"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A stored shadow plan for `media_id`; its id.
+async fn shadow_plan(e: &Exec, media_id: &str) -> String {
+    let (s, v) = post(e, "/api/v1/plans", json!({ "media_id": media_id })).await;
+    assert_eq!(s, 201, "{v}");
+    assert!(
+        v["plan"]["state"].as_str().unwrap().starts_with("shadow_"),
+        "{v}"
+    );
+    v["plan"]["id"].as_str().unwrap().to_string()
+}
+
 #[tokio::test]
 async fn a_restore_dropped_after_the_files_moved_still_records_them() {
     let e = patient().await;
@@ -108,6 +160,51 @@ async fn a_restore_dropped_after_the_files_moved_still_records_them() {
     })
     .await;
     arr::trash::TEST_AT.lock().unwrap().retain(|p| *p != point);
+}
+
+// ------------------------------------------------------------------ executing a stored plan
+
+#[tokio::test]
+async fn executing_a_stored_plan_registers_what_it_could_not_get() {
+    let e = patient().await;
+    let hash = matrix(&e);
+    e.mock.lock().unwrap().torrents.remove(&hash);
+    shadow_plan(&e, "movie:tmdb:603").await;
+    let (s, v) = post(
+        &e,
+        "/api/v1/plans",
+        json!({ "media_id": "movie:tmdb:603", "execute": true }),
+    )
+    .await;
+    assert_eq!((s, v["created"].as_bool()), (200, Some(false)), "{v}");
+    assert_eq!(v["plan"]["execution"]["outcome"], "nothing_queued", "{v}");
+    assert_eq!(active_requests(&e).await, ["movie:tmdb:603"]);
+}
+
+#[tokio::test]
+async fn executing_a_stored_plan_replaces_a_wrong_download() {
+    for by_id in [false, true] {
+        let e = patient().await;
+        let claimed = "The.Matrix.1999.1080p.WEB-DL.x264-FAKE";
+        let inside = "Wrong.Movie.2001.1080p.WEB-DL.x264-FAKE";
+        let files = vec![(format!("{inside}.mkv"), mkv(2))];
+        let (_, mut fake) = e.publish(claimed, inside, files, 0.05, false);
+        fake["seeders"] = json!(900);
+        let (_, good) = publish(&e, MATRIX, 0.05);
+        e.search_results(MATRIX_SEARCH, vec![fake, good]);
+        let id = shadow_plan(&e, "movie:tmdb:603").await;
+        let (s, v) = if by_id {
+            post(&e, &format!("/api/v1/plans/{id}/execute"), Value::Null).await
+        } else {
+            let body = json!({ "media_id": "movie:tmdb:603", "execute": true });
+            post(&e, "/api/v1/plans", body).await
+        };
+        assert!(s == 200 || s == 201, "{v}");
+        assert_eq!(v["plan"]["state"], "download_queued", "{v}");
+        assert_ne!(v["plan"]["id"], id.as_str());
+        assert_eq!(v["plan"]["candidates"][0]["title"], MATRIX, "{v}");
+        assert_eq!(queued(&e).await, 1);
+    }
 }
 
 // ------------------------------------------------------------------ what an add changes

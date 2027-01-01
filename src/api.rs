@@ -544,6 +544,33 @@ impl AppState {
         })
     }
 
+    /// What an explicit execution leaves to do: a payload that contradicted the item (now
+    /// blocklisted) is replaced by a fresh plan right away, and anything else still missing is
+    /// registered to be retried. Returns the plan that stands and whether it is a new one.
+    async fn settle_execution(
+        &self,
+        plan: Plan,
+        revisions: bool,
+        now: OffsetDateTime,
+    ) -> Result<(Plan, bool), ApiError> {
+        if refused_wrong_payload(&plan) {
+            let a = self
+                .acquire(
+                    plan.requested_target,
+                    revisions,
+                    true,
+                    "automatic",
+                    OffsetDateTime::now_utc(),
+                )
+                .await?;
+            return Ok((a.plan, true));
+        }
+        self.track_request(&plan, now)
+            .await
+            .map_err(internal("request"))?;
+        Ok((plan, false))
+    }
+
     async fn track_request(&self, plan: &Plan, now: OffsetDateTime) -> anyhow::Result<()> {
         // A movie that is not available yet stays requested (retried with backoff), and so
         // does a request whose execution refused a candidate for a planned unit that no
@@ -3418,12 +3445,8 @@ async fn create_plan(
             .map_err(internal("active plan lookup"))?
         {
             Some(CreateOutcome::Existing(p)) => {
-                if execute && matches!(p.state, PlanState::ShadowPlanned | PlanState::ShadowPartial)
-                {
-                    let p = st.execute_plan(&p.id, "automatic").await?;
-                    return Ok(plan_response(false, &p));
-                }
-                return Ok(plan_response(false, &p));
+                return execute_created(&st, false, p, execute, canonical_body.revisions, now)
+                    .await;
             }
             Some(_) => return Err(key_reused()),
             None => {}
@@ -3470,35 +3493,32 @@ async fn create_plan(
         CreateOutcome::Existing(p) => (false, p),
         CreateOutcome::IdempotencyConflict => return Err(key_reused()),
     };
-    let plan = if execute
-        && matches!(
-            plan.state,
-            PlanState::ShadowPlanned | PlanState::ShadowPartial
-        ) {
+    execute_created(&st, created, plan, execute, canonical_body.revisions, now).await
+}
+
+/// The rest of `POST /plans`, for a new plan and for the active one it found: executes it when
+/// asked to. The response is the plan that stands at the end.
+async fn execute_created(
+    st: &AppState,
+    created: bool,
+    plan: Plan,
+    execute: bool,
+    revisions: bool,
+    now: OffsetDateTime,
+) -> ApiResult {
+    if !execute {
+        return Ok(plan_response(created, &plan));
+    }
+    let plan = if matches!(
+        plan.state,
+        PlanState::ShadowPlanned | PlanState::ShadowPartial
+    ) {
         st.execute_plan(&plan.id, "automatic").await?
     } else {
         plan
     };
-    if execute && refused_wrong_payload(&plan) {
-        // The chosen payload contradicted the item (now blocklisted): plan a valid
-        // alternative right away; the response is that superseding plan.
-        let a = st
-            .acquire(
-                requested,
-                canonical_body.revisions,
-                true,
-                "automatic",
-                OffsetDateTime::now_utc(),
-            )
-            .await?;
-        return Ok(plan_response(true, &a.plan));
-    }
-    if execute {
-        st.track_request(&plan, now)
-            .await
-            .map_err(internal("request"))?;
-    }
-    Ok(plan_response(created, &plan))
+    let (plan, replaced) = st.settle_execution(plan, revisions, now).await?;
+    Ok(plan_response(created || replaced, &plan))
 }
 
 #[derive(Deserialize)]
@@ -3558,9 +3578,9 @@ async fn cancel_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> A
 async fn execute_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> ApiResult {
     let id = plan_id(p)?;
     let plan = st.execute_plan(&id, "automatic").await?;
-    st.track_request(&plan, OffsetDateTime::now_utc())
-        .await
-        .map_err(internal("request"))?;
+    let (plan, _) = st
+        .settle_execution(plan, false, OffsetDateTime::now_utc())
+        .await?;
     ok(json!({ "plan": plan }))
 }
 
