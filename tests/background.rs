@@ -85,7 +85,9 @@ async fn a_refresh_keeps_a_quality_profile_changed_while_it_was_asking() {
     let (st, now) = (e.state.clone(), OffsetDateTime::now_utc());
     let refresh =
         tokio::spawn(async move { arr::worker::refresh_metadata(&st, Some(id), now).await });
-    reached.notified().await;
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the refresh asks its provider");
     e.state
         .store
         .with(move |c| arr::library::set_quality_profile(c, id, "picked meanwhile", now))
