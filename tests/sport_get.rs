@@ -799,3 +799,61 @@ async fn when_plex_cannot_make_the_library_the_import_still_succeeds_and_says_wh
         "{results:?}"
     );
 }
+
+// ------------------------------------------------------------------ after a failed copy
+
+/// The ids of the events `/feed` says need a person.
+async fn needs_you(e: &Exec) -> usize {
+    let (s, v, body) = e.json(e.get("/api/v1/feed")).await;
+    assert_eq!(s, 200, "{body}");
+    v["needs_you"].as_array().unwrap().len()
+}
+
+#[tokio::test]
+async fn a_failed_copy_needs_nobody_once_its_part_is_filed() {
+    let (e, start) = setup().await;
+    let bad = "UFC.334.Gane.vs.Hokit.Main.Card.720p.WEB-DL.H264-DARKSPORT";
+    let prelims = "UFC.334.Gane.vs.Hokit.Prelims.1080p.WEB-DL.H264-DARKSPORT";
+    let good = main_title("");
+    let (bad_hash, r1) = publish(
+        &e,
+        start,
+        bad,
+        vec![
+            (format!("{bad}.mkv"), mkv(3)),
+            ("setup.exe".into(), b"MZ\x90\x00".to_vec()),
+        ],
+    );
+    let (prelims_hash, r2) = publish(&e, start, prelims, vec![(format!("{prelims}.mkv"), mkv(4))]);
+    let (good_hash, r3) = publish(&e, start, &good, vec![(format!("{good}.mkv"), mkv(5))]);
+    stock(&e, vec![r1, r2, r3]);
+    let v = copies(&e).await;
+    let id = |part: &str, resolution: &str| {
+        v["copies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["part"] == part && c["resolution"] == resolution)
+            .unwrap_or_else(|| panic!("{part} {resolution}: {v}"))["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for (copy, hash, needs) in [
+        (id("main", "720p"), bad_hash, 1),
+        // another part says nothing of this one
+        (id("prelims", "1080p"), prelims_hash, 1),
+        (id("main", "1080p"), good_hash, 0),
+    ] {
+        let (s, _, body) = pick(&e, &copy, true).await;
+        assert_eq!(s, 201, "{body}");
+        e.tick().await;
+        e.complete(&hash);
+        e.tick().await;
+        e.tick().await;
+        assert_eq!(needs_you(&e).await, needs, "after {copy}");
+    }
+    assert_eq!(sport_files(&e).await.len(), 2);
+    let (_, v, body) = e.json(e.get("/api/v1/attention")).await;
+    assert_eq!(v["items"].as_array().map(Vec::len), Some(0), "{body}");
+}
