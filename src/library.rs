@@ -9,7 +9,9 @@
 //! the item => missing; else the snapshot's own flag; else unknown (snapshot series without
 //! per-episode data). Metadata refreshes never set ownership.
 
-use crate::catalog::{AltTitle, Catalog, CatalogIndex, Episode, FileEvidence, Movie, Series};
+use crate::catalog::{
+    AltTitle, Catalog, CatalogIndex, Episode, FileEvidence, Movie, SeasonInfo, Series,
+};
 use crate::ids::{MediaId, SeriesKey};
 use crate::import::rfc3339;
 use crate::quality::Quality;
@@ -17,7 +19,7 @@ use crate::release::Revision;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use time::OffsetDateTime;
 
 /// `episode:<ns>:<id>:<season>:<episode>` for a series id.
@@ -150,7 +152,7 @@ pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
     let mut movies = vec![];
     let mut series = vec![];
     let mut stmt = c.prepare(
-        "SELECT id, kind, data, monitored, managed, origin, scanned_at, adopted_at IS NOT NULL, native_specials, metadata_hold FROM media ORDER BY id",
+        "SELECT id, kind, data, monitored, managed, origin, scanned_at, adopted_at IS NOT NULL, native_specials, metadata_hold, monitor_new FROM media ORDER BY id",
     )?;
     // One row at a time: the stored JSON of the whole catalog is never held at once.
     let mut rows = stmt.query([])?;
@@ -165,6 +167,7 @@ pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
         let adopted: bool = r.get(7)?;
         let specials: i64 = r.get(8)?;
         let hold: Option<String> = r.get(9)?;
+        let follows_new: bool = r.get(10)?;
         let acquisition = crate::catalog::acquisition_state(managed, &origin, adopted);
         // Effective monitoring: only what this server acquires, i.e. adopted items.
         let acquiring = managed && acquisition == "adopted";
@@ -223,6 +226,30 @@ pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            // A season of the episode list that the title's own record does not name (a show
+            // added here, or a season that appeared later) has its flag too. One without any
+            // listed episode is left out: nothing is known about it. Following a show again
+            // leaves the flag of a season that is over as it was; while the show is followed,
+            // such a season counts as monitored when every episode of it is.
+            let listed: BTreeSet<u16> = eps.iter().map(|(e, _)| e.season).collect();
+            for n in listed {
+                let whole = || {
+                    eps.iter()
+                        .filter(|(e, _)| e.season == n)
+                        .all(|(e, _)| e.monitored)
+                };
+                if let Some(flag) = season_monitor.get(&(id.clone(), n))
+                    && s.seasons.iter().all(|x| x.number != n)
+                {
+                    s.seasons.push(SeasonInfo {
+                        number: n,
+                        monitored: *flag || s.monitored && follows_new && whole(),
+                        episode_file_count: None,
+                        episode_count: None,
+                        total_episode_count: None,
+                    });
+                }
+            }
             if !eps.is_empty() {
                 let list = eps
                     .into_iter()

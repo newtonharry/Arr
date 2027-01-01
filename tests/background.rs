@@ -488,3 +488,129 @@ async fn a_changed_file_counts_once_toward_the_mass_missing_guard() {
     let detail = report[1].detail.as_deref().unwrap();
     assert!(detail.contains("retire 10 of 17"), "{detail}");
 }
+
+// ------------------------------------------------------------------ a season's own flag
+
+fn offer(e: &Exec, title: &str) -> FeedItem {
+    let (hash, _) = e.publish(
+        title,
+        title,
+        vec![(format!("{title}.mkv"), mkv(2))],
+        1.5,
+        false,
+    );
+    FeedItem {
+        title: title.into(),
+        guid: format!("guid-{hash}"),
+        url: format!("http://{}/tz/dl/{hash}", e.mock_addr),
+        size: 1_610_612_736,
+        seeders: 20,
+        info_hash: Some(hash),
+        categories: vec![5040],
+        pub_date: "Mon, 26 Oct 2026 08:00:00 +0000".into(),
+    }
+}
+
+async fn sync(e: &Exec, items: &[FeedItem]) -> Value {
+    e.mock
+        .lock()
+        .unwrap()
+        .feeds
+        .insert("1".into(), feed_xml(items));
+    let id = command(e, "rss_sync", None).await;
+    e.tick().await;
+    command_state(e, &id).await["result"].clone()
+}
+
+async fn season_flags(e: &Exec, id: &str) -> Vec<(u64, Value)> {
+    let (_, v, text) = e.json(e.get(&format!("/api/v1/status/{id}"))).await;
+    v["seasons"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{text}"))
+        .iter()
+        .map(|s| (s["number"].as_u64().unwrap(), s["monitored"].clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_season_pack_is_taken_from_rss_only_for_a_monitored_season() {
+    let e = start_exec(ExecOptions::default()).await;
+    // Season 2 has one listed episode so far.
+    let eps = [(1, 1), (2, 1)]
+        .map(|(s, n)| json!({ "season": s, "number": n, "name": format!("Ep {n}"), "type": "regular", "airstamp": "2012-01-01T02:00:00+00:00", "runtime": 45 }));
+    e.mock
+        .lock()
+        .unwrap()
+        .tvmaze_extra
+        .insert("9100".into(), eps.to_vec());
+    // All of season 1, and one episode of season 2.
+    e.add("season:tvdb:999100:1").await;
+    e.add("episode:tvdb:999100:2:1").await;
+    let pack = offer(&e, "Backlog.Show.S02.1080p.WEB-DL.x264-RSS");
+    let r = sync(&e, std::slice::from_ref(&pack)).await;
+    assert_eq!(
+        (&r["grabbed"], &r["ignored"]),
+        (&json!(0), &json!(1)),
+        "{r}"
+    );
+    assert_eq!(
+        season_flags(&e, "series:tvdb:999100").await,
+        [(1, json!(true)), (2, json!(false))]
+    );
+    // The episode itself, and a pack of the season that is monitored, are still taken.
+    let wanted = [
+        pack,
+        offer(&e, "Backlog.Show.S02E01.1080p.WEB-DL.x264-RSS"),
+        offer(&e, "Backlog.Show.S01.1080p.WEB-DL.x264-RSS"),
+    ];
+    let r = sync(&e, &wanted).await;
+    assert_eq!(
+        (&r["grabbed"], &r["ignored"]),
+        (&json!(2), &json!(1)),
+        "{r}"
+    );
+}
+
+/// A show followed (again) once its season is over: the season's own flag
+/// stays off, but every episode of it is wanted, so a pack of it is still taken.
+#[tokio::test]
+async fn a_followed_show_still_gets_a_pack_of_a_season_it_wants_all_of() {
+    let e = start_exec(ExecOptions::default()).await;
+    e.mock.lock().unwrap().tvmaze_extra.insert(
+        "9100".into(),
+        vec![json!({ "season": 1, "number": 1, "name": "Ep 1", "type": "regular", "airstamp": "2012-01-01T02:00:00+00:00", "runtime": 45 })],
+    );
+    e.add("episode:tvdb:999100:1:1").await;
+    let id: arr::ids::MediaId = "series:tvdb:999100".parse().unwrap();
+    let now = OffsetDateTime::now_utc();
+    e.state
+        .store
+        .with(move |c| arr::library::set_following(c, id, true, now))
+        .await
+        .unwrap();
+    e.state.reload_index().await.unwrap();
+    assert_eq!(
+        season_flags(&e, "series:tvdb:999100").await,
+        [(1, json!(true))]
+    );
+    let r = sync(&e, &[offer(&e, "Backlog.Show.S01.1080p.WEB-DL.x264-RSS")]).await;
+    assert_eq!(r["grabbed"], 1, "{r}");
+}
+
+/// A season row without any listed episode says nothing about what is owned: such a season is
+/// still planned from the provider's list, as it was.
+#[tokio::test]
+async fn a_season_without_listed_episodes_is_planned_as_before() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (s, _, text) = e
+        .json(
+            e.patch("/api/v1/library/season:tvdb:372264:3")
+                .json(&json!({ "monitored": true })),
+        )
+        .await;
+    assert_eq!(s, 200, "{text}");
+    let index = e.state.index();
+    let s = index.series(arr::ids::SeriesKey::Tvdb(372264)).unwrap();
+    let listed: Vec<(u16, bool)> = s.seasons.iter().map(|x| (x.number, x.monitored)).collect();
+    assert_eq!(listed, [(1, true), (2, true)]);
+}
