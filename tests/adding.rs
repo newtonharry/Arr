@@ -110,6 +110,21 @@ async fn a_restore_dropped_after_the_files_moved_still_records_them() {
     arr::trash::TEST_AT.lock().unwrap().retain(|p| *p != point);
 }
 
+// ------------------------------------------------------------------ what an add changes
+
+#[tokio::test]
+async fn getting_a_whole_show_after_a_part_of_it_follows_new_seasons() {
+    for path in ["/api/v1/quick-add", "/api/v1/library"] {
+        let e = patient().await;
+        e.add("season:tvdb:999005:2").await;
+        let show = "/api/v1/show/series:tvdb:999005";
+        assert_eq!(get(&e, show).await["following"], false);
+        let (s, v) = post(&e, path, json!({ "media_id": "series:tvdb:999005" })).await;
+        assert!(s == 200 || s == 201, "{v}");
+        assert_eq!(get(&e, show).await["following"], true, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn a_rejected_season_or_episode_changes_nothing() {
     let e = patient().await;

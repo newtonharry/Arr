@@ -91,7 +91,9 @@ response bodies or credentials.
     other seasons stay unmonitored, and seasons that appear later are not monitored.
   - **Active series.** For a series that is already *active* here (managed, monitored and,
     adopted), only the requested scope is added and its other choices
-    are untouched. A series that is not active is re-activated with exactly the requested
+    are untouched. Adding the whole series again (unless `monitor` is `none`) also follows it:
+    episodes that have not aired and seasons that appear later are monitored. A series that is
+    not active is re-activated with exactly the requested
     scope. That covers a new series, a released one, or one that is unmonitored. Any dormant
     flags it carried are cleared first. `monitor` and `monitored: false` are refused for
     scoped adds (use PATCH).

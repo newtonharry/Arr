@@ -2465,7 +2465,7 @@ async fn add_title(st: &Arc<AppState>, body: AddBody, level: Option<&str>) -> Ap
             } else {
                 MonitorMode::All
             });
-            let (sid, created, _) = ensure_series(
+            let (sid, created, activated) = ensure_series(
                 st,
                 &l,
                 key,
@@ -2476,6 +2476,19 @@ async fn add_title(st: &Arc<AppState>, body: AddBody, level: Option<&str>) -> Ap
                 now,
             )
             .await?;
+            if !activated && monitor != MonitorMode::None {
+                // Active already, perhaps for one season only: the whole show also means
+                // what has not aired yet. What is chosen of the aired episodes stays.
+                st.store
+                    .with(move |c| {
+                        if !library::following(c, sid)? {
+                            library::set_following(c, sid, true, now)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(internal("follow"))?;
+            }
             if let Some(p) = level {
                 options::set_profile(st, sid, p).await?;
             }

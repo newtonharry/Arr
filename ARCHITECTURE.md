@@ -171,7 +171,7 @@ scans the item's folder, then searches (the default).
 
 - **Scoped add.** A new series added for one season or episode monitors only that scope.
   Seasons that appear later are not monitored (`media.monitor_new = 0`). An existing
-  series keeps its other choices.
+  series keeps its other choices. Adding the whole series later turns following new episodes on.
 - **Concurrency.** Library mutations (add, `PATCH`, `DELETE`) are serialised by one lock,
   so a release cannot fall between another request's check and its change.
 - **Grabs and releases.** Every grab re-reads adoption from the stored
