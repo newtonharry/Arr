@@ -446,7 +446,7 @@ pub async fn search_event(
         .collect();
     indexers.sort_unstable();
     indexers.dedup();
-    let mut releases: Vec<ProwlarrRelease> = fetched.found.into_iter().map(|(r, _)| r).collect();
+    let mut releases: Vec<ProwlarrRelease> = fetched.one_copy_each();
     // Only what can be read is kept: the rest of a very long list is not an answer about one
     // event, and is not stored.
     let over = releases.len() > MAX_JUDGED;

@@ -322,6 +322,68 @@ fn publish(e: &Exec, second: &Shared, title: &str) -> (String, Value) {
 
 const E02: &str = "Slow.Horses.S01E02.1080p.WEB-DL.x264-TWO";
 
+#[tokio::test]
+async fn a_torrent_two_indexers_list_is_judged_by_each_ones_copy() {
+    let (e, addr, second) = two_indexers("", "").await;
+    let (h, first) = publish(&e, &second, E02);
+    let link = format!("http://{addr}/dl/{h}");
+    second.lock().unwrap().items = vec![xml(&Item {
+        title: E02,
+        hash: &h,
+        seeders: 30,
+        link: Some(link.clone()),
+        ..Item::default()
+    })];
+    let releases = || async {
+        let (s, v, text) = e
+            .json(e.get("/api/v1/media/episode:tvdb:372264:1:2/releases?refresh=true"))
+            .await;
+        assert_eq!(s, 200, "{text}");
+        let list = v["releases"].as_array().unwrap().clone();
+        assert_eq!(list.len(), 1, "one release, however many list it: {text}");
+        assert!(
+            v["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|q| q["unique_results"] == 1)
+        );
+        list[0].clone()
+    };
+    // More seeders at indexer 1, but nothing to download there.
+    let mut no_link = first.clone();
+    no_link["seeders"] = json!(500);
+    no_link["downloadUrl"] = Value::Null;
+    e.search_results("Slow Horses S01E02", vec![no_link]);
+    let r = releases().await;
+    assert_eq!(
+        (&r["indexer"]["id"], &r["decision"]["approved"]),
+        (&json!(2), &json!(true)),
+        "{r}"
+    );
+    // Both can be downloaded: more seeders win.
+    let mut thick = first.clone();
+    thick["seeders"] = json!(500);
+    e.search_results("Slow Horses S01E02", vec![thick.clone()]);
+    let r = releases().await;
+    assert_eq!(r["indexer"]["id"], 1, "{r}");
+    // Indexer 2 has more seeders, but asks for more seeding than Arr would do for it.
+    second.lock().unwrap().items = vec![xml(&Item {
+        title: E02,
+        hash: &h,
+        seeders: 900,
+        link: Some(link),
+        attrs: &[("minimumratio", "50")],
+        ..Item::default()
+    })];
+    let r = releases().await;
+    assert_eq!(
+        (&r["indexer"]["id"], &r["decision"]["approved"]),
+        (&json!(1), &json!(true)),
+        "{r}"
+    );
+}
+
 async fn sync(e: &Exec) -> arr::rss::SyncReport {
     arr::rss::sync(&e.state, time::OffsetDateTime::now_utc(), true)
         .await
@@ -339,6 +401,43 @@ fn recent(e: &Exec) -> Vec<(String, String, String)> {
             Ok(rows)
         })
         .unwrap()
+}
+
+#[tokio::test]
+async fn rss_grabs_the_copy_that_can_be_grabbed() {
+    let (e, addr, second) = two_indexers("", "").await;
+    let (h, _) = publish(&e, &second, E02);
+    // Indexer 1 lists the torrent first, with nobody seeding it.
+    e.mock.lock().unwrap().feeds.insert(
+        "1".into(),
+        feed_xml(&[FeedItem {
+            title: E02.into(),
+            guid: "one".into(),
+            url: format!("http://{}/tz/dl/{h}", e.mock_addr),
+            size: 1_600_000_000,
+            seeders: 0,
+            info_hash: Some(h.clone()),
+            categories: vec![5040],
+            pub_date: "Mon, 26 Oct 2026 08:00:00 +0000".into(),
+        }]),
+    );
+    second.lock().unwrap().items = vec![xml(&Item {
+        title: E02,
+        hash: &h,
+        link: Some(format!("http://{addr}/dl/{h}")),
+        ..Item::default()
+    })];
+    let r = sync(&e).await;
+    assert_eq!(
+        (r.items, r.matched, r.grabbed, r.rejected, r.deferred),
+        (1, 1, 1, 0, 0),
+        "{:?}",
+        recent(&e)
+    );
+    assert_eq!(recent(&e).len(), 1);
+    assert_eq!(recent(&e)[0].1, "grabbed");
+    let again = sync(&e).await;
+    assert_eq!((again.already_grabbed, again.grabbed), (1, 0));
 }
 
 // ---- an episode's own title

@@ -284,10 +284,39 @@ fn ascii_fold(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether `new` should replace `old`, two copies of one release: more seeders win (a count
-/// beats an unknown one), then the later publish date (RFC 3339, UTC). A tie keeps `old`.
-fn fresher_copy(new: &ProwlarrRelease, old: &ProwlarrRelease) -> bool {
-    (new.seeders, new.publish_date.as_deref()) > (old.seeders, old.publish_date.as_deref())
+/// Whether `new` should replace `old`, two copies of one release: one that can be downloaded
+/// wins, then more seeders (a count beats an unknown one), then the later publish date (RFC
+/// 3339, UTC). A tie keeps `old`.
+pub(crate) fn fresher_copy(new: &ProwlarrRelease, old: &ProwlarrRelease) -> bool {
+    let rank = |r: &ProwlarrRelease| {
+        (
+            r.download_url.is_some() || r.magnet_url.is_some(),
+            r.seeders,
+            r.publish_date.clone(),
+        )
+    };
+    rank(new) > rank(old)
+}
+
+/// Keeps one candidate per release, the best-ranked copy, with every query that found any.
+fn one_per_release(ranked: Vec<Candidate>) -> Vec<Candidate> {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<Candidate> = vec![];
+    for c in ranked {
+        match at.get(&c.release_ref) {
+            Some(&i) => {
+                let by = &mut out[i].found_by;
+                by.extend(c.found_by);
+                by.sort_unstable();
+                by.dedup();
+            }
+            None => {
+                at.insert(c.release_ref.clone(), out.len());
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// One query per target (plus an ASCII-folded variant for non-ASCII titles).
@@ -383,10 +412,30 @@ pub fn profile_for<'a>(
 }
 
 /// What `fetch` returns: one `QueryView` per (query, indexer) and every unique release found,
-/// with the indexes of the queries that found it.
+/// with the indexes of the queries that found it. A torrent that several indexers list is there
+/// once for each of them: their rules differ, so which copy to use is decided after judging.
 pub struct Fetched {
     pub queries: Vec<QueryView>,
     pub found: Vec<(ProwlarrRelease, Vec<usize>)>,
+}
+
+impl Fetched {
+    /// One copy of each release, for a caller that does not judge a copy by its indexer.
+    pub fn one_copy_each(self) -> Vec<ProwlarrRelease> {
+        let mut at: HashMap<String, usize> = HashMap::new();
+        let mut out: Vec<ProwlarrRelease> = vec![];
+        for (r, _) in self.found {
+            match at.get(&r.dedupe_key()) {
+                Some(&i) if fresher_copy(&r, &out[i]) => out[i] = r,
+                Some(_) => {}
+                None => {
+                    at.insert(r.dedupe_key(), out.len());
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Sends `texts` to every usable indexer of `media` (native: one request per query and
@@ -546,7 +595,7 @@ pub async fn fetch(
 
     let mut queries = vec![];
     let mut first_error: Option<(UpstreamError, String)> = None;
-    let mut by_key: HashMap<String, usize> = HashMap::new();
+    let mut by_key: HashMap<(String, Option<i64>), usize> = HashMap::new();
     let mut found: Vec<(ProwlarrRelease, Vec<usize>)> = vec![];
     for (i, (job, outcome)) in jobs.iter().zip(outcomes).enumerate() {
         let (req, label) = (&job.req, &job.label);
@@ -588,7 +637,12 @@ pub async fn fetch(
                 }
                 view.pages_fetched = o.pages_fetched;
                 view.raw_results = o.raw_count;
-                view.unique_results = o.releases.len();
+                view.unique_results = o
+                    .releases
+                    .iter()
+                    .map(ProwlarrRelease::dedupe_key)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
                 view.truncated_by_page_limit = o.truncated_by_page_limit;
                 if o.partial_error.is_none() && o.truncated_by_page_limit {
                     view.status = "truncated".into();
@@ -607,12 +661,11 @@ pub async fn fetch(
                     );
                 }
                 for r in o.releases.iter() {
-                    let k = r.dedupe_key();
+                    let k = r.copy_key();
                     match by_key.get(&k) {
                         Some(&j) => {
                             found[j].1.push(i);
-                            // The same torrent from two indexers (same info-hash): keep
-                            // the copy with more seeders, then the fresher one.
+                            // The same indexer's answer to another query: keep the better one.
                             if fresher_copy(r, &found[j].0) {
                                 found[j].0 = r.clone();
                             }
@@ -744,7 +797,7 @@ pub async fn run(
     rank(&mut candidates, prefer_revision);
     Ok(SearchRun {
         queries,
-        candidates,
+        candidates: one_per_release(candidates),
         blockers,
     })
 }

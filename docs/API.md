@@ -614,8 +614,9 @@ cannot be searched appear with status `unavailable`. `completeness.provider` is 
 `complete` (every indexer answered in full; an explicit "no results" counts) or `incomplete`
 (issues `query_failed`, `page_failed`, `page_limit`, `indexer_unavailable`,
 `empty_unconfirmed`, each with its `indexer`). Through Prowlarr it stays `unverified`. The same
-torrent (info-hash) from several indexers is one candidate: the copy with more seeders, then
-the later publish date, is kept, and `found_by` lists every query that returned it. A
+torrent (info-hash) from several indexers is one candidate: each indexer's copy is judged by
+that indexer's rules, the best-ranked one is kept, and `found_by` lists every query that
+returned it. A
 release whose tracker seed requirement (Torznab `minimumratio`/`minimumseedtime`) the
 indexer's seed goal cannot meet is rejected `seed_requirement_unmet`.
 

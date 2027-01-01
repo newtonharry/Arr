@@ -118,6 +118,11 @@ impl ProwlarrRelease {
             self.size.unwrap_or(0)
         )
     }
+
+    /// Identity of one indexer's copy of the release.
+    pub fn copy_key(&self) -> (String, Option<i64>) {
+        (self.dedupe_key(), self.indexer_id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -363,7 +368,7 @@ impl ProwlarrClient {
             let full_page = batch.len() >= self.cfg.page_size as usize;
             let mut new = 0;
             for r in batch {
-                if seen.insert(r.dedupe_key()) {
+                if seen.insert(r.copy_key()) {
                     releases.push(r);
                     new += 1;
                 }
