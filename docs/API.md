@@ -878,7 +878,11 @@ Queue actions:
   - `poll_downloads`, `cleanup_downloads`;
   - `plex_refresh` (needs a media_id).
 
-  Commands are leased, retried up to 3 times on outages, and requeued after a restart.
+  Commands are leased, tried up to 3 times when they fail, and requeued after a restart.
+  `search` and `search_missing` outlive an outage: they stay `queued` and are tried again after
+  a growing wait (1 minute, doubling to at most an hour; `result.next_attempt_at`) until
+  `request_expiry_days` after they were asked for. Posting the same command again tries it at
+  once. A unit that met an outage goes after the others.
   Follow them with `GET /api/v1/commands` and `GET /api/v1/commands/{id}` (`state`, `result`).
 - **`GET /api/v1/system/tasks`** shows each scheduled task (`downloads`, `rss_sync`,
   `requests`, `refresh_metadata`, `rescan`, `prune`, `bin`, `sports`) with its last start, finish, status and

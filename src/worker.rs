@@ -50,6 +50,11 @@ pub const TASKS: &[&str] = &[
 ];
 const COMMAND_LEASE: Duration = Duration::from_secs(15 * 60);
 const MAX_COMMAND_ATTEMPTS: i64 = 3;
+/// First wait of a search command that met an outage (doubles with each try that meets one).
+const OUTAGE_RETRY: Duration = Duration::from_secs(60);
+const OUTAGE_RETRY_MAX: Duration = Duration::from_secs(3_600);
+/// Longest wait of an explicit request between tries that met an outage.
+const REQUEST_OUTAGE_MAX: Duration = Duration::from_secs(6 * 3_600);
 const COMMANDS_PER_PASS: usize = 4;
 const METADATA_PER_RUN: usize = 25;
 
@@ -227,6 +232,22 @@ pub fn queue_command(
     Ok(id)
 }
 
+/// As `queue_command`, for a person who asks: a command that is waiting out an outage is tried
+/// again at the next pass.
+pub fn ask_command(
+    c: &Connection,
+    name: &str,
+    media_id: Option<MediaId>,
+    now: &str,
+) -> Result<String> {
+    let id = queue_command(c, name, media_id, now)?;
+    c.execute(
+        "UPDATE commands SET next_attempt_at = NULL WHERE id = ?1 AND state = 'queued'",
+        [&id],
+    )?;
+    Ok(id)
+}
+
 /// A command as stored. It has no `Serialize`: a client only ever gets `PublicCommand`, which
 /// `public()` makes (so a route cannot return a stored row by accident).
 #[derive(Debug, Clone)]
@@ -240,6 +261,8 @@ pub struct Command {
     pub finished_at: Option<String>,
     pub result: Option<Value>,
     pub attempts: i64,
+    /// Tries in a row that met an outage.
+    outages: i64,
 }
 
 impl Command {
@@ -311,11 +334,12 @@ fn command_row(r: &rusqlite::Row) -> rusqlite::Result<Command> {
             .get::<_, Option<String>>(7)?
             .and_then(|s| serde_json::from_str(&s).ok()),
         attempts: r.get(8)?,
+        outages: r.get(9)?,
     })
 }
 
 const COMMAND_COLUMNS: &str =
-    "id, name, media_id, state, created_at, started_at, finished_at, result, attempts";
+    "id, name, media_id, state, created_at, started_at, finished_at, result, attempts, outages";
 
 pub fn get_command(c: &Connection, id: &str) -> Result<Option<Command>> {
     Ok(c.query_row(
@@ -719,8 +743,8 @@ async fn prune(st: &AppState, now: OffsetDateTime) -> Result<Value> {
         .await
 }
 
-/// Claims the oldest queued command not already run in this pass (batched commands
-/// continue in later passes, so other work is never starved).
+/// Claims the oldest queued command that is due and not already run in this pass (batched
+/// commands continue in later passes, so other work is never starved).
 async fn claim(
     st: &AppState,
     now: OffsetDateTime,
@@ -731,8 +755,8 @@ async fn claim(
         .with(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let id: Option<String> = {
-                let mut stmt = tx.prepare("SELECT id FROM commands WHERE state = 'queued' ORDER BY created_at, id")?;
-                let ids = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut stmt = tx.prepare("SELECT id FROM commands WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) ORDER BY created_at, id")?;
+                let ids = stmt.query_map([&now_s], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 ids.into_iter().find(|i| !exclude.contains(i))
             };
             let Some(id) = id else { return Ok(None) };
@@ -752,6 +776,14 @@ pub(crate) enum CommandOutcome {
     /// More work remains (batched commands): back to the queue.
     Continue(Value),
     Retry(String),
+    /// A search met an outage: tried again after a growing wait, until an explicit request
+    /// would expire too. `progressed`: something was searched first, so the waits start over.
+    /// `keep`: what the next try needs to know (an object, part of the stored result).
+    Wait {
+        error: String,
+        progressed: bool,
+        keep: Value,
+    },
     Failed(String),
 }
 
@@ -764,22 +796,39 @@ async fn finish(
     let id = cmd.id.clone();
     let now_s = ts(now);
     let attempts = cmd.attempts;
+    let expired =
+        parse_ts(&cmd.created_at).is_some_and(|t| now >= t + st.cfg.automation.request_expiry);
+    let before = cmd.outages;
     st.store
         .with(move |c| {
             match outcome {
+                CommandOutcome::Wait { error, progressed, keep } if !expired => {
+                    let outages = if progressed { 1 } else { before + 1 };
+                    let next = ts(now + doubled(OUTAGE_RETRY, outages - 1, OUTAGE_RETRY_MAX));
+                    let mut result = keep;
+                    result["error"] = json!(error);
+                    result["retrying"] = json!(true);
+                    result["next_attempt_at"] = json!(next);
+                    c.execute(
+                        "UPDATE commands SET state = 'queued', outages = ?2, next_attempt_at = ?3, result = ?4, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
+                        params![id, outages, next, result.to_string()],
+                    )?
+                }
                 CommandOutcome::Done(v) => c.execute(
                     "UPDATE commands SET state = 'completed', finished_at = ?2, result = ?3, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
                     params![id, now_s, v.to_string()],
                 )?,
                 CommandOutcome::Continue(v) => c.execute(
-                    "UPDATE commands SET state = 'queued', result = ?2, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
+                    "UPDATE commands SET state = 'queued', attempts = 0, outages = 0, next_attempt_at = NULL, result = ?2, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
                     params![id, v.to_string()],
                 )?,
                 CommandOutcome::Retry(e) if attempts + 1 < MAX_COMMAND_ATTEMPTS => c.execute(
                     "UPDATE commands SET state = 'queued', attempts = attempts + 1, result = ?2, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
                     params![id, json!({ "error": e, "retrying": true }).to_string()],
                 )?,
-                CommandOutcome::Retry(e) | CommandOutcome::Failed(e) => c.execute(
+                CommandOutcome::Retry(e)
+                | CommandOutcome::Wait { error: e, .. }
+                | CommandOutcome::Failed(e) => c.execute(
                     "UPDATE commands SET state = 'failed', finished_at = ?2, result = ?3, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
                     params![id, now_s, json!({ "error": e }).to_string()],
                 )?,
@@ -789,21 +838,55 @@ async fn finish(
         .await
 }
 
+/// `base` doubled `times` times, at most `max`.
+fn doubled(base: Duration, times: i64, max: Duration) -> Duration {
+    (base * (1u32 << times.clamp(0, 10) as u32)).min(max)
+}
+
+/// The units whose search met an outage in this command's earlier tries, the latest last. They
+/// go after the others, so one that can never be searched does not keep the rest waiting.
+fn put_off(cmd: &Command) -> Vec<MediaId> {
+    cmd.result
+        .as_ref()
+        .and_then(|r| r["put_off"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str()?.parse().ok())
+        .collect()
+}
+
 async fn run_command(st: &AppState, cmd: &Command, now: OffsetDateTime) -> CommandOutcome {
     let media: Option<MediaId> = cmd.media_id.as_deref().and_then(|m| m.parse().ok());
     let r: Result<CommandOutcome> = async {
         Ok(match cmd.name.as_str() {
             "search" => {
                 let Some(id) = media else { return Ok(CommandOutcome::Failed("search needs a media_id".into())) };
-                let targets = search_targets(st, id, now);
-                if targets.is_empty() {
+                // What an earlier try searched before it met an outage is not searched again.
+                let mut results: Vec<Value> = cmd
+                    .result
+                    .as_ref()
+                    .and_then(|r| r["results"].as_array().cloned())
+                    .unwrap_or_default();
+                let earlier = results.len();
+                let mut targets = search_targets(st, id, now);
+                targets.retain(|t| results.iter().all(|r| r["target"] != json!(t)));
+                if targets.is_empty() && results.is_empty() {
                     return Ok(CommandOutcome::Done(json!({ "searched": 0, "note": "nothing wanted for this item" })));
                 }
-                let mut results = vec![];
+                let mut put_off = put_off(cmd);
+                targets.sort_by_key(|t| put_off.iter().position(|p| p == t));
                 for t in targets {
                     match st.acquire(t, false, true, "automatic", now).await {
                         Ok(a) => results.push(json!({ "target": t, "plan_id": a.plan.id, "state": a.plan.state, "grabs": a.plan.execution.grabs })),
-                        Err(e) if is_outage(&e) => return Ok(CommandOutcome::Retry(e.message)),
+                        Err(e) if is_outage(&e) => {
+                            put_off.retain(|p| *p != t);
+                            put_off.push(t);
+                            return Ok(CommandOutcome::Wait {
+                                error: e.message,
+                                progressed: results.len() > earlier,
+                                keep: json!({ "results": results, "put_off": put_off }),
+                            });
+                        }
                         Err(e) => results.push(json!({ "target": t, "error": { "code": e.code, "message": e.message } })),
                     }
                 }
@@ -931,8 +1014,8 @@ pub(crate) fn aired(date: Option<&str>, now: OffsetDateTime) -> bool {
 }
 
 /// Explicit backlog search: wanted units grouped by season, searched in batches of
-/// `searches_per_run` per pass (oldest-searched first), until every unit has been searched
-/// once since the command was created.
+/// `searches_per_run` per pass (oldest-searched first, those that met an outage last), until
+/// every unit has been searched once since the command was created.
 async fn search_missing(
     st: &AppState,
     cmd: &Command,
@@ -1002,6 +1085,8 @@ async fn search_missing(
     }
     let mut order: Vec<(MediaId, Option<String>)> = groups.into_values().collect();
     order.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    let mut put_off = put_off(cmd);
+    order.sort_by_key(|(t, _)| put_off.iter().position(|p| p == t));
     let total = order.len();
     let batch: Vec<MediaId> = order
         .into_iter()
@@ -1016,7 +1101,18 @@ async fn search_missing(
                 searched += 1;
                 grabbed += a.plan.execution.grabs.len();
             }
-            Err(e) if is_outage(&e) => return Ok(CommandOutcome::Retry(e.message)),
+            Err(e) if is_outage(&e) => {
+                put_off.retain(|p| p != t);
+                put_off.push(*t);
+                return Ok(CommandOutcome::Wait {
+                    error: e.message,
+                    progressed: searched > 0,
+                    keep: json!({
+                        "searched_this_pass": searched, "grabbed_this_pass": grabbed,
+                        "remaining_units": total - searched, "put_off": put_off,
+                    }),
+                });
+            }
             Err(_) => searched += 1,
         }
         // Mark every wanted unit of the group as searched by this command.
@@ -1040,7 +1136,11 @@ async fn search_missing(
             .await?;
     }
     let left = total.saturating_sub(batch.len());
-    let v = json!({ "searched_this_pass": searched, "grabbed_this_pass": grabbed, "remaining_units": left });
+    let mut v = json!({ "searched_this_pass": searched, "grabbed_this_pass": grabbed, "remaining_units": left });
+    put_off.retain(|p| !batch.contains(p));
+    if !put_off.is_empty() {
+        v["put_off"] = json!(put_off);
+    }
     Ok(if left > 0 {
         CommandOutcome::Continue(v)
     } else {

@@ -419,7 +419,8 @@ The worker is one loop per process. It wakes on a notification or every `poll_se
 pass:
 
 1. runs up to 4 queued commands. Commands are leased, and a batched command continues in
-   later passes, so user requests never starve;
+   later passes, so user requests never starve. A search command that meets an outage waits
+   (1 minute, doubling to an hour) and goes on with the units it had not searched;
 2. runs the downloads pass: submit, poll, import, cleanup, plan states;
 3. runs due tasks: `rss_sync`, `requests`, `refresh_metadata` (fresh TVmaze episode
    lists and TMDB movie release evidence, 25 items per run each), `rescan`, `prune`, `bin`,

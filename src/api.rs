@@ -2539,7 +2539,7 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
                     let n = rfc3339(now);
                     let cmd = st
                         .store
-                        .with(move |c| worker::queue_command(c, "search", Some(scope), &n))
+                        .with(move |c| worker::ask_command(c, "search", Some(scope), &n))
                         .await
                         .map_err(internal("command"))?;
                     st.worker.notify.notify_one();
@@ -3856,7 +3856,7 @@ async fn command_create(State(st): St, ApiJson(body): ApiJson<CommandBody>) -> A
     let (id, cmd) = st
         .store
         .with(move |c| {
-            let id = worker::queue_command(c, &name, media, &now)?;
+            let id = worker::ask_command(c, &name, media, &now)?;
             Ok((id.clone(), worker::get_command(c, &id)?))
         })
         .await
