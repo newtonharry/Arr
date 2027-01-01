@@ -652,7 +652,7 @@ async fn process(
             .indexer_id
             .and_then(|i| u32::try_from(i).ok())
             .and_then(|i| settings.indexer(media, i))
-            .is_some_and(|ix| ix.enable_rss)
+            .is_some_and(|ix| ix.enable_rss && rss_enabled(settings, media))
         {
             refuse(
                 &r,

@@ -440,6 +440,46 @@ async fn rss_grabs_the_copy_that_can_be_grabbed() {
     assert_eq!((again.already_grabbed, again.grabbed), (1, 0));
 }
 
+#[tokio::test]
+async fn rss_turned_off_for_movies_leaves_movies_in_a_shared_feed_alone() {
+    let (e, _, second) = two_indexers("", "rss_sync_interval_minutes = 0\n").await;
+    let film = "The.Matrix.1999.1080p.WEB-DL.x264-TWO";
+    let (h, _) = e.publish(
+        film,
+        film,
+        vec![(format!("{film}.mkv"), mkv(2))],
+        8.0,
+        false,
+    );
+    let (h2, _) = publish(&e, &second, E02);
+    // No category says what the item is: its name does.
+    let item = |title: &str, h: &str, gib: f64| FeedItem {
+        title: title.into(),
+        guid: h.into(),
+        url: format!("http://{}/tz/dl/{h}", e.mock_addr),
+        size: (gib * 1024.0 * 1024.0 * 1024.0) as i64,
+        seeders: 20,
+        info_hash: Some(h.into()),
+        categories: vec![],
+        pub_date: "Mon, 26 Oct 2026 08:00:00 +0000".into(),
+    };
+    e.mock.lock().unwrap().feeds.insert(
+        "1".into(),
+        feed_xml(&[item(film, &h, 8.0), item(E02, &h2, 1.5)]),
+    );
+    let r = sync(&e).await;
+    assert_eq!((r.grabbed, r.ignored), (1, 1), "{:?}", recent(&e));
+    let seen = recent(&e);
+    assert!(
+        seen.iter().any(|(t, s, _)| t == film && s == "ignored"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|(t, s, _)| t == E02 && s == "grabbed"),
+        "{seen:?}"
+    );
+}
+
 // ---- an episode's own title
 
 /// A show with an English-only profile whose episodes have titles that look like markers.
