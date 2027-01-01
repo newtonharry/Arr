@@ -319,6 +319,24 @@ fn one_per_release(ranked: Vec<Candidate>) -> Vec<Candidate> {
     out
 }
 
+/// Reads a release name for `target`, whose known episode titles are not taken for markers.
+pub fn parse_for(target: &Target, name: &str) -> ParsedRelease {
+    let parsed = release::parse(name);
+    let (
+        Target::Season(s) | Target::Episode { season: s, .. },
+        release::Numbering::Episodes { season, episodes },
+    ) = (target, &parsed.numbering)
+    else {
+        return parsed;
+    };
+    let titles: Vec<&str> = episodes
+        .iter()
+        .filter(|_| *season == s.season)
+        .filter_map(|n| s.episode(*n)?.title.as_deref())
+        .collect();
+    release::parse_episode(name, &titles)
+}
+
 /// One query per target (plus an ASCII-folded variant for non-ASCII titles).
 ///
 /// A native "(YYYY)" disambiguator ("WAR (2026)", "Doctor Who (2005)") stays in TV queries as
@@ -764,7 +782,7 @@ pub async fn run(
     let mut candidates: Vec<Candidate> = found
         .into_iter()
         .map(|(release, found_by)| {
-            let parsed = release::parse(release.title.as_deref().unwrap_or(""));
+            let parsed = parse_for(target, release.title.as_deref().unwrap_or(""));
             let mut decision = decision::evaluate(&ctx, &release, &parsed, &blockers);
             apply_seed_requirement(
                 &mut decision,

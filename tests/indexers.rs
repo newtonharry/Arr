@@ -584,3 +584,108 @@ async fn titled_episodes() -> Exec {
     e.add("series:tvdb:467092").await;
     e
 }
+
+#[tokio::test]
+async fn words_of_the_episodes_own_title_are_not_markers() {
+    let e = titled_episodes().await;
+    let codes = |ep: u16, title: &'static str| {
+        let e = &e;
+        async move {
+            e.search_results(
+                &format!("WAR 2026 S01E{ep:02}"),
+                vec![release(title, 1.5, 20)],
+            );
+            let (s, v, text) = e
+                .json(e.get(&format!(
+                    "/api/v1/media/episode:tvdb:467092:1:{ep}/releases?refresh=true"
+                )))
+                .await;
+            assert_eq!(s, 200, "{text}");
+            v["releases"][0]["decision"]["rejections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["code"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(
+        codes(2, "WAR.S01E02.The.French.Connection.1080p.WEB-DL.x264").await,
+        none
+    );
+    assert_eq!(
+        codes(3, "WAR.S01E03.The.Interview.1080p.WEB-DL.x264").await,
+        none
+    );
+    // The same words anywhere else are markers.
+    assert_eq!(
+        codes(
+            2,
+            "WAR.S01E02.The.French.Connection.FRENCH.1080p.WEB-DL.x264"
+        )
+        .await,
+        ["language_mismatch"]
+    );
+    assert_eq!(
+        codes(2, "WAR.S01E02.FRENCH.1080p.WEB-DL.x264").await,
+        ["language_mismatch"]
+    );
+    assert_eq!(
+        codes(3, "WAR.S01E03.The.French.Connection.1080p.WEB-DL.x264").await,
+        ["language_mismatch"]
+    );
+    assert_eq!(
+        codes(3, "WAR.S01E03.The.Interview.Sample.1080p.WEB-DL.x264").await,
+        ["sample_or_extra"]
+    );
+    assert_eq!(
+        codes(2, "WAR.S01E02.Interview.1080p.WEB-DL.x264").await,
+        ["sample_or_extra"]
+    );
+    // A title that is nothing but a marker: the release may mean the marker.
+    assert_eq!(
+        codes(4, "WAR.S01E04.French.1080p.WEB-DL.x264").await,
+        ["language_mismatch"]
+    );
+}
+
+#[tokio::test]
+async fn an_import_does_not_read_the_episodes_title_as_a_language() {
+    let e = titled_episodes().await;
+    for (ep, name, file, state) in [
+        (
+            2,
+            "WAR.S01E02.1080p.WEB-DL.x264-A",
+            "WAR.S01E02.The.French.Connection.1080p.WEB-DL.x264-A.mkv",
+            "imported",
+        ),
+        (
+            3,
+            "WAR.S01E03.1080p.WEB-DL.x264-A",
+            "WAR.S01E03.The.Interview.FRENCH.1080p.WEB-DL.x264-A.mkv",
+            "failed",
+        ),
+    ] {
+        let (h, r) = e.publish(name, name, vec![(file.into(), mkv(3))], 1.5, false);
+        e.search_results(&format!("WAR 2026 S01E{ep:02}"), vec![r]);
+        let (s, v, text) = e
+            .json(e.post("/api/v1/plans").json(
+                &json!({ "media_id": format!("episode:tvdb:467092:1:{ep}"), "execute": true }),
+            ))
+            .await;
+        assert_eq!(s, 201, "{text}");
+        let id = v["plan"]["execution"]["grabs"][0]
+            .as_str()
+            .expect(&text)
+            .to_string();
+        e.tick().await;
+        e.complete(&h);
+        e.tick().await;
+        let g = e.grab_row(&id);
+        assert_eq!(g.state, state, "{name}: {:?}", g.last_error);
+        if state == "failed" {
+            assert_eq!(g.failure.as_deref(), Some("wrong_language"));
+        }
+    }
+}

@@ -503,9 +503,11 @@ fn is_channels_and_codec(toks: &[Tok], i: usize) -> bool {
         && CHANNELS.is_match(&toks[i - 1].text)
 }
 
-/// Finds every TV numbering marker. Returns the merged numbering and the index of the first.
-fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
+/// Finds every TV numbering marker. Returns the merged numbering, the index of the first and
+/// the index after it.
+fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>, usize) {
     let mut found: Vec<(usize, Option<Numbering>)> = Vec::new();
+    let mut first_end = 0;
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i].text.as_str();
@@ -588,16 +590,19 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
             i += 1;
             continue;
         };
-        found.push((start, parsed));
         i = next.max(start + 1);
+        if found.is_empty() {
+            first_end = i;
+        }
+        found.push((start, parsed));
     }
     let Some(first) = found.first().map(|(idx, _)| *idx) else {
-        return (Numbering::None, None);
+        return (Numbering::None, None, 0);
     };
     let mut merged: Option<Numbering> = None;
     for (_, n) in found {
         let Some(mut n) = n else {
-            return (Numbering::Ambiguous, Some(first));
+            return (Numbering::Ambiguous, Some(first), first_end);
         };
         if let Numbering::Episodes { episodes, .. } = &mut n {
             episodes.sort_unstable();
@@ -606,14 +611,14 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
                 || episodes.contains(&0)
                 || episodes.len() > usize::from(MAX_RANGE)
             {
-                return (Numbering::Ambiguous, Some(first));
+                return (Numbering::Ambiguous, Some(first), first_end);
             }
         }
         if let Numbering::Seasons { seasons } = &mut n {
             seasons.sort_unstable();
             seasons.dedup();
             match seasons.as_slice() {
-                [] => return (Numbering::Ambiguous, Some(first)),
+                [] => return (Numbering::Ambiguous, Some(first), first_end),
                 [only] => n = Numbering::Season { season: *only },
                 _ => {}
             }
@@ -621,7 +626,7 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
         match &merged {
             None => merged = Some(n),
             Some(m) if *m == n => {}
-            Some(_) => return (Numbering::Ambiguous, Some(first)),
+            Some(_) => return (Numbering::Ambiguous, Some(first), first_end),
         }
     }
     let merged = merged.unwrap_or(Numbering::Ambiguous);
@@ -633,9 +638,9 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
         _ => false,
     };
     if zero_season {
-        return (Numbering::Ambiguous, Some(first));
+        return (Numbering::Ambiguous, Some(first), first_end);
     }
-    (merged, Some(first))
+    (merged, Some(first), first_end)
 }
 
 fn adjacent(toks: &[Tok], a: &str, b: &str) -> bool {
@@ -888,14 +893,57 @@ fn is_hardcoded_sub_token(t: &str) -> bool {
 }
 
 pub fn parse(raw_title: &str) -> ParsedRelease {
+    parse_episode(raw_title, &[])
+}
+
+/// The tokens of `titles` that stand right after the numbering (`from`): the episode's own
+/// title, which says nothing about the release. A title made only of markers ("French",
+/// "Behind the Scenes") is not taken for one: there the release may well mean the marker.
+fn episode_title(toks: &[Tok], from: usize, titles: &[&str]) -> std::ops::Range<usize> {
+    let mut end = from;
+    while let Some(len) = titles
+        .iter()
+        .map(|t| title::tokens(t))
+        .filter(|words| {
+            !words.is_empty()
+                && !EXTRA_PHRASES.contains(
+                    &words
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                )
+                && !words.iter().all(|w| {
+                    is_release_word(w)
+                        || EXTRA_KEYWORDS.contains(&w.as_str())
+                        || BUNDLE_KEYWORDS.contains(&w.as_str())
+                })
+                && toks
+                    .get(end..end + words.len())
+                    .is_some_and(|at| at.iter().zip(words).all(|(t, w)| t.text == *w))
+        })
+        .map(|words| words.len())
+        .max()
+    {
+        end += len;
+    }
+    from..end
+}
+
+/// `parse` for a name that may be one of the episodes called `titles`: words of the episode's
+/// title ("The Interview", "The French Connection") are not read as markers.
+pub fn parse_episode(raw_title: &str, titles: &[&str]) -> ParsedRelease {
     let lowered = raw_title.trim().to_ascii_lowercase();
     let dangerous_file_type = [
         ".exe", ".msi", ".bat", ".cmd", ".lnk", ".scr", ".vbs", ".apk", ".js", ".zipx",
     ]
     .iter()
     .any(|ext| lowered.ends_with(ext));
-    let toks = tokenize(strip_prefix(raw_title));
-    let (numbering, first_numbering) = numbering(&toks);
+    let mut toks = tokenize(strip_prefix(raw_title));
+    let (numbering, first_numbering, numbering_end) = numbering(&toks);
+    if matches!(numbering, Numbering::Episodes { .. }) {
+        toks.drain(episode_title(&toks, numbering_end, titles));
+    }
 
     let first_strong = toks.iter().position(|t| {
         STRONG_MARKERS.contains(&t.text.as_str())

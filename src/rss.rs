@@ -677,6 +677,7 @@ async fn process(
             }
         }
         let target = targets[&key].clone();
+        let parsed = search::parse_for(&target, r.title.as_deref().unwrap_or(""));
         let media_id = match &target {
             Target::Movie(m) => m.id,
             Target::Season(s) | Target::Episode { season: s, .. } => s.series.id,

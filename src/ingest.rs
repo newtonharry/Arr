@@ -1362,11 +1362,29 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
             Err(why) => return Ok(Outcome::Blocked(why)),
         };
         let torrent_name = g.client_name.clone().unwrap_or_default();
+        let index = st.index();
+        let series = g.media_id.series_key().and_then(|k| index.series(k));
         for p in &sel.planned {
+            // (a word of the episode's own title is not a language marker)
+            let titles: Vec<&str> = series
+                .and_then(|s| s.episodes.as_ref())
+                .into_iter()
+                .flatten()
+                .filter(|e| {
+                    series.is_some_and(|s| {
+                        p.targets
+                            .contains(&library::episode_id(s.id, e.season, e.number))
+                    })
+                })
+                .filter_map(|e| e.title.as_deref())
+                .collect();
             let file = p.rel.rsplit('/').next().unwrap_or(&p.rel);
             let file = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
             for name in [file, torrent_name.as_str()] {
-                match crate::decision::explicit_language(&allowed, &release::parse(name)) {
+                match crate::decision::explicit_language(
+                    &allowed,
+                    &release::parse_episode(name, &titles),
+                ) {
                     crate::decision::Explicit::Allowed => break,
                     crate::decision::Explicit::Rejected(_, why) => {
                         return Ok(Outcome::Failed(
