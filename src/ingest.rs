@@ -754,9 +754,11 @@ fn client_blocked(g: &Grab, label: &str, e: &crate::upstream::UpstreamError) -> 
 
 /// A place the import can be made to stop dead, for tests of crash recovery: `(grab id, point)`.
 /// The points are `after_stage`, `after_backup` (a replaced file moved aside, before the journal
-/// says so), `after_link` (published but the staged copy not yet removed), `after_published`,
-/// `after_commit` and `before_apply`. Stopping there leaves exactly what a
-/// crash at that line leaves: the import's own writes so far, and the grab `importing`.
+/// says so), `after_claim` (the name taken, before the rename onto it), `after_link` (published
+/// but the staged copy not yet removed), `after_published`, `after_commit` and `before_apply`.
+/// Stopping there leaves exactly what a crash at that line leaves: the import's own writes so
+/// far, and the grab `importing`. `no_hard_links` stops nothing: the library then behaves like a
+/// drive that has none.
 #[doc(hidden)]
 pub static CRASH_AT: std::sync::Mutex<Vec<(String, &'static str)>> =
     std::sync::Mutex::new(Vec::new());
@@ -2269,6 +2271,41 @@ fn rollback_staged(
     Ok(())
 }
 
+/// Puts the staged file in place on a drive without hard links (exFAT, some network and FUSE
+/// drives). The name is claimed with a new empty file, which fails when anything is there, and
+/// the rename replaces only that. What tells the file from anyone else's after a crash is
+/// journaled first: such a drive can number its files anew each time it is mounted.
+fn place_by_rename(
+    store: &crate::store::Store,
+    g: &Grab,
+    s: &Staged,
+) -> Result<std::io::Result<()>, FileError> {
+    let mtime = match std::fs::symlink_metadata(&s.staged) {
+        Ok(m) => crate::fsutil::mtime(&m),
+        Err(e) => return Ok(Err(e)),
+    };
+    store.blocking(|c| {
+        c.execute(
+            "UPDATE import_journal SET placed_mtime = ?2 WHERE id = ?1",
+            params![s.journal, mtime],
+        )?;
+        Ok(())
+    })?;
+    if let Err(e) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&s.dest)
+    {
+        return Ok(Err(e));
+    }
+    failpoint(&g.id, "after_claim")?;
+    Ok(std::fs::rename(&s.staged, &s.dest).inspect_err(|_| {
+        if std::fs::symlink_metadata(&s.dest).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(&s.dest);
+        }
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish(
     store: &crate::store::Store,
@@ -2329,7 +2366,15 @@ fn publish(
         store.blocking(|c| journal_set(c, s.journal, "rolled_back", Some(&why)))?;
         return Err(FileError::Blocked(why));
     }
-    if let Err(e) = std::fs::hard_link(&s.staged, &s.dest) {
+    let linked = match failpoint(&g.id, "no_hard_links") {
+        Ok(()) => std::fs::hard_link(&s.staged, &s.dest),
+        Err(_) => Err(std::io::ErrorKind::Unsupported.into()),
+    };
+    let placed = match linked {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => place_by_rename(store, g, s)?,
+        r => r,
+    };
+    if let Err(e) = placed {
         // Restore the original before reporting.
         if let (Some(b), Some(r)) = (&backup, &p.replace) {
             let _ = std::fs::rename(b, root.join(&r.path));
@@ -2454,7 +2499,7 @@ fn publish(
 }
 
 /// Startup recovery of interrupted imports. Uncommitted rows are rolled back: our staged or
-/// published inode is removed (only if it is still ours) and a moved-aside original is
+/// published file is removed (only if it is still ours) and a moved-aside original is
 /// restored. Committed rows with a leftover backup have it removed.
 pub fn recover(c: &Connection) -> Result<Vec<String>> {
     recover_rows(c, None)
@@ -2471,7 +2516,7 @@ const GRAB_ROWS: &str =
 fn recover_rows(c: &Connection, grab: Option<(&str, &str)>) -> Result<Vec<String>> {
     let mut notes = vec![];
     let mut stmt = c.prepare(&format!(
-        "SELECT id, root, dest, state, staged, staged_ino, replaced_path, backup, backup_ino FROM import_journal WHERE state IN ('planned', 'staged', 'backed_up', 'published', 'committed') AND (state != 'committed' OR backup IS NOT NULL) AND (?1 IS NULL OR {GRAB_ROWS})"
+        "SELECT id, root, dest, state, staged, staged_ino, replaced_path, backup, backup_ino, size, placed_mtime FROM import_journal WHERE state IN ('planned', 'staged', 'backed_up', 'published', 'committed') AND (state != 'committed' OR backup IS NOT NULL) AND (?1 IS NULL OR {GRAB_ROWS})"
     ))?;
     let (gid, hash) = (grab.map(|g| g.0), grab.map(|g| g.1));
     let rows: Vec<JournalRow> = stmt
@@ -2486,6 +2531,8 @@ fn recover_rows(c: &Connection, grab: Option<(&str, &str)>) -> Result<Vec<String
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -2531,11 +2578,36 @@ type JournalRow = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    i64,
+    Option<i64>,
 );
+
+/// Whether this is a staging or backup name only journal row `id` can have given: it carries the
+/// row's number and a random token.
+fn own_name(p: &Path, id: i64) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.starts_with(".um-"))
+        .and_then(|n| n.split_once(&format!("-{id}-")))
+        .and_then(|(_, rest)| rest.split_once('.'))
+        .is_some_and(|(token, _)| token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 fn recover_row(
     c: &Connection,
-    (id, root, dest, state, staged, staged_ino, replaced, backup, backup_ino): JournalRow,
+    (
+        id,
+        root,
+        dest,
+        state,
+        staged,
+        staged_ino,
+        replaced,
+        backup,
+        backup_ino,
+        size,
+        placed_mtime,
+    ): JournalRow,
     ino_of: &dyn Fn(&Path) -> Result<Option<i64>>,
     notes: &mut Vec<String>,
 ) -> Result<()> {
@@ -2553,7 +2625,7 @@ fn recover_row(
     if state == "committed" {
         if let Some(b) = backup.as_deref().map(PathBuf::from)
             && let Some(ino) = ino_of(&b)?
-            && Some(ino) == backup_ino
+            && (Some(ino) == backup_ino || own_name(&b, id))
         {
             remove(&b)?;
         }
@@ -2565,12 +2637,24 @@ fn recover_row(
     }
     if let Some(sp) = staged.as_deref().map(PathBuf::from)
         && let Some(ino) = ino_of(&sp)?
-        && (staged_ino.is_none() || Some(ino) == staged_ino)
+        && (staged_ino.is_none() || Some(ino) == staged_ino || own_name(&sp, id))
     {
         remove(&sp)?;
     }
-    // Our published (or linked-before-recorded) inode is removed; anything else is kept.
-    if staged_ino.is_some() && ino_of(&dest_abs)? == staged_ino {
+    // Our published (or linked-before-recorded) file is removed; anything else is kept. One put
+    // in place by a rename is known by its size and time, or is still the empty file that
+    // claimed the name: the inode of such a drive says nothing later.
+    let ours = match placed_mtime {
+        None => staged_ino.is_some() && ino_of(&dest_abs)? == staged_ino,
+        Some(at) => {
+            ino_of(&dest_abs)?.is_some()
+                && std::fs::symlink_metadata(&dest_abs).is_ok_and(|m| {
+                    m.len() == 0
+                        || (m.len() as i64 == size && (crate::fsutil::mtime(&m) - at).abs() <= 2)
+                })
+        }
+    };
+    if ours {
         remove(&dest_abs)?;
     }
     if let (Some(b), Some(r)) = (backup.as_deref().map(PathBuf::from), replaced.as_deref()) {
@@ -2585,7 +2669,7 @@ fn recover_row(
             Ok(_) => false,
         };
         if let Some(ino) = ino_of(&b)?
-            && Some(ino) == backup_ino
+            && (Some(ino) == backup_ino || own_name(&b, id))
             && free
         {
             std::fs::rename(&b, &original)

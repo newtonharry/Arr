@@ -522,6 +522,9 @@ impl Store {
         // Set when Arr's own delete moved the imported file to the bin; its download may then
         // be removed although the file is no longer in the library. Restoring clears it.
         ensure_column(&conn, "import_journal", "deleted_at", "TEXT")?;
+        // Set when a file is put in place by a rename (a library drive without hard links): the
+        // time by which a restart knows it as ours.
+        ensure_column(&conn, "import_journal", "placed_mtime", "INTEGER")?;
         // Added within schema 3 after the table's first build (idempotent).
         // A full piece check binds to the run that started it.
         ensure_column(&conn, "embedded_torrents", "verify_token", "TEXT")?;

@@ -1356,3 +1356,225 @@ async fn a_blocked_import_whose_torrent_is_in_trouble_is_not_failed_for_it() {
     let g = e.grab_row(&id);
     assert_eq!(g.state, "imported", "{:?}", g.last_error);
 }
+
+// ------------------------------------------------------------- a library without hard links
+
+/// Makes the library behave, for this grab, like a drive without hard links (exFAT, say).
+fn no_hard_links(grab: &str) {
+    arr::ingest::CRASH_AT
+        .lock()
+        .unwrap()
+        .push((grab.to_string(), "no_hard_links"));
+}
+
+fn no_leftovers(root: &Path) {
+    let files = walk(root);
+    assert!(files.iter().all(|p| !p.contains(".um-")), "{files:?}");
+}
+
+#[tokio::test]
+async fn a_library_without_hard_links_is_imported_into() {
+    let mut e = start_exec(ExecOptions {
+        movies_extra: "copy_using_hardlinks = false\n".into(),
+        ..Default::default()
+    })
+    .await;
+    let (id, hash) = grab_movie(&e).await;
+    no_hard_links(&id);
+    e.complete(&hash);
+    e.tick().await;
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+    let dest = e.movies.join(format!("The Matrix (1999)/{MATRIX}.mkv"));
+    let src = e.downloads.join(format!("{MATRIX}.mkv"));
+    assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(&src).unwrap());
+    no_leftovers(&e.movies);
+    let recovery = e.restart().await;
+    assert_eq!(recovery["journal"], json!([]), "{recovery}");
+    assert!(dest.is_file());
+}
+
+/// A grab of a proper of the owned episode. Returns (grab, hash, its name).
+async fn grab_proper(e: &Exec) -> (String, String, &'static str) {
+    let proper = "Parity.Show.S01E01.PROPER.1080p.WEB-DL.x264-UM";
+    let (hash, r) = e.publish(
+        proper,
+        proper,
+        vec![(format!("{proper}.mkv"), mkv(3))],
+        1.5,
+        false,
+    );
+    e.search_results("Parity Show S01E01", vec![r]);
+    let (s, v, text) = e.json(e.post("/api/v1/plans").json(&json!({ "media_id": "episode:tvdb:999002:1:1", "revisions": true, "replan": true, "execute": true }))).await;
+    assert_eq!(s, 201, "{text}");
+    let id = v["plan"]["execution"]["grabs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.tick().await;
+    (id, hash, proper)
+}
+
+/// Such a drive also gives its files new numbers each time it is mounted, so nothing the
+/// journal noted about them matches after a restart.
+#[tokio::test]
+async fn a_crash_at_any_point_is_undone_without_hard_links_or_stable_file_numbers() {
+    for point in [
+        "after_stage",
+        "after_backup",
+        "after_claim",
+        "after_link",
+        "after_published",
+    ] {
+        let mut e = parity(
+            ExecOptions {
+                tv_extra: "revision_upgrades = true\ncopy_using_hardlinks = false\n".into(),
+                ..Default::default()
+            },
+            true,
+        )
+        .await;
+        let old = place_old_file(&e);
+        let original = std::fs::read(&old).unwrap();
+        let (id, hash, proper) = grab_proper(&e).await;
+        no_hard_links(&id);
+        arr::ingest::CRASH_AT
+            .lock()
+            .unwrap()
+            .push((id.clone(), point));
+        e.complete(&hash);
+        e.tick().await;
+        arr::ingest::CRASH_AT
+            .lock()
+            .unwrap()
+            .retain(|(g, p)| *g != id || *p != point);
+        assert_eq!(e.grab_row(&id).state, "importing", "{point}");
+        e.state
+            .store
+            .blocking(|c| {
+                Ok(c.execute(
+                    "UPDATE import_journal SET staged_ino = staged_ino + 1000000, backup_ino = backup_ino + 1000000",
+                    [],
+                )?)
+            })
+            .unwrap();
+        let recovery = e.restart().await;
+        assert_eq!(
+            library_files(&e.tv.join("Parity Show")),
+            [old.display().to_string()],
+            "{point}: {recovery}"
+        );
+        assert_eq!(std::fs::read(&old).unwrap(), original, "{point}");
+        e.tick().await;
+        let g = e.grab_row(&id);
+        assert_eq!(g.state, "imported", "{point}: {:?}", g.last_error);
+        assert_eq!(
+            library_files(&e.tv.join("Parity Show")),
+            [e.tv
+                .join(format!("Parity Show/Season 1/{proper}.mkv"))
+                .display()
+                .to_string()],
+            "{point}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_committed_replacement_leaves_no_backup_when_file_numbers_change() {
+    let mut e = parity(revisions(), true).await;
+    let old = place_old_file(&e);
+    let (id, hash, proper) = grab_proper(&e).await;
+    arr::ingest::CRASH_AT
+        .lock()
+        .unwrap()
+        .push((id.clone(), "after_commit"));
+    e.complete(&hash);
+    e.tick().await;
+    arr::ingest::CRASH_AT
+        .lock()
+        .unwrap()
+        .retain(|(g, _)| *g != id);
+    e.state
+        .store
+        .blocking(|c| {
+            Ok(c.execute(
+                "UPDATE import_journal SET backup_ino = backup_ino + 1000000",
+                [],
+            )?)
+        })
+        .unwrap();
+    e.restart().await;
+    assert!(!old.exists());
+    no_leftovers(&e.tv);
+    assert!(
+        e.tv.join(format!("Parity Show/Season 1/{proper}.mkv"))
+            .is_file()
+    );
+}
+
+/// An ffprobe that runs `script` first for anything but `-version` (`$*` is its arguments),
+/// then the real one. The folder is the script's and must outlive the test.
+#[cfg(unix)]
+fn scripted_ffprobe(script: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("ffprobe");
+    write_ffprobe(&p, script);
+    (tmp, p)
+}
+
+#[cfg(unix)]
+fn write_ffprobe(p: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(
+        p,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *-version*) ;; *)\n{script}\n;; esac\nexec {} \"$@\"\n",
+            ff("ffprobe").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)] // a shell-script ffprobe
+#[tokio::test]
+async fn a_file_that_takes_the_name_during_the_import_is_never_overwritten() {
+    for links in [true, false] {
+        let (tmp, script) = scripted_ffprobe("");
+        let e = parity(
+            ExecOptions {
+                tv_extra: "revision_upgrades = true\ncopy_using_hardlinks = false\n".into(),
+                library_extra: format!("ffprobe = '{}'\n", script.display()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await;
+        let old = place_old_file(&e);
+        let original = std::fs::read(&old).unwrap();
+        let (id, hash, proper) = grab_proper(&e).await;
+        if !links {
+            no_hard_links(&id);
+        }
+        // While the staged copy is probed, another application puts its file at the new name.
+        let theirs = old.with_file_name(format!("{proper}.mkv"));
+        let waiting = tmp.path().join("theirs.mkv");
+        std::fs::write(&waiting, b"theirs").unwrap();
+        write_ffprobe(
+            &script,
+            &format!(
+                "case \"$*\" in *.um-import-*) mv '{}' '{}';; esac",
+                waiting.display(),
+                theirs.display()
+            ),
+        );
+        e.complete(&hash);
+        e.tick().await;
+        let g = e.grab_row(&id);
+        assert_eq!(g.state, "import_blocked", "{links}: {:?}", g.last_error);
+        assert!(g.last_error.unwrap().contains("cannot publish"), "{links}");
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs", "{links}");
+        assert_eq!(std::fs::read(&old).unwrap(), original, "{links}");
+        no_leftovers(&e.tv);
+    }
+}
