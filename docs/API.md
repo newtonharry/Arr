@@ -843,6 +843,9 @@ Queue actions:
   - `torrent_and_data` journals and removes our torrent and its tracked files. It never
     touches library files, and answers `409 seed_criteria_unmet` unless the seed goal is met
     or `ignore_seed_criteria` is set.
+  - When another download uses the same torrent (it is going, or it finished and is still
+    seeding or kept), the torrent and its data stay whatever `remove` says. Only this download
+    is cancelled, and `cleanup.detail` says why.
   - Without `research`, the targets wait 24 h before an automatic search.
 - **`POST /api/v1/queue/{id}/retry`** answers with an `action`:
   - `reimport` for `import_blocked`;

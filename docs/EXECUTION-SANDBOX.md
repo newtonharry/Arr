@@ -278,7 +278,9 @@ is tracked as `seeding`. It is removed with its data only when **all** of these 
 - the applicable share limit is met: the per-torrent `ratio_limit`/`seeding_time_limit`,
   or the global `max_ratio`/`max_seeding_time` when the torrent uses `-2`. With no limit,
   it is never removed automatically;
-- the indexer seed goal recorded at grab time (`seedCriteria.seedRatio`/seed time) is met.
+- the indexer seed goal recorded at grab time (`seedCriteria.seedRatio`/seed time) is met;
+- no other download uses the same torrent: one that is going, or a finished one that is
+  kept or whose own goal is not met yet.
 
 The removal is journaled before the client is asked (`cleanup: removing` with the file list,
 sizes and inodes). qBittorrent removes the torrent with `deleteFiles=true`. A restart at any

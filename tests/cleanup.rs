@@ -512,3 +512,278 @@ async fn downloads_that_keep_seeding_do_not_hold_back_the_cleanup_of_others() {
     assert!(!e.fake.lock().unwrap().torrents.contains_key(&i.hash));
     assert_eq!(e.grab_row("g_old_000").cleanup, "seeding");
 }
+
+/// Another grab of `of`'s torrent: its row copied as `id`, with `set` applied.
+fn another_grab(e: &Exec, of: &str, id: &str, set: &str) {
+    let (of, id, set) = (of.to_string(), id.to_string(), set.to_string());
+    e.state
+        .store
+        .blocking(move |c| {
+            c.execute_batch("DROP TABLE IF EXISTS temp.copy")?;
+            c.execute(
+                "CREATE TEMP TABLE copy AS SELECT * FROM grabs WHERE id = ?1",
+                [&of],
+            )?;
+            c.execute(&format!("UPDATE temp.copy SET id = ?1, {set}"), [&id])?;
+            c.execute_batch("INSERT INTO grabs SELECT * FROM temp.copy")?;
+            // A finished one has its library files recorded too.
+            c.execute_batch("DROP TABLE IF EXISTS temp.j")?;
+            c.execute(
+                "CREATE TEMP TABLE j AS SELECT * FROM import_journal WHERE grab_id = ?1 AND EXISTS (SELECT 1 FROM grabs WHERE id = ?2 AND state = 'imported')",
+                [&of, &id],
+            )?;
+            c.execute("UPDATE temp.j SET grab_id = ?1, id = id + (SELECT MAX(id) FROM import_journal)", [&id])?;
+            c.execute_batch("INSERT INTO import_journal SELECT * FROM temp.j")?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+const NEW: &str = "grb_ffffffffffffffffffffff01";
+const OTHER: &str = "grb_ffffffffffffffffffffff02";
+const DOWNLOADING: &str = "state = 'downloading', active = 1, cleanup = 'none', cleanup_detail = NULL, imported_at = NULL, completed_at = NULL, imported_files = 0";
+
+async fn cancel(e: &Exec, id: &str, remove: &str) -> serde_json::Value {
+    let (s, v, text) = e
+        .json(
+            e.post(&format!("/api/v1/queue/{id}/cancel"))
+                .json(&json!({ "remove": remove, "ignore_seed_criteria": true })),
+        )
+        .await;
+    assert_eq!(s, 200, "{text}");
+    v
+}
+
+/// The client was asked neither to remove nor to stop the torrent, and its data is there.
+fn assert_untouched(e: &Exec, i: &Imported) {
+    let f = e.fake.lock().unwrap();
+    assert!(f.torrents.contains_key(&i.hash), "{:?}", f.log);
+    assert!(
+        !f.log
+            .iter()
+            .any(|l| l.starts_with("delete") || l.starts_with("pause")),
+        "{:?}",
+        f.log
+    );
+    assert!(i.source.is_file(), "the download's data is kept");
+}
+
+#[tokio::test]
+async fn cancelling_an_old_grab_leaves_the_torrent_a_newer_one_is_downloading() {
+    for remove in ["keep", "torrent", "torrent_and_data"] {
+        let e = start_exec(ExecOptions::default()).await;
+        let i = imported_movie(&e).await;
+        another_grab(&e, &i.id, NEW, DOWNLOADING);
+        e.set_state(&i.hash, "downloading", 0.5);
+        let v = cancel(&e, &i.id, remove).await;
+        assert_untouched(&e, &i);
+        let detail = v["grab"]["cleanup"]["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("another download of the same torrent"),
+            "{remove}: {detail}"
+        );
+        e.tick().await;
+        assert_untouched(&e, &i);
+        assert_eq!(e.grab_row(NEW).state, "downloading", "{remove}");
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_new_grab_leaves_the_torrent_an_older_one_still_seeds() {
+    // Seeding toward a goal, and kept for good because clean-up was off when it was imported.
+    for cleanup in ["seeding", "disabled"] {
+        let e = start_exec(ExecOptions::default()).await;
+        let i = imported_movie(&e).await;
+        e.state
+            .store
+            .blocking(|c| Ok(c.execute("UPDATE grabs SET cleanup = ?1", [cleanup])?))
+            .unwrap();
+        another_grab(&e, &i.id, NEW, DOWNLOADING);
+        let v = cancel(&e, NEW, "torrent_and_data").await;
+        assert_eq!(v["grab"]["state"], "cancelled");
+        let detail = v["grab"]["cleanup"]["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("another download of the same torrent"),
+            "{detail}"
+        );
+        e.tick().await;
+        assert_untouched(&e, &i);
+        assert_eq!(e.grab_row(&i.id).cleanup, cleanup);
+        // The cancelled one holds nothing: the last download that uses the torrent can go.
+        cancel(&e, &i.id, "torrent_and_data").await;
+        e.tick().await;
+        assert!(!i.source.exists(), "{cleanup}");
+        assert!(!e.fake.lock().unwrap().torrents.contains_key(&i.hash));
+        assert_library_intact(&i).await;
+    }
+}
+
+#[tokio::test]
+async fn two_finished_grabs_of_a_torrent_can_both_be_cancelled() {
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    another_grab(&e, &i.id, OTHER, "cleanup = 'disabled'");
+    cancel(&e, &i.id, "torrent_and_data").await;
+    assert_untouched(&e, &i);
+    cancel(&e, OTHER, "torrent_and_data").await;
+    e.tick().await;
+    assert!(!i.source.exists());
+    assert!(!e.fake.lock().unwrap().torrents.contains_key(&i.hash));
+}
+
+#[tokio::test]
+async fn clean_up_waits_until_every_grab_of_the_torrent_is_done_with_it() {
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    // (ids on both sides of the first one's, so whichever is looked at first)
+    another_grab(&e, &i.id, "a_other", "seed_ratio = 3.0");
+    another_grab(&e, &i.id, "z_other", "seed_ratio = 3.0");
+    e.seeded(&i.hash, 2.5, 9000, true);
+    for _ in 0..2 {
+        e.tick().await;
+    }
+    assert_untouched(&e, &i);
+    let g = e.grab_row(&i.id);
+    assert_eq!(g.cleanup, "seeding");
+    let detail = g.cleanup_detail.unwrap();
+    assert!(
+        detail.contains("another download of the same torrent"),
+        "{detail}"
+    );
+    // All goals met: removed once, and no grab is left blocked.
+    e.seeded(&i.hash, 3.5, 9000, true);
+    for _ in 0..3 {
+        e.tick().await;
+    }
+    assert!(!i.source.exists());
+    assert_library_intact(&i).await;
+    for id in [i.id.as_str(), "a_other", "z_other"] {
+        let g = e.grab_row(id);
+        assert!(
+            matches!(g.cleanup.as_str(), "cleaned" | "client_removed"),
+            "{id}: {} {:?}",
+            g.cleanup,
+            g.cleanup_detail
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_download_is_not_removed_while_another_grabs_library_copy_is_missing() {
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    // The other grab filed a copy of its own, which is gone: the download is its only source.
+    another_grab(&e, &i.id, OTHER, "cleanup = 'seeding'");
+    let gone = e.movies.join("gone.mkv");
+    e.state
+        .store
+        .blocking(|c| {
+            Ok(c.execute(
+                "UPDATE import_journal SET dest = 'gone.mkv' WHERE grab_id = 'grb_ffffffffffffffffffffff02'",
+                [],
+            )?)
+        })
+        .unwrap();
+    assert!(!gone.exists());
+    e.seeded(&i.hash, 2.5, 9000, true);
+    for _ in 0..3 {
+        e.tick().await;
+    }
+    assert_untouched(&e, &i);
+    // (whichever was looked at first says so; the other waits for it)
+    let rows = [e.grab_row(&i.id), e.grab_row(OTHER)];
+    let blocked: Vec<_> = rows.iter().filter(|g| g.cleanup == "blocked").collect();
+    assert_eq!(blocked.len(), 1);
+    let detail = blocked[0].cleanup_detail.as_deref().unwrap();
+    assert!(detail.contains("gone.mkv is missing"), "{detail}");
+}
+
+#[tokio::test]
+async fn a_removal_under_way_stops_when_the_torrent_is_grabbed_again() {
+    let e = start_exec(ExecOptions::default()).await;
+    let i = imported_movie(&e).await;
+    let journal = |e: &Exec| {
+        let files = json!([{ "path": i.source, "size": std::fs::metadata(&i.source).unwrap().len(), "ino": ino(&i.source) }]).to_string();
+        let id = i.id.clone();
+        e.state
+            .store
+            .blocking(move |c| Ok(c.execute("UPDATE grabs SET cleanup = 'removing', cleanup_files = ?2, cleanup_at = '2026-01-01T00:00:00Z' WHERE id = ?1", rusqlite::params![id, files])?))
+            .unwrap();
+    };
+    // The client did not take the first request; the same torrent was grabbed again since.
+    journal(&e);
+    another_grab(&e, &i.id, NEW, DOWNLOADING);
+    e.set_state(&i.hash, "downloading", 0.5);
+    e.tick().await;
+    assert_untouched(&e, &i);
+    let g = e.grab_row(&i.id);
+    assert_eq!(g.cleanup, "seeding");
+    assert!(
+        g.cleanup_detail
+            .unwrap()
+            .contains("another download of the same torrent")
+    );
+    // The torrent is out of the client for now, while the new grab still counts on it: its
+    // files stay until that is settled.
+    journal(&e);
+    e.fake.lock().unwrap().torrents.remove(&i.hash);
+    e.tick().await;
+    assert!(i.source.is_file(), "not deleted under the new download");
+    assert_eq!(e.grab_row(&i.id).cleanup, "removing");
+    // Not in the engine yet, the new grab needs them out of its way (nothing may be there when
+    // the engine adds it).
+    e.state
+        .store
+        .blocking(|c| Ok(c.execute("UPDATE grabs SET state = 'unconfirmed', next_attempt_at = '2099-01-01T00:00:00Z', absent_since = NULL WHERE id = 'grb_ffffffffffffffffffffff01'", [])?))
+        .unwrap();
+    e.tick().await;
+    assert_eq!(e.grab_row(&i.id).cleanup, "cleaned");
+    assert!(!i.source.exists());
+    assert_library_intact(&i).await;
+}
+
+/// The same with qBittorrent, which deletes the data itself when asked to.
+#[tokio::test]
+async fn with_qbittorrent_a_shared_torrent_is_kept_until_its_last_grab_goes() {
+    let e = start_exec(ExecOptions::legacy()).await;
+    let file = format!("{NAME}.mkv");
+    let (hash, r) = e.publish(NAME, NAME, vec![(file.clone(), mkv(2))], 8.0, false);
+    e.search_results("The Matrix 1999", vec![r]);
+    let (s, v, text) = e
+        .json(
+            e.post("/api/v1/plans")
+                .json(&json!({ "media_id": "movie:tmdb:603", "execute": true })),
+        )
+        .await;
+    assert_eq!(s, 201, "{text}");
+    let id = v["plan"]["execution"]["grabs"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.tick().await;
+    qb::complete(&e.qb, &hash);
+    e.tick().await;
+    assert_eq!(e.grab_row(&id).state, "imported");
+    let source = e.downloads.join(&file);
+    another_grab(&e, &id, NEW, DOWNLOADING);
+    qb::set_state(&e.qb, &hash, "downloading", 0.5);
+    for (grab, remove) in [
+        (id.as_str(), "keep"),
+        (id.as_str(), "torrent"),
+        (id.as_str(), "torrent_and_data"),
+    ] {
+        cancel(&e, grab, remove).await;
+        let q = e.qb.lock().unwrap();
+        assert!(source.is_file() && q.torrents.contains_key(&hash));
+        assert!(
+            !q.log
+                .iter()
+                .any(|l| l.starts_with("delete") || l.starts_with("pause")),
+            "{remove}: {:?}",
+            q.log
+        );
+    }
+    cancel(&e, NEW, "torrent_and_data").await;
+    e.tick().await;
+    assert!(!source.exists() && !e.qb.lock().unwrap().torrents.contains_key(&hash));
+}

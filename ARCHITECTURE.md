@@ -356,6 +356,8 @@ This follows native `removeCompletedDownloads`/`removeFailedDownloads`, captured
   recorded save path, has no symlinked component, its library files are committed and
   present, qBittorrent has stopped it, the applicable share limit is met (evaluated
   explicitly) and the indexer seed goal is met.
+- One torrent can serve several downloads (a pack grabbed again for other episodes). It stays,
+  also when one of them is cancelled, until the last one is done with it (`other_use`).
 - The applicable limit is the per-torrent one, or the global one when the torrent uses `-2`.
   With no limit, or unknown fields, the source is kept.
 - The removal is journaled (`removing`, with the file list, sizes and inodes) before

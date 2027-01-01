@@ -1534,6 +1534,10 @@ async fn remove_superseded(st: &AppState, id: &str) {
     let Ok(Some(t)) = our_torrent(st, &g).await else {
         return;
     };
+    // (shared with another download: the cleanup pass looks at it again)
+    if !matches!(other_use(st, &g, Some(&t), None).await, Ok(None)) {
+        return;
+    }
     if let Ok(files) = prepare_removal(st, &g, &t).await {
         let _ = journal_removal(
             st,
@@ -1994,6 +1998,65 @@ async fn taken_by_another(st: &AppState, g: &Grab) -> Result<bool> {
             )?)
         })
         .await
+}
+
+/// What another download still wants a torrent for (see `other_use`).
+enum OtherUse {
+    /// It is going: waiting to be sent, downloading or importing. `unsent`: nothing of it is in
+    /// the client yet (the embedded engine has added a torrent once the add answers).
+    Going { unsent: bool },
+    /// It is finished, and its torrent is still seeding or kept on purpose.
+    Finished,
+}
+
+/// Why a torrent stays when one of the downloads that share it is done with it.
+const OTHER_USE: &str =
+    "another download of the same torrent still uses it, so the torrent and its data are kept";
+
+/// Whether another download needs `g`'s torrent: one torrent can serve several items (a season
+/// pack grabbed again for other episodes, the parts of a sport event). One that is going always
+/// does. A finished one does while its clean-up is off, blocked or was declined, and while its
+/// own share limit and seed goal are not known to be met. `t` is the torrent as the client
+/// reports it, `None` when the client no longer has it (then nothing is left to seed).
+async fn other_use(
+    st: &AppState,
+    g: &Grab,
+    t: Option<&TorrentInfo>,
+    prefs: Option<&Preferences>,
+) -> Result<Option<OtherUse>> {
+    let (hash, gid) = (g.info_hash.clone(), g.id.clone());
+    let others = st
+        .store
+        .with(move |c| {
+            select(
+                c,
+                "info_hash = ?1 AND id != ?2 AND (active = 1 OR (state = 'imported' AND cleanup IN ('seeding', 'disabled', 'blocked', 'kept'))) ORDER BY active DESC",
+                &[&hash, &gid],
+            )
+        })
+        .await?;
+    let engine = st.client.as_ref().is_some_and(|qb| qb.embedded_semantics());
+    for o in others {
+        if o.active {
+            return Ok(Some(OtherUse::Going {
+                unsent: o.state == "queued" || (engine && o.state == "unconfirmed"),
+            }));
+        }
+        if o.cleanup != "seeding" {
+            return Ok(Some(OtherUse::Finished));
+        }
+        if let Some(t) = t {
+            let secs = seeding_secs(st, t).await;
+            let goal = (o.seed_ratio, o.seed_time_minutes);
+            if !matches!(
+                seed_criteria(t, secs, prefs, goal.0, goal.1, false),
+                Seed::Met { .. }
+            ) {
+                return Ok(Some(OtherUse::Finished));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The client's torrent with this hash: `None` when the client did not answer.
@@ -2863,7 +2926,26 @@ pub async fn cancel_locked(st: &AppState, id: &str, o: CancelOptions) -> Result<
     let qb = st.client.clone();
     let cname = client_name(st);
     let mut detail = format!("cancelled; the torrent and its data are left in {cname}");
+    let other = match (&torrent, &qb) {
+        (Some(t), Some(qb)) => {
+            let prefs = qb.preferences().await.ok();
+            other_use(st, &g, Some(t), prefs.as_ref()).await?
+        }
+        _ => None,
+    };
+    let shared = other.is_some();
     match (o.removal, &torrent, &qb) {
+        // Another download uses the torrent: only this one is cancelled. An incomplete torrent
+        // is still stopped when no other download is waiting for the rest of it.
+        (_, Some(t), Some(qb)) if shared => {
+            detail = match other {
+                Some(OtherUse::Finished) if t.progress < 1.0 => {
+                    qb.pause(&t.hash).await.map_err(ActionError::Upstream)?;
+                    format!("{OTHER_USE}; this one is cancelled and the incomplete torrent stopped")
+                }
+                _ => format!("{OTHER_USE}; this one is cancelled"),
+            };
+        }
         (Removal::Keep, Some(t), Some(qb)) if t.progress < 1.0 => {
             qb.pause(&t.hash).await.map_err(ActionError::Upstream)?;
             detail = format!("cancelled; the incomplete torrent is stopped and left in {cname}");
@@ -2926,6 +3008,18 @@ pub async fn cancel_locked(st: &AppState, id: &str, o: CancelOptions) -> Result<
     let target = g.target;
     let removal = o.removal;
     let detail2 = detail.clone();
+    // Asked to go, but shared: this grab no longer holds on to the torrent ('none'), so that
+    // it can go with the last one that does.
+    let kept = if shared && removal != Removal::Keep {
+        "none"
+    } else {
+        "kept"
+    };
+    // (an event's reason is stored as a typed value)
+    let stored = match g.media_id {
+        MediaId::Event(_) if shared => crate::sport::reason::classify(&detail),
+        _ => detail.clone(),
+    };
     st.store
         .with(move |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2936,8 +3030,8 @@ pub async fn cancel_locked(st: &AppState, id: &str, o: CancelOptions) -> Result<
                     params![gid, now_s],
                 )?;
             }
-            if removal != Removal::TorrentAndData {
-                tx.execute("UPDATE grabs SET cleanup = 'kept', cleanup_detail = ?2 WHERE id = ?1 AND cleanup != 'removing'", params![gid, detail2])?;
+            if shared || removal != Removal::TorrentAndData {
+                tx.execute("UPDATE grabs SET cleanup = ?3, cleanup_detail = ?2 WHERE id = ?1 AND cleanup != 'removing'", params![gid, stored, kept])?;
             }
             if blocklist {
                 tx.execute(
@@ -3208,25 +3302,32 @@ async fn prepare_removal_checked(
     let local_save = paths::client_to_local(save_root, local_root, &t.save_path)
         .ok_or("the torrent's save path is outside the mapped download directory")?;
     // Imported library copies must be committed and present before their source goes.
-    let gid = g.id.clone();
-    let (pending, committed): (i64, Vec<(String, String, i64, bool)>) = st
+    // (also those of a finished download that shares the torrent and would lose its source too)
+    let (gid, hash) = (g.id.clone(), g.info_hash.clone());
+    let (pending, committed, own) = st
         .store
         .with(move |c| {
+            const GRABS: &str = "(grab_id = ?1 OR grab_id IN (SELECT id FROM grabs WHERE info_hash = ?2 AND state = 'imported' AND cleanup = 'seeding'))";
             let pending: i64 = c.query_row(
-                "SELECT COUNT(*) FROM import_journal WHERE grab_id = ?1 AND state NOT IN ('committed', 'backup_removed', 'rolled_back')",
+                &format!("SELECT COUNT(*) FROM import_journal WHERE {GRABS} AND state NOT IN ('committed', 'backup_removed', 'rolled_back')"),
+                [&gid, &hash],
+                |r| r.get(0),
+            )?;
+            let own: i64 = c.query_row(
+                "SELECT COUNT(*) FROM import_journal WHERE grab_id = ?1 AND state IN ('committed', 'backup_removed')",
                 [&gid],
                 |r| r.get(0),
             )?;
-            let mut stmt = c.prepare("SELECT root, dest, size, deleted_at IS NOT NULL FROM import_journal WHERE grab_id = ?1 AND state IN ('committed', 'backup_removed')")?;
-            let rows = stmt.query_map([&gid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((pending, rows))
+            let mut stmt = c.prepare(&format!("SELECT root, dest, size, deleted_at IS NOT NULL FROM import_journal WHERE {GRABS} AND state IN ('committed', 'backup_removed')"))?;
+            let rows: Vec<(String, String, i64, bool)> = stmt.query_map([&gid, &hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((pending, rows, own))
         })
         .await
         .map_err(|e| format!("{e:#}"))?;
     if pending > 0 {
         return Err("an import of this download is not finalised yet".into());
     }
-    if g.state == "imported" && committed.is_empty() {
+    if g.state == "imported" && own == 0 {
         return Err("no committed library file is recorded for this download".into());
     }
     for (root, dest, size, deleted) in &committed {
@@ -3481,6 +3582,12 @@ pub async fn cleanup(st: &AppState, now: OffsetDateTime) -> Result<CleanupReport
                         report.blocked += 1;
                         continue;
                     }
+                    // Grabbed again since: the removal waits for that one.
+                    if other_use(st, &g, Some(t), prefs.as_ref()).await?.is_some() {
+                        set_cleanup(st, &g, "seeding", OTHER_USE, now).await?;
+                        report.seeding += 1;
+                        continue;
+                    }
                     // Still present: ask again (idempotent), finish on a later pass. The torrent
                     // and its paths are checked again first, as before the first request: one
                     // moved or changed since is left alone.
@@ -3494,6 +3601,19 @@ pub async fn cleanup(st: &AppState, now: OffsetDateTime) -> Result<CleanupReport
                         let _ = qb.delete(&g.info_hash, true).await;
                     }
                     continue;
+                }
+                // Grabbed again since: its files are the other download's now.
+                match other_use(st, &g, None, None).await? {
+                    None => {}
+                    // Not sent yet: it needs them gone, as the engine takes no files it did not
+                    // make. (The client is asked again: the list above is older than the lock.)
+                    Some(OtherUse::Going { unsent: true })
+                        if matches!(lookup(&qb, &g.info_hash).await, Some(None)) => {}
+                    Some(OtherUse::Going { .. }) => continue,
+                    Some(OtherUse::Finished) => {
+                        set_cleanup(st, &g, "none", OTHER_USE, now).await?;
+                        continue;
+                    }
                 }
                 let files: Vec<TrackedFile> =
                     serde_json::from_str(g.cleanup_files.as_deref().unwrap_or("[]"))
@@ -3542,20 +3662,12 @@ pub async fn cleanup(st: &AppState, now: OffsetDateTime) -> Result<CleanupReport
                     report.blocked += 1;
                     continue;
                 }
-                // The torrent is also another download's (a season pack grabbed again for other
-                // episodes): it stays while that one is going, whatever this one's goal is.
-                let (hash, gid) = (g.info_hash.clone(), g.id.clone());
-                let shared: bool = st
-                    .store
-                    .with(move |c| {
-                        Ok(c.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM grabs WHERE info_hash = ?1 AND active = 1 AND id != ?2)",
-                            params![hash, gid],
-                            |r| r.get(0),
-                        )?)
-                    })
-                    .await?;
-                if shared {
+                // The torrent can also be another download's (a season pack grabbed again for
+                // other episodes): it stays while that one is going, whatever this one's goal
+                // is, and until that one is done seeding.
+                let other = other_use(st, &g, Some(t), prefs.as_ref()).await?;
+                if matches!(other, Some(OtherUse::Going { .. })) {
+                    wait(st, &g, OTHER_USE, now).await?;
                     report.seeding += 1;
                     continue;
                 }
@@ -3582,6 +3694,17 @@ pub async fn cleanup(st: &AppState, now: OffsetDateTime) -> Result<CleanupReport
                         )
                     };
                 match verdict {
+                    Seed::Met { .. } if other.is_some() => {
+                        wait(st, &g, OTHER_USE, now).await?;
+                        report.seeding += 1;
+                    }
+                    // Removed a moment ago, for another download of the same torrent: the next
+                    // pass sees it gone.
+                    Seed::Met { .. }
+                        if !matches!(lookup(&qb, &g.info_hash).await, Some(Some(_))) =>
+                    {
+                        report.seeding += 1;
+                    }
                     Seed::Met { reason } => match prepare_removal(st, &g, t).await {
                         Ok(files) => {
                             let why = if g.state == "cancelled" {
@@ -3599,9 +3722,7 @@ pub async fn cleanup(st: &AppState, now: OffsetDateTime) -> Result<CleanupReport
                         }
                     },
                     Seed::Unmet { reason } | Seed::Unknown { reason } => {
-                        if g.cleanup_detail.as_deref() != Some(reason.as_str()) {
-                            update(st, &g.id, "UPDATE grabs SET cleanup_detail = ?2, updated_at = ?3 WHERE id = ?1", vec![text(reason), text(ts(now))]).await?;
-                        }
+                        wait(st, &g, &reason, now).await?;
                         report.seeding += 1;
                     }
                 }
@@ -3609,6 +3730,20 @@ pub async fn cleanup(st: &AppState, now: OffsetDateTime) -> Result<CleanupReport
         }
     }
     Ok(report)
+}
+
+/// Records why a download's clean-up waits, when that changed.
+async fn wait(st: &AppState, g: &Grab, why: &str, now: OffsetDateTime) -> Result<()> {
+    if g.cleanup_detail.as_deref() == Some(why) {
+        return Ok(());
+    }
+    update(
+        st,
+        &g.id,
+        "UPDATE grabs SET cleanup_detail = ?2, updated_at = ?3 WHERE id = ?1",
+        vec![text(why), text(ts(now))],
+    )
+    .await
 }
 
 async fn set_cleanup(

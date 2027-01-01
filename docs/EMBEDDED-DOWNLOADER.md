@@ -222,7 +222,8 @@ torrent, so the grab fails and the release is blocklisted.
   file for any of its episodes refuses the grab and leaves the torrent alone; otherwise the
   files of its episodes are added to the torrent's selection (never removed from it), the
   completed check is run again, and a torrent stopped at its share limit goes on. The seeding
-  cleanup of the earlier grab leaves the torrent while a later grab on it is active.
+  cleanup of the earlier grab leaves the torrent while a later grab on it is active, and
+  cancelling either one leaves the torrent to the other.
 
 - **Sizes and progress.** The engine's size, progress and "amount left" count the selected
   files, so a partial pack completes and imports like any other. The import takes only files

@@ -288,6 +288,7 @@ pub enum Reason {
     StillSeeding,
     FilesLeft,
     RemovalSkipped,
+    SharedTorrent,
     // ---- nothing better is known
     Generic,
 }
@@ -393,6 +394,7 @@ impl Reason {
             StillSeeding => "still seeding (the client has not stopped it at a share limit)".into(),
             FilesLeft => "the download's own files are left where they are".into(),
             RemovalSkipped => "a file of the download could not be checked for removal; it is left alone".into(),
+            SharedTorrent => "another download of the same torrent still uses it, so the torrent and its data are kept".into(),
             Generic => GENERIC.into(),
         }
     }
@@ -584,6 +586,8 @@ pub fn classify(text: &str) -> String {
         Reason::RemovalSkipped
     } else if t.starts_with("the download's own files are left") {
         Reason::FilesLeft
+    } else if t.starts_with("another download of the same torrent") {
+        Reason::SharedTorrent
     } else {
         tracing::warn!("text withheld from clients for a sport download: {t}");
         Reason::Generic
@@ -700,6 +704,7 @@ mod tests {
             Reason::StillSeeding,
             Reason::FilesLeft,
             Reason::RemovalSkipped,
+            Reason::SharedTorrent,
             Reason::Generic,
         ];
         for r in &list {
@@ -744,6 +749,7 @@ mod tests {
                 | Reason::StillSeeding
                 | Reason::FilesLeft
                 | Reason::RemovalSkipped
+                | Reason::SharedTorrent
                 | Reason::Generic => {}
             }
         }
@@ -998,6 +1004,10 @@ mod tests {
             (
                 "still seeding (the client has not stopped it at a share limit)",
                 Reason::StillSeeding,
+            ),
+            (
+                "another download of the same torrent still uses it, so the torrent and its data are kept; this one is cancelled",
+                Reason::SharedTorrent,
             ),
         ] {
             assert_eq!(Reason::decode(&classify(text)), Some(want), "{text}");
