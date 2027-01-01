@@ -1285,7 +1285,7 @@ fn torznab_item(r: &Value, host: &str) -> String {
         .map(|c| format!("<torznab:attr name=\"category\" value=\"{c}\" />"))
         .collect();
     format!(
-        "<item><title>{}</title><guid isPermaLink=\"false\">{}</guid><prowlarrindexer id=\"{}\">{}</prowlarrindexer>{}<pubDate>{date}</pubDate><size>{size}</size>{}{cats}{}{}{}{}</item>\n",
+        "<item><title>{}</title><guid isPermaLink=\"false\">{}</guid><prowlarrindexer id=\"{}\">{}</prowlarrindexer>{}<pubDate>{date}</pubDate><size>{size}</size>{}{cats}{}{}{}{}{}</item>\n",
         esc(r["title"].as_str().unwrap_or("")),
         esc(r["guid"].as_str().unwrap_or("")),
         r["indexerId"].as_i64().unwrap_or(1),
@@ -1307,6 +1307,10 @@ fn torznab_item(r: &Value, host: &str) -> String {
                 "<torznab:attr name=\"peers\" value=\"{}\" />",
                 seeders + leechers
             ))
+            .unwrap_or_default(),
+        r["minimumRatio"]
+            .as_f64()
+            .map(|n| format!("<torznab:attr name=\"minimumratio\" value=\"{n}\" />"))
             .unwrap_or_default(),
         r["infoHash"]
             .as_str()

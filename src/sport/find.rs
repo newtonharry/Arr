@@ -218,6 +218,25 @@ pub fn earlier_same_pair(ev: &EventRow, earlier: &[EventRow]) -> bool {
     })
 }
 
+/// Why Arr could not fetch a copy, or could not seed it as its tracker asks: the same two tests
+/// a movie or an episode has to pass. `None` when it can. The words follow "1 copy left out:".
+pub fn not_gettable(
+    r: &ProwlarrRelease,
+    settings: &Settings,
+    native: bool,
+) -> Option<&'static str> {
+    if r.download_url.is_none() && r.magnet_url.is_none() {
+        return Some("with no download link");
+    }
+    let ix = r
+        .indexer_id
+        .and_then(|i| u32::try_from(i).ok())
+        .and_then(|i| settings.indexer(MediaKind::Series, i))?;
+    let (ratio, minutes, _) = crate::indexer::seed_goals(ix, native);
+    decision::seed_requirement(r, ratio, minutes)
+        .map(|_| "whose tracker asks for more seeding than Arr is set to do")
+}
+
 /// One release that is the event (or a part of it).
 #[derive(Debug, Clone)]
 pub struct Candidate {

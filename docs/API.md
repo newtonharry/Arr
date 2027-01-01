@@ -517,8 +517,9 @@ whole event (its first early prelim). Copies are looked for only after it.
   card has no headliners), `head_unverified`, `sides_unverified`, `season_unverified` (a
   season or year that is not the stored one exactly) and `round_unverified` (a stage or round the
   stored event does not equal: "Final", "Game 7", "RS", "Matchweek 9" when the schedule has no such
-  round). What the store contradicts is not listed at all: it is counted in `skipped`. Arr never
-  picks a copy on its own.
+  round). What the store contradicts is not listed at all: it is counted in `skipped`. So is a copy
+  Arr could not fetch (no download link) or could not seed for as long as its tracker asks. Arr
+  never picks a copy on its own.
 
   `indexer` is the name the person configured for a native indexer, found by the source's
   identity (its id); it is `null` for a Prowlarr copy and whenever the source cannot be resolved,

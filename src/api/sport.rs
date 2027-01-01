@@ -803,6 +803,15 @@ pub(super) async fn event_copies(
         ));
     };
     let mut found = found.for_part(want);
+    let native = st.search.as_ref().is_some_and(|b| b.native().is_some());
+    let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
+    found.candidates.retain(|c| {
+        let why = sport::find::not_gettable(&c.release, &loaded.settings, native);
+        if let Some(why) = why {
+            *skipped.entry(why).or_default() += 1;
+        }
+        why.is_none()
+    });
     // A copy that failed for this event before is not offered again; the others are saved so
     // that one of them can be picked ("Get this one") by its reference, for a week.
     let (ev_save, listed) = (ev.clone(), found.candidates.clone());
@@ -838,7 +847,6 @@ pub(super) async fn event_copies(
             .await
             .map_err(internal("sport links"))?;
     found.candidates = kept;
-    let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
     if failed_before > 0 {
         skipped.insert("failed before for this event", failed_before);
     }
