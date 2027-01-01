@@ -629,6 +629,12 @@ pub async fn search(ix: &Indexer, req: &SearchRequest) -> Result<SearchOutcome, 
             }
         }
         offset += p.raw as u64;
+        // The same page again: the endpoint ignores `offset`, so what came is not everything,
+        // whatever it counts.
+        if !keys.is_empty() && keys == previous {
+            truncated = true;
+            break;
+        }
         // A short page is the last one only if the endpoint does not count more: its own page
         // size may be smaller than the one asked for.
         let more = match p.total {
@@ -638,9 +644,8 @@ pub async fn search(ix: &Indexer, req: &SearchRequest) -> Result<SearchOutcome, 
         if !more {
             break;
         }
-        // Nothing where there should be more, or the same page again (the endpoint ignores
-        // `offset`): asking further is no use, and what came is not everything.
-        if p.raw == 0 || keys == previous || page + 1 == ix.cfg.max_pages {
+        // Nothing where there should be more: asking further is no use.
+        if p.raw == 0 || page + 1 == ix.cfg.max_pages {
             truncated = true;
             break;
         }

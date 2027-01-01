@@ -241,6 +241,12 @@ async fn paging_reads_on_until_the_indexer_has_no_more_or_says_it_stopped_short(
     // The same page again: the endpoint has no paging, and there may be more.
     let same = |e: &mut Endpoint| e.ignores_offset = true;
     assert_eq!(paged(same, &[1, 2, 3], 2, 5).await, (2, 2, true));
+    // Also when the repeats add up to the count.
+    let counted = |e: &mut Endpoint| {
+        e.ignores_offset = true;
+        e.total = Some(4);
+    };
+    assert_eq!(paged(counted, &[1, 2, 3, 4], 2, 5).await, (2, 2, true));
     // It counts more than it gives.
     assert_eq!(paged(small(9), &[1, 2, 3], 100, 5).await, (3, 3, true));
     // As before: a short page without a count is the last, and so is a page that completes it.
