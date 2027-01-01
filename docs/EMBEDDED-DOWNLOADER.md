@@ -75,7 +75,8 @@ no saved transfer resumes. `check` never starts it.
 
 **Order at SIGINT/SIGTERM.**
 1. HTTP stops.
-2. The worker finishes its current pass and exits (it is aborted after 120 s).
+2. The worker finishes its current pass and exits (it is aborted after 120 s). Work that
+   outlived its request (an add, a delete, a restore) finishes within the same 120 s.
 3. The engine records every torrent's counters and stops its session.
 4. Running piece checks finish.
 5. Only then is the state's engine lock released.

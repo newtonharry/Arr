@@ -177,8 +177,9 @@ scans the item's folder, then searches (the default).
   before the search. Searches (`AppState::acquire`) run one at a time per title, so a second
   request for the same thing sees what the first one queued. What was read before a search is
   checked again after it: adoption by every grab (below), and by the code that registers a retry
-  (`library::still_wanted`). An add, a Get, a follow, a plan and a restore from the bin run as
-  their own task, so a caller that goes away does not stop them halfway.
+  (`library::still_wanted`). An add, a Get, a follow, a plan, a delete, a restore from the bin and
+  emptying it run as their own task, so a caller that goes away does not stop them halfway;
+  a server that stops waits for them (at most 120 s, with the worker).
 - **Grabs and releases.** Every grab re-reads adoption from the stored
   rows (`library::not_adopted_now`) inside the SQLite transaction that records it. That
   covers manual, plan, request, RSS and worker grabs. The release and the grab transaction

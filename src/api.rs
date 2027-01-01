@@ -201,6 +201,9 @@ pub struct AppState {
     searching: Mutex<HashMap<MediaId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serialises managed setup (validation against the active settings and activation).
     pub(crate) setup_lock: tokio::sync::Mutex<()>,
+    /// Followed by every task that outlives its request (`to_the_end`): stopping waits until
+    /// nobody does.
+    pub running: tokio::sync::watch::Sender<()>,
     slots: Arc<Semaphore>,
     started_at: OffsetDateTime,
     /// Release check and "Update now" (see `selfupdate.rs`).
@@ -328,6 +331,7 @@ impl AppState {
             library_lock: tokio::sync::Mutex::new(()),
             searching: Mutex::new(HashMap::new()),
             setup_lock: tokio::sync::Mutex::new(()),
+            running: tokio::sync::watch::Sender::new(()),
             slots: Arc::new(Semaphore::new(cfg.max_concurrent_requests)),
             started_at: now,
             updates: crate::selfupdate::Updates::new(&cfg.state_dir),
@@ -800,14 +804,20 @@ impl AppState {
 }
 
 /// Runs work that must not stop halfway as its own task, and waits for it. A request that is
-/// dropped (the server deadline, a client that gives up) then only loses the answer.
+/// dropped (the server deadline, a client that gives up) then only loses the answer. A server
+/// that stops waits for it (see `serve`).
 async fn to_the_end(
+    st: &AppState,
     what: &'static str,
     work: impl Future<Output = ApiResult> + Send + 'static,
 ) -> ApiResult {
-    tokio::spawn(work)
-        .await
-        .map_err(|e| ApiError::internal(what, e))?
+    let running = st.running.subscribe();
+    tokio::spawn(async move {
+        let _running = running;
+        work.await
+    })
+    .await
+    .map_err(|e| ApiError::internal(what, e))?
 }
 
 /// Whether an executed plan is replaced by a fresh one: a payload was not what it claimed (and
@@ -2474,10 +2484,9 @@ fn not_listed(scope: MediaId) -> ApiError {
 }
 
 async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResult {
-    to_the_end(
-        "library add",
-        async move { add_title(&st, body, None).await },
-    )
+    to_the_end(&st.clone(), "library add", async move {
+        add_title(&st, body, None).await
+    })
     .await
 }
 
@@ -3430,7 +3439,7 @@ async fn create_plan(
     headers: HeaderMap,
     ApiJson(body): ApiJson<CreatePlan>,
 ) -> ApiResult {
-    to_the_end("plan", create_plan_unit(st, headers, body)).await
+    to_the_end(&st.clone(), "plan", create_plan_unit(st, headers, body)).await
 }
 
 async fn create_plan_unit(st: Arc<AppState>, headers: HeaderMap, body: CreatePlan) -> ApiResult {
@@ -3619,7 +3628,7 @@ async fn cancel_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> A
 
 async fn execute_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> ApiResult {
     let id = plan_id(p)?;
-    to_the_end("plan execution", async move {
+    to_the_end(&st.clone(), "plan execution", async move {
         let plan = st.execute_plan(&id, "automatic").await?;
         let (plan, _) = st
             .settle_execution(plan, false, OffsetDateTime::now_utc())
@@ -4366,17 +4375,22 @@ pub async fn serve(cfg: RuntimeConfig) -> anyhow::Result<()> {
         })
         .await;
     // The worker finishes its current pass and exits; then the engine records its counters,
-    // stops, lets running piece checks finish and releases the state's engine lock.
+    // stops, lets running piece checks finish and releases the state's engine lock. Work whose
+    // caller has gone (`to_the_end`) finishes too, within the same 120 seconds.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     if let Some(mut w) = worker {
         state.worker.stop();
-        if tokio::time::timeout(Duration::from_secs(120), &mut w)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout_at(deadline, &mut w).await.is_err() {
             tracing::warn!("the worker did not finish its pass within 120 s; stopping it");
             w.abort();
             let _ = w.await;
         }
+    }
+    if tokio::time::timeout_at(deadline, state.running.closed())
+        .await
+        .is_err()
+    {
+        tracing::warn!("a request's work did not finish within 120 s; stopping it");
     }
     if let Some(e) = engine {
         e.shutdown().await;
@@ -5473,7 +5487,7 @@ fn quick_outcome(v: &Value) -> (&'static str, Option<String>, String) {
 
 /// One tap to get a movie, a show, a season or an episode: what a person means by "get me this".
 async fn quick_add(State(st): St, ApiJson(body): ApiJson<QuickAddBody>) -> ApiResult {
-    to_the_end("quick add", quick_add_unit(st, body)).await
+    to_the_end(&st.clone(), "quick add", quick_add_unit(st, body)).await
 }
 
 async fn quick_add_unit(st: Arc<AppState>, body: QuickAddBody) -> ApiResult {

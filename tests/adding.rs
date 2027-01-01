@@ -96,7 +96,13 @@ fn fetched(e: &Exec) -> usize {
 /// Sends a request in-process and drops it once `until` holds, as a server does whose caller
 /// has gone or whose deadline passed.
 async fn give_up(e: &Exec, path: &str, body: Value, until: impl Fn() -> bool) {
-    let req = axum::http::Request::post(path)
+    give_up_on(e, "POST", path, body, until).await;
+}
+
+async fn give_up_on(e: &Exec, method: &str, path: &str, body: Value, until: impl Fn() -> bool) {
+    let req = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
@@ -225,6 +231,42 @@ async fn a_restore_dropped_after_the_files_moved_still_records_them() {
     })
     .await;
     arr::trash::TEST_AT.lock().unwrap().retain(|p| *p != point);
+}
+
+/// A server that stops waits for a delete, a restore and an emptying whose caller has gone.
+#[tokio::test]
+async fn stopping_waits_for_file_work_whose_caller_has_gone() {
+    let e = patient().await;
+    let original = e.movies.join(RELOADED);
+    let running = &e.state.running;
+    let bin = async || get(&e, "/api/v1/bin").await["entries"].clone();
+    let preview = async || {
+        let scope = json!({ "media_id": "movie:tmdb:604" });
+        let (_, p) = post(&e, "/api/v1/delete/preview", scope).await;
+        json!({ "media_id": "movie:tmdb:604", "token": p["token"] })
+    };
+    // The work waits for the bin's lock when its caller goes, and then the server stops.
+    let stopped_during = async |method: &str, path: &str, body: Value| {
+        let held = arr::trash::LOCK.lock().await;
+        give_up_on(&e, method, path, body, || running.receiver_count() > 0).await;
+        // (a timeout of zero looks once, without waiting)
+        let stopping = tokio::time::timeout(Duration::ZERO, running.closed()).await;
+        assert!(stopping.is_err(), "{method} {path} was not waited for");
+        drop(held);
+        running.closed().await;
+    };
+    stopped_during("POST", "/api/v1/delete", preview().await).await;
+    assert!(!original.exists());
+    let entry = bin().await[0]["delete_id"].as_str().unwrap().to_string();
+    let path = format!("/api/v1/bin/{entry}/restore");
+    stopped_during("POST", &path, Value::Null).await;
+    assert!(original.exists());
+    assert_eq!(bin().await, json!([]));
+    let (s, v) = post(&e, "/api/v1/delete", preview().await).await;
+    assert_eq!(s, 200, "{v}");
+    let path = format!("/api/v1/bin/{}", v["delete_id"].as_str().unwrap());
+    stopped_during("DELETE", &path, Value::Null).await;
+    assert_eq!(bin().await, json!([]));
 }
 
 // ------------------------------------------------------------------ plans cancelled while they run

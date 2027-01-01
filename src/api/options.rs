@@ -358,7 +358,7 @@ pub(super) async fn copies_get(
 ) -> ApiResult {
     st.loaded()?;
     let id = unit(media_id(p)?)?;
-    to_the_end("copy", copies_get_unit(st, id, body)).await
+    to_the_end(&st.clone(), "copy", copies_get_unit(st, id, body)).await
 }
 
 async fn copies_get_unit(st: Arc<AppState>, id: MediaId, body: GetBody) -> ApiResult {
