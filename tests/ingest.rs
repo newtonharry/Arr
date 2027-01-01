@@ -1724,3 +1724,31 @@ async fn an_ffprobe_that_does_not_work_never_blames_the_release() {
     let g = e.grab_row(&id);
     assert_eq!(g.state, "imported", "{:?}", g.last_error);
 }
+
+// ------------------------------------------------------------- the library changes meanwhile
+
+#[cfg(unix)] // Unix permissions
+#[tokio::test]
+async fn an_import_waits_while_the_destination_cannot_be_looked_through() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = parity(ExecOptions::default(), true).await;
+    let title = "Parity.Show.S01E02.1080p.WEB-DL.x264-UM";
+    let (id, hash) = grab_episode(&e, 2, title, vec![(format!("{title}.mkv"), mkv(2))]).await;
+    e.complete(&hash);
+    // A folder of the show that cannot be listed: it may hold this very episode.
+    let closed = e.tv.join("Parity Show/More");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&closed).is_ok() {
+        eprintln!("running with privileges that ignore file modes; skipping");
+        return;
+    }
+    e.tick().await;
+    let g = e.grab_row(&id);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(g.state, "import_blocked", "{:?}", g.last_error);
+    assert!(g.last_error.unwrap().contains("could not be reconciled"));
+    e.tick_at(hours(7)).await;
+    let g = e.grab_row(&id);
+    assert_eq!(g.state, "imported", "{:?}", g.last_error);
+}

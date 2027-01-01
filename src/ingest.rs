@@ -1305,9 +1305,17 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
     // example the native app) put into the item's folder since the last scan is recognised
     // now, so this download never adds a second copy. Covered targets are then skipped, or
     // the grab waits as import_blocked; revision replacements still see the owned file.
-    if let Err(e) = crate::scan::scan_item(st, g.media_id, now).await {
+    let unseen = match crate::scan::scan_item(st, g.media_id, now).await {
+        // (part of the folder could not be looked at: what it holds is not known)
+        Ok(v) if v["status"] == "incomplete" => {
+            Some(v["detail"].as_str().unwrap_or("incomplete").to_string())
+        }
+        Ok(_) => None,
+        Err(e) => Some(format!("{e:#}")),
+    };
+    if let Some(why) = unseen {
         return Ok(Outcome::Blocked(format!(
-            "the destination folder could not be reconciled before importing: {e:#}"
+            "the destination folder could not be reconciled before importing: {why}"
         )));
     }
     let item = match item_info(st, g, &mm) {
