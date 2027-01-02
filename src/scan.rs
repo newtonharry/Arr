@@ -24,7 +24,7 @@ use anyhow::Result;
 use rusqlite::{TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use time::OffsetDateTime;
 
@@ -541,25 +541,27 @@ fn apply(
 ) -> Result<Applied> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (mut added, mut retired) = (0usize, 0usize);
+    // Read once for the whole scan: no index leads from a title to its files, and one on
+    // `present` would be taken for the catalog's reload too, which it slows down.
+    type Row = (i64, Option<String>, Option<i64>, Option<i64>);
+    let mut recorded: HashMap<String, Vec<Row>> =
+        scanned.iter().map(|m| (m.to_string(), vec![])).collect();
     let mut before = 0usize;
     {
-        let mut count =
-            tx.prepare("SELECT COUNT(*) FROM files WHERE media_id = ?1 AND present = 1")?;
-        for m in scanned {
-            before += count.query_row([m.to_string()], |r| r.get::<_, i64>(0))? as usize;
+        let mut stmt =
+            tx.prepare("SELECT media_id, id, path, size, mtime FROM files WHERE present = 1")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Some(of) = recorded.get_mut(r.get_ref(0)?.as_str()?) {
+                of.push((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?));
+                before += 1;
+            }
         }
     }
     for media_id in scanned {
         let mid = media_id.to_string();
         let files = found.get(media_id).cloned().unwrap_or_default();
-        let mut stmt = tx.prepare(
-            "SELECT id, path, size, mtime FROM files WHERE media_id = ?1 AND present = 1",
-        )?;
-        type Row = (i64, Option<String>, Option<i64>, Option<i64>);
-        let rows: Vec<Row> = stmt
-            .query_map([&mid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        drop(stmt);
+        let rows = recorded.remove(&mid).unwrap_or_default();
         let mut kept = BTreeSet::new();
         for f in &files {
             match rows.iter().find(|r| r.1.as_deref() == Some(f.rel.as_str())) {
@@ -567,10 +569,13 @@ fn apply(
                     if size.is_none_or(|s| s as u64 == f.size)
                         && mtime.is_none_or(|m| m == f.mtime) =>
                 {
-                    tx.execute(
-                        "UPDATE files SET size = ?2, mtime = ?3 WHERE id = ?1",
-                        params![id, f.size as i64, f.mtime],
-                    )?;
+                    // (equal where recorded, so there is only something to write where not)
+                    if size.is_none() || mtime.is_none() {
+                        tx.execute(
+                            "UPDATE files SET size = ?2, mtime = ?3 WHERE id = ?1",
+                            params![id, f.size as i64, f.mtime],
+                        )?;
+                    }
                     kept.insert(*id);
                 }
                 other => {

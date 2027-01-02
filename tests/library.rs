@@ -277,6 +277,41 @@ async fn scans_reconcile_healthy_roots_and_change_nothing_on_unhealthy_ones() {
 }
 
 #[tokio::test]
+async fn a_scan_keeps_unchanged_files_and_completes_rows_without_size_or_time() {
+    let e = start_exec(ExecOptions::default()).await;
+    let rows = || -> Vec<(i64, Option<i64>, Option<i64>, bool)> {
+        e.state
+            .store
+            .blocking(|c| {
+                let mut stmt =
+                    c.prepare("SELECT id, size, mtime, present FROM files ORDER BY id")?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    };
+    rescan(&e).await;
+    let before = rows();
+    assert!(before.len() >= 3, "{before:?}");
+    assert!(before.iter().all(|r| r.1.is_some() && r.2.is_some()));
+    rescan(&e).await;
+    assert_eq!(rows(), before);
+    // Rows an older version or an import recorded without one or the other.
+    e.state
+        .store
+        .blocking(|c| {
+            c.execute("UPDATE files SET size = NULL WHERE id % 3 = 0", [])?;
+            c.execute("UPDATE files SET mtime = NULL WHERE id % 3 != 1", [])?;
+            Ok(())
+        })
+        .unwrap();
+    rescan(&e).await;
+    assert_eq!(rows(), before);
+}
+
+#[tokio::test]
 async fn scheduled_mass_missing_is_held_back_but_explicit_rescan_applies() {
     let e = start_exec(ExecOptions::default()).await;
     // "Scan Show" (TVDB 999200): twelve episodes, all on disk and owned.
