@@ -30,13 +30,11 @@ jobs:
         run: |
           rustup toolchain install 1.94.1 --profile minimal --target ${{ matrix.target }}
           rustup default 1.94.1
-      - uses: actions/cache@v4
+      # Filled by release-cache.yml.
+      - uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: release-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          kind: release
+          target: ${{ matrix.target }}
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Smoke test

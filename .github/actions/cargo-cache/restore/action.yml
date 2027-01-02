@@ -1,0 +1,71 @@
+# Restores the built dependencies of an earlier run on main. Arr itself is never in the cache:
+# every run builds it from the checkout. Run it after Rust is installed and before any build.
+#
+# Pull requests only read: a cache one of them saved could not be used by any other. Main saves,
+# and only when it has no cache for these dependencies yet (see `save` below).
+name: Restore the cargo cache
+description: Restore the built dependencies for this kind of job, runner, target and toolchain
+
+inputs:
+  kind:
+    description: What the job builds ("ci" or "release"); jobs that build different things need different names
+    required: true
+  target:
+    description: The target triple given to cargo, if not the runner's own
+    default: ""
+  lookup-only:
+    description: Only find out whether the cache is there
+    default: "false"
+
+outputs:
+  key:
+    description: The key to save under
+    value: ${{ steps.key.outputs.key }}
+  save:
+    description: '"true" when this run should save the cache: it is on main, and there is none yet'
+    value: ${{ steps.key.outputs.main == 'true' && steps.restore.outputs.cache-hit != 'true' }}
+
+runs:
+  using: composite
+  steps:
+    # The key: a version word (change it to start afresh), the kind of job, the runner image, the
+    # target, the toolchain and the dependencies. Those are Cargo.lock, and Cargo.toml for their
+    # features and the build profiles, which Cargo.lock doesn't show. Both are hashed without Arr's
+    # own version, so a new version of Arr keeps the cache, and without carriage returns, so it
+    # doesn't matter how git checked them out.
+    - id: key
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -eu
+        rust=$(rustc -vV | tr -d '\r')
+        toolchain=$(printf '%s\n' "$rust" | sed -n 's/^release: //p')
+        target=${TARGET:-$(printf '%s\n' "$rust" | sed -n 's/^host: //p')}
+        deps=$(cat Cargo.toml Cargo.lock | tr -d '\r' | sed '/^name = "arr"$/{n;/^version = /d;}' | git hash-object --stdin)
+        same="v1-$KIND-${ImageOS:-$RUNNER_OS}-$target-$toolchain-"
+        echo "key=$same$deps" >> "$GITHUB_OUTPUT"
+        # With other dependencies, a cache for the same toolchain and target still has most of
+        # them built. Not on main: what is no longer used would be saved again, and pile up.
+        # TRIAL, not for merging: pull requests save too (only their own later runs can read it),
+        # and cargo says why it builds each crate and with which flags.
+        echo "main=true" >> "$GITHUB_OUTPUT"
+        echo "CARGO_TERM_VERBOSE=true" >> "$GITHUB_ENV"
+    # The paths are part of what identifies a cache: keep them the same as in ../save.
+    - id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/src/*/*-sys-*
+          target
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.fallback }}
+        lookup-only: ${{ inputs.lookup-only }}
+    # No output at all means no cache, or one that failed halfway: cargo trusts what it finds, so
+    # leave nothing of it behind. (A fallback says "false".)
+    - if: steps.restore.outputs.cache-hit == '' && inputs.lookup-only != 'true'
+      shell: bash
+      run: rm -rf target ~/.cargo/registry/index ~/.cargo/registry/cache ~/.cargo/registry/src

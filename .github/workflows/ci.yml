@@ -11,6 +11,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    # Every run starts from a fresh checkout, so incremental data would never be read. Panics and
+    # backtraces still name the file and line; only what a debugger needs is left out. (Tests use
+    # the dev profile's settings too; release builds use neither of these.)
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust and ffmpeg
@@ -18,13 +24,10 @@ jobs:
           rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
           rustup default 1.94.1
           sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - uses: actions/cache@v4
+      - id: cargo
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ci-${{ hashFiles('Cargo.lock') }}
+          kind: ci
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked --no-fail-fast
@@ -54,6 +57,13 @@ jobs:
           # Signed-in downloads keep working when GitHub's anonymous downloads are timing out.
           GH_TOKEN: ${{ github.token }}
         run: sh tests/upgrade/rollback.sh target/release/arr
+      # On main, when there was no cache. The release program is the last thing built, so if it is
+      # there every dependency is too, and the cache is complete even if a later check failed.
+      - name: Save the cargo cache
+        if: ${{ !cancelled() && steps.cargo.outputs.save == 'true' && hashFiles('target/release/arr') != '' }}
+        uses: ./.github/actions/cargo-cache/save
+        with:
+          key: ${{ steps.cargo.outputs.key }}
 
   # The macOS installer path: the real "Install Plex for me", install.sh with remote access
   # (launchd), and uninstalling Arr and Plex while keeping media.
@@ -66,19 +76,24 @@ jobs:
           rustup toolchain install 1.94.1 --profile minimal
           rustup default 1.94.1
           brew install ffmpeg
-      - uses: actions/cache@v4
+      - id: cargo
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ci-macos-${{ hashFiles('Cargo.lock') }}
+          kind: ci
       - run: cargo build --release --locked
       - name: Installer
         run: sh tests/installer/macos.sh
+      - name: Save the cargo cache
+        if: ${{ !cancelled() && steps.cargo.outputs.save == 'true' && hashFiles('target/release/arr') != '' }}
+        uses: ./.github/actions/cargo-cache/save
+        with:
+          key: ${{ steps.cargo.outputs.key }}
 
   windows:
     runs-on: windows-2025
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       # Keep LF line endings: tests compare files byte for byte.
       - run: git config --global core.autocrlf false
@@ -92,13 +107,10 @@ jobs:
           # which Arr's one-process sandbox refuses: put the real folder first on the PATH.
           $ff = Get-ChildItem C:\ProgramData\chocolatey\lib\ffmpeg -Recurse -Filter ffprobe.exe | Select-Object -First 1
           $ff.DirectoryName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-      - uses: actions/cache@v4
+      - id: cargo
+        uses: ./.github/actions/cargo-cache/restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ci-windows-${{ hashFiles('Cargo.lock') }}
+          kind: ci
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked --no-fail-fast
       # install.ps1 the way users run it (irm | iex), in Windows PowerShell 5.1, against a
@@ -579,3 +591,8 @@ jobs:
           if (Test-Path $state) { Fail 'the state folder is still there' }
           if (-not (Test-Path "$media\Movies")) { Fail 'uninstalling removed the media folder' }
           'setup in PowerShell: all checks passed'
+      - name: Save the cargo cache
+        if: ${{ !cancelled() && steps.cargo.outputs.save == 'true' && hashFiles('target/release/arr.exe') != '' }}
+        uses: ./.github/actions/cargo-cache/save
+        with:
+          key: ${{ steps.cargo.outputs.key }}

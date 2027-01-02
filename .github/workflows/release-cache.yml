@@ -1,0 +1,52 @@
+# Keeps the built dependencies of the release binaries cached on main, where the Release runs of
+# pull requests and tags can read them. Builds only when a cache is missing (new dependencies, a
+# new toolchain, or GitHub dropped it); otherwise each job just looks and stops.
+name: Release cache
+
+on:
+  push:
+    branches: [main]
+  pull_request: # TRIAL
+
+permissions:
+  contents: read
+
+# One at a time, so a second push finds what the first one saved.
+concurrency:
+  group: release-cache
+
+jobs:
+  fill:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The targets, runners, toolchain and build of release.yml: keep them the same.
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal --target ${{ matrix.target }}
+          rustup default 1.94.1
+      - id: cargo
+        uses: ./.github/actions/cargo-cache/restore
+        with:
+          kind: release
+          target: ${{ matrix.target }}
+          lookup-only: true
+      - name: Build
+        if: steps.cargo.outputs.save == 'true'
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Save the cargo cache
+        if: steps.cargo.outputs.save == 'true'
+        uses: ./.github/actions/cargo-cache/save
+        with:
+          key: ${{ steps.cargo.outputs.key }}
+          target: ${{ matrix.target }}

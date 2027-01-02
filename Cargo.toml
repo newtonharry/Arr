@@ -1,6 +1,6 @@
 [package]
 name = "arr"
-version = "0.21.4"
+version = "0.21.5"
 edition = "2024"
 rust-version = "1.94"
 publish = false
@@ -57,6 +57,11 @@ tempfile = "3"
 
 [profile.release]
 strip = true
+
+# Dependencies without debug info in development and test builds: much smaller, and faster to
+# link. Arr's own code keeps it, for a debugger and for the lines in a backtrace.
+[profile.dev.package."*"]
+debug = false
 
 # Lints beyond clippy's defaults, picked for catching bugs rather than style. CI's
 # `cargo clippy -- -D warnings` turns every warning into a failure. If one is wrong for a
