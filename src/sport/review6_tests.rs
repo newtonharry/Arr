@@ -998,6 +998,7 @@ fn game_verdicts(slug: &str, home: &str, away: &str, start: &str, title: &str) -
     ev.round = None;
     let teams = vec![team(slug, "1", home), team(slug, "2", away)];
     let published = at(start) + time::Duration::hours(10);
+    let parsed = release::parse(title, Some(published));
     [true, false]
         .into_iter()
         .map(|complete| {
@@ -1011,7 +1012,7 @@ fn game_verdicts(slug: &str, home: &str, away: &str, start: &str, title: &str) -
                 known_spans(true),
                 true,
             );
-            judge(&release::parse(title, Some(published)), &ev, &cx)
+            judge(&parsed, &ev, &cx)
         })
         .collect()
 }
@@ -1918,6 +1919,7 @@ fn round_verdicts(
     ev.round = Some(round.into());
     let teams = vec![team(slug, "1", home), team(slug, "2", away)];
     let published = at(start) + time::Duration::hours(10);
+    let parsed = release::parse(title, Some(published));
     [true, false]
         .into_iter()
         .map(|complete| {
@@ -1931,7 +1933,7 @@ fn round_verdicts(
                 known_spans(true),
                 true,
             );
-            judge(&release::parse(title, Some(published)), &ev, &cx)
+            judge(&parsed, &ev, &cx)
         })
         .collect()
 }

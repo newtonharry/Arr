@@ -5,11 +5,12 @@
 use super::catalog;
 use super::data::EventRow;
 use super::match_tests::{
-    at, event, judge_with, known_spans, published_for, sure_table, table, teams_of,
+    at, event, judge_with, known_spans, one_spaced, published_for, sure_table, table, teams_of,
 };
 use super::matcher::claims::{self, Claim};
 use super::matcher::{Confidence, Context, RefusalCode, Verdict, judge};
 use super::release::{self, Assertion, Role};
+use std::collections::HashSet;
 
 fn sure(v: &Verdict) -> bool {
     matches!(v, Verdict::Match(m) if m.confidence == Confidence::Sure)
@@ -383,6 +384,8 @@ fn no_assertion_inserted_into_a_sure_title_leaves_it_sure() {
         cuts.dedup();
         let step = if n % 2 == 0 { 1 } else { 3 };
         let mut variants: Vec<(String, String)> = vec![];
+        // (a variant that differs from an earlier one only in its spaces is the same title)
+        let mut seen: HashSet<String> = HashSet::new();
         for &p in cuts.iter().step_by(step) {
             let (l, r): (String, String) =
                 (chars[..p].iter().collect(), chars[p..].iter().collect());
@@ -398,6 +401,9 @@ fn no_assertion_inserted_into_a_sure_title_leaves_it_sure() {
             }
         }
         for (what, v) in variants {
+            if !seen.insert(one_spaced(&v)) {
+                continue;
+            }
             let parsed = release::parse(&v, when);
             tried += 1;
             if sure(&judge(&parsed, &ev, &cx)) && !repeats(&parsed) {
@@ -405,7 +411,7 @@ fn no_assertion_inserted_into_a_sure_title_leaves_it_sure() {
             }
         }
     }
-    assert!(tried > 20_000, "{tried}");
+    assert!(tried > 50_000, "{tried}");
     leaks.sort();
     leaks.dedup();
     let mut by: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();

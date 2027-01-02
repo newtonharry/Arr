@@ -1627,6 +1627,7 @@ pub struct FeedItem {
 pub const PLEX_TOKEN: &str = "FAKE-TEST-PLEX-TOKEN-0001";
 
 pub async fn start_mock() -> (SocketAddr, Mock) {
+    let (boards, team_lists) = espn_fixtures();
     let state: Mock = Arc::new(Mutex::new(MockState {
         mode: Mode::Normal,
         releases: HashMap::new(),
@@ -1668,8 +1669,8 @@ pub async fn start_mock() -> (SocketAddr, Mock) {
         tvmaze_show_delay: None,
         plex_extra_offers: vec![],
         slow_horses_s2: false,
-        espn_events: espn_fixtures().0,
-        espn_teams: espn_fixtures().1,
+        espn_events: boards,
+        espn_teams: team_lists,
         espn_log: vec![],
         espn_fail: None,
         espn_delay: None,
@@ -2080,6 +2081,15 @@ impl ExecOptions {
     pub fn shadow() -> Self {
         ExecOptions {
             execution: false,
+            ..Default::default()
+        }
+    }
+
+    /// The managed stack with no movies or shows added, for tests that read none: each start
+    /// saves their five additions.
+    pub fn no_library() -> Self {
+        ExecOptions {
+            library: false,
             ..Default::default()
         }
     }
