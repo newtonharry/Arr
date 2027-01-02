@@ -31,7 +31,11 @@ tar -C "$dist" -czf "$dist/arr-$target.tar.gz" "arr-$target"
 python3 -m http.server 8997 --bind 127.0.0.1 --directory "$dist" >/dev/null 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null || true' EXIT
-sleep 2
+# (it looks this Mac's name up before it listens, which can take many seconds)
+i=0
+until curl -fsS -o /dev/null "http://127.0.0.1:8997/arr-$target.tar.gz.sha256" 2>/dev/null; do
+	i=$((i + 1)); [ "$i" -lt 120 ] || fail "the stand-in release server didn't start"; sleep 0.5
+done
 state="$HOME/Library/Application Support/arr"
 ./target/release/arr init --state-dir "$state" >/dev/null
 export ARR_DOWNLOAD_BASE=http://127.0.0.1:8997 ARR_REMOTE_CHECK_SECONDS=20
