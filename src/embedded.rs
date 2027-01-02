@@ -1439,11 +1439,12 @@ impl Embedded {
             .map(|(hash, h)| self.read_counters(hash, h))
             .unzip();
         let rows = self.record_counters(readings).await?;
+        // One that fails does not keep the rest from their share limits.
         let mut out = vec![];
         for (((hash, h), stats), row) in torrents.iter().zip(stats).zip(rows) {
-            out.push(self.settle(session, hash, h, &stats, row).await?);
+            out.push(self.settle(session, hash, h, &stats, row).await);
         }
-        Ok(out)
+        out.into_iter().collect()
     }
 
     /// One reading of the torrent's live state, and what it adds to the lifetime counters.
@@ -2235,6 +2236,74 @@ mod tests {
             Some(("a", (107, 14, 21), false)),
         ];
         assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_that_cannot_be_stopped_does_not_keep_the_others_from_their_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (e, store, cfg) = quiet_engine(tmp.path());
+        let mut hashes = vec![];
+        for name in ["One.2025.1080p.WEB-DL.mkv", "Two.2025.1080p.WEB-DL.mkv"] {
+            let data: Vec<u8> = name.bytes().cycle().take(60_000).collect();
+            let t = crate::fixture::build_torrent(name, &[(name.into(), data.clone())]);
+            let (h, save) = (t.info_hash.clone(), cfg.save_path.clone());
+            let out = cfg.download_dir.to_string_lossy().into_owned();
+            store
+                .blocking(|c| {
+                    c.execute(
+                        "INSERT INTO embedded_torrents (info_hash, name, category, tags, save_path, output_folder, multi_file, ratio_limit, seeding_time_limit, admitted_at, added_at, updated_at)
+                         VALUES (?1, ?2, 'um-movies', 'unified-media', ?3, ?4, 0, -2.0, -2, 'x', 'x', 'x')",
+                        params![h, name, save, out],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            std::fs::write(cfg.download_dir.join(name), &data).unwrap();
+            let req = AddRequest {
+                payload: Payload::Torrent(t.torrent.clone()),
+                save_path: cfg.save_path.clone(),
+                category: "um-movies".into(),
+                tags: "unified-media".into(),
+                paused: false,
+                ratio_limit: None,
+                seeding_time_limit_minutes: None,
+                sequential: false,
+                first_last_piece: false,
+                content_layout: None,
+                select: None,
+            };
+            assert!(e.add(&req).await.unwrap());
+            hashes.push(t.info_hash);
+        }
+        let started = Instant::now();
+        while e
+            .info(&hashes)
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.state != "uploading")
+        {
+            assert!(started.elapsed() < Duration::from_secs(30), "never seeding");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        store
+            .blocking(|c| {
+                c.execute("UPDATE embedded_torrents SET seeding_time_limit = 0", [])?;
+                Ok(())
+            })
+            .unwrap();
+        // The first is read as running twice, so stopping it the second time fails.
+        let session = e.session().unwrap().clone();
+        let of = |h: &String| (h.clone(), e.handle(&session, h).unwrap());
+        let (one, two) = (&hashes[0], &hashes[1]);
+        let _ops = e.ops.lock().await;
+        let seen = e.observe(&session, vec![of(one), of(one), of(two)]).await;
+        let text = seen.unwrap_err().describe();
+        assert!(text.contains("pausing at the share limit"), "{text}");
+        assert!(
+            of(two).1.is_paused(),
+            "the next one still stops at its limit"
+        );
     }
 
     /// `(verify_token, verified, verify_error)` of a record.
