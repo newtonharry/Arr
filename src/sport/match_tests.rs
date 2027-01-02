@@ -2064,6 +2064,16 @@ fn an_event_is_over_by_the_clock_of_its_sport() {
     );
 }
 
+/// Settings that know no indexer.
+fn no_indexers() -> crate::settings::Settings {
+    serde_json::from_value(serde_json::json!({
+        "schema_version": 1, "profiles": [], "size_limits": [], "indexers": [],
+        "release_policies": [], "download_clients": [], "root_folders": [],
+        "blocking_issues": [],
+    }))
+    .unwrap()
+}
+
 #[test]
 fn an_indexer_arr_does_not_know_has_no_seed_goal() {
     let release = |id: Option<i64>, ratio: Option<f64>| -> crate::prowlarr::ProwlarrRelease {
@@ -2073,15 +2083,42 @@ fn an_indexer_arr_does_not_know_has_no_seed_goal() {
         }))
         .unwrap()
     };
-    let settings: crate::settings::Settings = serde_json::from_value(serde_json::json!({
-        "schema_version": 1, "profiles": [], "size_limits": [], "indexers": [],
-        "release_policies": [], "download_clients": [], "root_folders": [],
-        "blocking_issues": [],
-    }))
-    .unwrap();
+    let settings = no_indexers();
     for id in [None, Some(99), Some(-1)] {
         assert!(find::not_gettable(&release(id, Some(1.0)), &settings, true).is_some());
         // a tracker that asks for nothing
         assert!(find::not_gettable(&release(id, None), &settings, true).is_none());
     }
+}
+
+#[test]
+fn of_two_copies_of_one_release_the_one_arr_can_seed_enough_is_kept() {
+    let copy = |hash: &str, indexer: i64, seeders: i64, ratio: Option<f64>| {
+        let r: crate::prowlarr::ProwlarrRelease = serde_json::from_value(serde_json::json!({
+            "title": "UFC 334", "guid": "g", "indexerId": indexer, "minimumRatio": ratio,
+            "infoHash": hash, "seeders": seeders, "downloadUrl": "http://indexer.example/1",
+        }))
+        .unwrap();
+        (r, vec![0])
+    };
+    let fetched = crate::search::Fetched {
+        queries: vec![],
+        found: vec![
+            // the copy with more seeders asks for more seeding than Arr is set to do
+            copy("a", 1, 90, Some(5.0)),
+            copy("a", 2, 40, None),
+            // no copy can be seeded enough: one is kept, to be counted as left out
+            copy("b", 1, 10, Some(5.0)),
+            copy("b", 2, 20, Some(5.0)),
+            // both can: the one with more seeders
+            copy("c", 1, 10, None),
+            copy("c", 2, 20, None),
+        ],
+    };
+    let kept: Vec<_> = find::one_gettable_copy_each(fetched, &no_indexers(), true)
+        .iter()
+        .map(|r| (r.info_hash.clone().unwrap(), r.seeders.unwrap()))
+        .collect();
+    let want = [("a", 40), ("b", 20), ("c", 20)].map(|(h, n)| (h.to_string(), n));
+    assert_eq!(kept, want);
 }
