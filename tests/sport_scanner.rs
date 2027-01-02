@@ -1073,7 +1073,18 @@ fn liv_is_liverpool_only_beside_the_other_team_of_its_game() {
         ("CHE.v.LIV.1080p", false),
         ("EPL - LIV vs Chelsea - 1080p", false),
         ("EPL - LIV vs Chelsea - Sky Sports", false),
+        // a channel, a language or a frame rate beside a team
+        ("EPL.2026.11.07.LIV.vs.CHE.50fps.1080p", false),
+        ("EPL.2026.11.07.LIV.vs.CHE.EN.1080p", false),
+        ("LIV.vs.Chelsea.Sky.Sports.1080p", false),
+        ("Sky.Sports.LIV.vs.Chelsea.1080p", false),
+        ("EPL.2026.11.07.DAZN.LIV.vs.CHE.1080p", false),
+        ("DAZN.LIV.vs.EVE.1080p", true),
         // the team's own feed of this game
+        (
+            "EPL 2026 11 07 Liverpool vs Chelsea 50fps 1080p WEB-DL H264-DARKSPORT [EN, DAZN LIV]",
+            false,
+        ),
         ("Liverpool.vs.Chelsea.1080p.DAZN.LIV", false),
         ("Liverpool.vs.Chelsea.DAZN.LIV", false),
         ("Liverpool.vs.Everton.1080p.DAZN.LIV", true),

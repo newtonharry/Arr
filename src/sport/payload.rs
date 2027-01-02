@@ -852,6 +852,15 @@ fn own_teams_code(word: &str, w: &[&str], ev: &EventRow, known: &Known) -> bool 
         Nothing,
         Else,
     }
+    // (a channel or a format word beside a team is no part of its name: "Chelsea 50fps")
+    let clean_side = |side: &[String], left: bool| {
+        let mut v = clean_side(side, left);
+        while v.last().is_some_and(|x| release::not_a_name(x)) {
+            v.pop();
+        }
+        let from = v.iter().take_while(|x| release::not_a_name(x)).count();
+        v.split_off(from)
+    };
     // (the word is a league's, which `clean_side` takes off: it is looked for first)
     let side_of = |side: &[String], left: bool| {
         let (beside, rest) = if left {
@@ -862,8 +871,7 @@ fn own_teams_code(word: &str, w: &[&str], ev: &EventRow, known: &Known) -> bool 
         let clean = clean_side(side, left);
         if beside.is_some_and(|x| x == word) && clean_side(rest, left).is_empty() {
             Side::Word
-        } else if clean.iter().all(|x| release::not_a_name(x)) {
-            // (or a channel: "LIV vs Chelsea - Sky Sports")
+        } else if clean.is_empty() {
             Side::Nothing
         } else if clean.len() == 1 && code(other).as_ref() == clean.first()
             || names::resolve_side(&clean, &keys, false) == names::Resolved::Team(other.clone())
@@ -886,7 +894,7 @@ fn own_teams_code(word: &str, w: &[&str], ev: &EventRow, known: &Known) -> bool 
             names::Resolved::Team(id) => Some(id),
             _ => None,
         };
-        return pairs_of(&w[..i - 1], None).iter().any(|(l, r)| {
+        let of_the_two = pairs_of(&w[..i - 1], None).iter().any(|(l, r)| {
             let (l, r) = (team(l, true), team(r, false));
             l.is_some()
                 && r.is_some()
@@ -895,6 +903,9 @@ fn own_teams_code(word: &str, w: &[&str], ev: &EventRow, known: &Known) -> bool 
                     .iter()
                     .all(|t| t.as_ref() == Some(home) || t.as_ref() == Some(away))
         });
+        if of_the_two {
+            return true;
+        }
     }
     let pairs: Vec<_> = pairs_of(w, None)
         .iter()
