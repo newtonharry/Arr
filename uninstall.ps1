@@ -3,7 +3,8 @@
 #   irm https://raw.githubusercontent.com/newtonharry/Arr/main/uninstall.ps1 | iex
 #
 # It asks what to remove, and separately whether to delete each one's data (settings,
-# database). Your movie and TV files, and the download folder, are never deleted.
+# database). Your movie and TV files, and the download folder, are never deleted. In Arr's two
+# folders only what Arr put there goes; a folder that holds anything else stays, with it.
 # Without questions, from environment variables:
 #   ARR_REMOVE        arr, plex or all
 #   ARR_DELETE_DATA   1 to delete their data too, 0 to keep it
@@ -38,6 +39,43 @@ function Uninstall-Arr {
 		if ($DryRun) { Say "  would $what" } else { & $action; Say "  $what" }
 	}
 
+	# Why Arr's own subfolder $dir can't be deleted whole, or '' (as remove_dir in uninstall.sh): a
+	# folder the config names, a link to somewhere else, a video or another very large file in it.
+	function Held($dir) {
+		foreach ($n in $named) { if ("$n\".StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase)) { return "it holds $n, which Arr's config names" } }
+		# A link is not looked into: what it points to may be elsewhere, large or not there.
+		if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return 'it is a link' }
+		try {
+			$odd = Get-ChildItem -LiteralPath $dir -Recurse -Force | Where-Object {
+				($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (-not $_.PSIsContainer -and (
+					$_.Extension -match '^\.(mkv|mp4|m4v|avi|mov|wmv|ts|m2ts|mpg|mpeg|webm|iso)$' -or
+					($_.Length -gt 500MB -and $_.Name -notmatch '\.(sqlite|db)')))
+			} | Select-Object -First 1
+		} catch { return "it can't be looked through ($($_.Exception.Message))" }
+		if ($odd) { return "$($odd.FullName) is a link, a video or a very large file" }
+		return ''
+	}
+	# Deletes what Arr put in $dir, the names in $own (* allowed), then $dir itself if that was all.
+	# Returns $true when $dir is gone (or, with ARR_DRY_RUN=1, would be).
+	function Remove-Own($dir, $own) {
+		$left = @()
+		# config.toml last: if this stops halfway, running it again still knows the folder as Arr's.
+		foreach ($i in @(Get-ChildItem -LiteralPath $dir -Force) | Sort-Object { $_.Name -eq 'config.toml' }) {
+			$name = $i.Name
+			if (-not @($own | Where-Object { $name -like $_ })) { $left += $name; continue }
+			$why = if ($i.PSIsContainer) { Held $i.FullName } else { '' }
+			if ($why) { Say "  not deleting $($i.FullName): $why; delete it yourself if you're sure"; $left += $name; continue }
+			Do-It "delete $($i.FullName)" { Remove-Item -LiteralPath $i.FullName -Recurse -Force }
+		}
+		if ($left) {
+			$more = if ($left.Count -gt 5) { " and $($left.Count - 5) more" } else { '' }
+			Say "  kept ${dir}: it still holds $(@($left | Select-Object -First 5) -join ', ')$more"
+			return $false
+		}
+		Do-It "delete $dir" { Remove-Item -LiteralPath $dir -Force }
+		return $true
+	}
+
 	# ------------------------------------------------------------ what's here
 
 	$arrTask = Get-ScheduledTask -TaskName 'Arr' -ErrorAction SilentlyContinue
@@ -51,6 +89,16 @@ function Uninstall-Arr {
 		$m = Select-String -Path $config -Pattern '^download_dir = "(.*)"$' | Select-Object -First 1
 		if ($m) { $downloads = $m.Matches[0].Groups[1].Value -replace '\\\\', '\' }
 	}
+	# The folders the config names (libraries, downloads), for Held.
+	$named = @(if (Test-Path $config) {
+		[regex]::Matches([IO.File]::ReadAllText($config), '"((?:[^"\\\r\n]|\\.)*)"|''([^''\r\n]*)''') |
+			ForEach-Object { ($_.Groups[1].Value -replace '\\\\', '\') + $_.Groups[2].Value } |
+			ForEach-Object { ($_ -replace '/', '\').TrimEnd('\') } |
+			Where-Object { $_ -match '^([A-Za-z]:\\|\\\\)' -and (Test-Path -LiteralPath $_ -PathType Container) }
+	})
+	# Is $StateDir really Arr's? (ARR_STATE_DIR may name any folder.)
+	$stateIsArrs = ($StateDir -eq (Join-Path $env:LOCALAPPDATA 'Arr')) -or (Test-Path (Join-Path $StateDir 'state.sqlite')) -or
+		((Test-Path $config) -and [bool](Select-String -Path $config -Pattern '^\s*api_token_file\s*=' -Quiet))
 	# Plex's installer registers itself for "Apps & features"; its uninstaller asks for admin itself.
 	$plex = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
 		'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -84,7 +132,7 @@ function Uninstall-Arr {
 	if (-not $doArr -and -not $doPlex) { Say 'Nothing to remove.'; return }
 
 	$arrData = $false; $plexWipe = $false
-	if ($doArr -and (Test-Path $StateDir)) {
+	if ($doArr -and $stateIsArrs -and (Test-Path $StateDir)) {
 		$arrData = if ($DeleteData) { $DeleteData -eq '1' } else { Confirm "Also delete Arr's settings, secrets and database in ${StateDir}?" }
 	}
 	if ($doPlex) {
@@ -119,13 +167,24 @@ function Uninstall-Arr {
 		foreach ($p in $running) {
 			Do-It "stop $($p.Name) (process $($p.ProcessId))" { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
 		}
+		$binGone = $true
 		if (Test-Path $BinDir) {
-			Do-It "delete $BinDir" { Start-Sleep -Milliseconds 500; Remove-Item -Recurse -Force $BinDir }
+			if (-not $DryRun) { Start-Sleep -Milliseconds 500 }
+			$hex = '[0-9a-f]' * 8 # what Arr's own names end in, not a copy you named yourself
+			$own = @('arr-update.ps1', 'arr-update.lock', 'arr-update.failed')
+			foreach ($e in 'arr.exe', 'arr-background.exe', 'ngrok.exe') {
+				$own += @($e, "$e.new", "$e.previous", "$e.old-$hex", "$e.previous.old-$hex", "$e.failed-$hex")
+			}
+			# Arr installs ngrok next to itself; in a folder shared with other programs it may be yours.
+			$others = @(Get-ChildItem -LiteralPath $BinDir -Force | Where-Object { $name = $_.Name; -not @($own | Where-Object { $name -like $_ }) })
+			if ($others) { $own = @($own | Where-Object { $_ -ne 'ngrok.exe' }) }
+			$binGone = Remove-Own $BinDir $own
 		}
 		$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
 		$path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
 		$kept = ($path -split ';') | Where-Object { $_ -and $_ -ne $BinDir }
-		if (($path -split ';') -contains $BinDir) {
+		# A folder that stays, with other programs in it, stays on your PATH too.
+		if ($binGone -and ($path -split ';') -contains $BinDir) {
 			Do-It "take $BinDir off your PATH" {
 				$key.SetValue('Path', ($kept -join ';'), 'ExpandString')
 				[Environment]::SetEnvironmentVariable('ARR_INSTALLER_REFRESH', $null, 'User')
@@ -133,7 +192,18 @@ function Uninstall-Arr {
 		}
 		$key.Close()
 		if ($arrData) {
-			Do-It "delete $StateDir (Arr's settings and database)" { Remove-Item -Recurse -Force $StateDir }
+			$own = @('config.toml', 'config.toml.new', 'config.toml.failed', 'config.toml.before-indexers',
+				'secrets', 'imports', 'art', 'embedded', 'rerun-backup',
+				'active-import.json', 'default-indexers', 'ngrok.yml', 'setup-choices', 'setup-unfinished', 'setup.lock',
+				'arr.log', 'arr.log.old', 'tunnel.log', 'update.log', 'update-status.json', 'update-status.json.new',
+				'update-requested', 'update-by-hand')
+			# The databases with SQLite's own files next to them, not a copy you made (state.sqlite.backup).
+			foreach ($d in 'state.sqlite', 'web.sqlite', 'oauth.sqlite') { $own += @($d, "$d-wal", "$d-shm", "$d-journal") }
+			# What an interrupted write leaves: .NAME.tmp- and 12 hex digits (src/fsutil.rs).
+			$own += '.*.tmp-' + '[0-9a-f]' * 12
+			$null = Remove-Own $StateDir $own
+		} elseif (-not $stateIsArrs -and (Test-Path $StateDir)) {
+			Say "  kept ${StateDir}: it doesn't look like Arr's folder"
 		} elseif (Test-Path $StateDir) {
 			Say "  kept $StateDir (delete it yourself, or run this again with `$env:ARR_DELETE_DATA = '1')"
 		}

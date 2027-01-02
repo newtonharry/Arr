@@ -1021,3 +1021,40 @@ async fn the_indexer_shown_is_the_configured_name_never_the_releases_own_text() 
         "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
     );
 }
+
+#[tokio::test]
+async fn a_copy_arr_could_not_get_or_could_not_seed_enough_is_counted_not_listed() {
+    let (e, start) = ufc_setup().await;
+    let t = start + time::Duration::hours(30);
+    let copy = |part: &str| {
+        rel(
+            &format!("UFC.334.Gane.vs.Hokit.{part}.1080p.WEB-DL.H264-DARKSPORT"),
+            t,
+            40,
+        )
+    };
+    // (the harness' indexer has a seed goal of ratio 2)
+    let mut met = copy("Main.Card");
+    met["minimumRatio"] = json!(1.0);
+    let mut unmet = copy("Prelims");
+    unmet["minimumRatio"] = json!(5.0);
+    let mut linkless = copy("Early.Prelims");
+    linkless["downloadUrl"] = Value::Null;
+    linkless["magnetUrl"] = Value::Null;
+    stock(&e, "UFC 334", vec![met, unmet, linkless]);
+    let (s, v, body) = copies(&e, "event:ufc:600061400", "").await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(parts(&v), ["main"], "{body}");
+    let skipped = v["skipped"].as_array().unwrap();
+    for reason in [
+        "whose tracker asks for more seeding than Arr is set to do",
+        "with no download link",
+    ] {
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s["reason"] == reason && s["count"] == 1),
+            "{reason}: {skipped:?}"
+        );
+    }
+}

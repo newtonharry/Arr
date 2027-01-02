@@ -19,7 +19,9 @@
 #     are mode 644, and the page's automatic updates answer is used and then removed;
 #   - --no-service says how to start Arr right after the page; a busy port stops before the
 #     page, naming --port (on 127.0.0.1 and on the page's IPv6 address); a page that fails
-#     doesn't claim that nothing was saved.
+#     doesn't claim that nothing was saved;
+#   - a Plex address with the token in it is refused without showing it (given as --plex-url=...
+#     too), and the token isn't sent on when Plex's address redirects, whatever .curlrc says.
 #
 # No case can reach a real Plex: curl refuses Plex's port 32400. --yes and --terminal try it
 # (refused); every other case that gets to the terminal setup gives a closed Plex address.
@@ -37,7 +39,7 @@ relport=$(freeport)
 w=$(mktemp -d)
 export FAKE_DIR="$w/fake" FAKE_PORT="$port"
 stop_health() { [ ! -f "$FAKE_DIR/health.pid" ] || { kill "$(cat "$FAKE_DIR/health.pid")" 2>/dev/null || true; rm -f "$FAKE_DIR/health.pid"; }; }
-trap 'stop_health; [ -z "${busy:-}" ] || kill "$busy" 2>/dev/null || true; [ -z "${relpid:-}" ] || kill "$relpid" 2>/dev/null || true; rm -rf "$w"' EXIT
+trap 'stop_health; [ -z "${busy:-}" ] || kill "$busy" 2>/dev/null || true; [ -z "${redir:-}" ] || kill "$redir" 2>/dev/null || true; [ -z "${relpid:-}" ] || kill "$relpid" 2>/dev/null || true; rm -rf "$w"' EXIT
 mkdir -p "$FAKE_DIR/bin" "$FAKE_DIR/www/api/v1" "$w/dist/arr-$target"
 echo '{"status":"ok"}' >"$FAKE_DIR/www/api/v1/health"
 unset SSH_CONNECTION SSH_CLIENT SSH_TTY XDG_DATA_HOME XDG_CONFIG_HOME ARR_PORT ARR_YES
@@ -242,6 +244,36 @@ at_terminal --movies "$w/nowhere" --plex-url "$noplex" --port "$port" || true
 ! asked || { cat "$out"; fail "setup options asked"; }
 ! wizard_ran || fail "setup options ran the setup page"
 grep -qF 'Setting Arr up here in the terminal, because setup options were given (--plex-url, --movies).' "$out" || { cat "$out"; fail "no reason given for the terminal setup"; }
+
+echo "== a Plex address with the token in it: refused before anything else, and not shown"
+fresh
+if unattended --yes --plex-url "$noplex/web/index.html?X-Plex-Token=ci-plex-token" --port "$port"; then cat "$out"; fail "an address with a query was accepted"; fi
+grep -q "give only Plex's address" "$out" || { cat "$out"; fail "the address wasn't explained"; }
+! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token in the address was shown"; }
+[ ! -e "$HOME/.local/bin/arr" ] || fail "it installed Arr before refusing the address"
+if unattended --yes "--plex-url=$noplex/?X-Plex-Token=ci-plex-token"; then cat "$out"; fail "--plex-url=... was accepted"; fi
+grep -qF 'Unknown option: --plex-url (see --help)' "$out" || { cat "$out"; fail "the unknown option wasn't named"; }
+! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token in an unknown option was shown"; }
+for token in ci-plex-token -ci-plex-token; do
+	if unattended --yes --plex-url --plex-token "$token"; then cat "$out"; fail "--plex-url without an address was accepted"; fi
+	! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token after an option without its value was shown ($token)"; }
+done
+
+echo "== a Plex address that redirects: the token isn't sent on, also with \"location\" in .curlrc"
+rport=$(freeport)
+python3 "$repo/tests/installer/redirplex.py" "$rport" "$(freeport)" "$w/redir.log" &
+redir=$!
+i=0
+until curl -fsS -o /dev/null "http://127.0.0.1:$rport/identity" 2>/dev/null; do i=$((i + 1)); [ "$i" -lt 30 ] || fail "the redirecting stand-in didn't start"; sleep 0.2; done
+for curlrc in "" location location-trusted verbose; do
+	fresh
+	echo "$curlrc" >"$HOME/.curlrc"
+	if unattended --yes --plex-url "http://127.0.0.1:$rport" --plex-token ci-plex-token --port "$port"; then cat "$out"; fail "a redirecting Plex address was accepted (.curlrc: $curlrc)"; fi
+	[ ! -e "$w/redir.log" ] || { cat "$w/redir.log"; fail "the request with the token followed the redirect (.curlrc: $curlrc)"; }
+	! grep -q 'ci-plex-token' "$out" || { cat "$out"; fail "the token was shown (.curlrc: $curlrc)"; }
+	grep -q 'sent the request on to another address' "$out" || { cat "$out"; fail "the redirect wasn't explained (.curlrc: $curlrc)"; }
+done
+kill "$redir"; redir=""
 
 echo "== --browser --no-service: not asked, and says how to start Arr right after the page"
 fresh

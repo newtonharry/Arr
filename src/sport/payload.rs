@@ -18,37 +18,43 @@
 //!   recognised). A season span (`2026-27`, `2026-2027`) is never a date. Where day and month
 //!   are ambiguous
 //!   the name contradicts only if NO reading falls within a day of the event (outside the
-//!   tournament, for golf). Not dates: a token labelled as a checksum or id (`CRC32.20240101`,
+//!   tournament, for golf). A number beside a date (`Ligue.1.2026.05.09`, `Round.5.2026.05.09`,
+//!   `AAC.5.1.2026.05.09`, `09.05.2026.20.45`) is not part of it: see `without_misreadings`.
+//!   Not dates: a token labelled as a checksum or id (`CRC32.20240101`,
 //!   `[ABCD1234]`, a hex run), anything inside a resolution, codec or audio token, a lone year.
 //! - **Card numbers and serials** (fight cards): every `<league or series word> <number>` in the
 //!   name, not only the first (`UFC.334.UFC.333` contradicts), found in each path component alone
 //!   and across a boundary only where a component ends with a league or series word and the next
 //!   is a number and nothing else (`UFC/333/video.mkv`). A stored name without a number cannot be
 //!   compared, so one number is tolerated there; two different ones are not.
-//! - **Pairs.** `vs`, `v`, `versus`, `x` and a spaced hyphen between two name runs, judged side by
+//! - **Pairs.** `vs`, `v`, `versus`, `x` and a spaced hyphen between two name runs (a run ends at
+//!   the next separator), judged side by
 //!   side, each side first cleaned of league, series, date, part, round and technical words at
 //!   either end. A club that resolves to another team of the league contradicts, even if the
 //!   other side is right; a fighter does when the last word of the side is the surname (the last
 //!   word of a stored participant's name) of a fighter in another stored event of the league
-//!   within a year and not of this event (`Gane.vs.Lopes`, `Oliveira.x.Lopes`). A side that
-//!   resolves to nobody, given names and initials included, is tolerated. Absence of shared
+//!   within a year and not of this event (`Gane.vs.Lopes`, `Oliveira.x.Lopes`), or that of one
+//!   of this event behind another given name or initial (`Michel.Pereira` for Alex Pereira). A
+//!   side that resolves to nobody, given names and initials alone included, is tolerated. Absence of shared
 //!   words is never a contradiction by itself.
 //! - **Parts** (fight cards only; golf has rounds): English part words and common variants
 //!   (prelims, prelim, preliminary card, preliminaries, early prelims, early preliminary card,
 //!   main card, main event as a single bout, full event, full card, complete) and the Spanish and
 //!   Portuguese forms (preliminares, cartelera preliminar, cartelera principal, estelar, card
 //!   principal, card preliminar). Any part other than the one picked contradicts, whole event
-//!   included in both directions, and two different parts in one name contradict. For golf a round
-//!   number must be the round picked. For team sports `Round 12`, `Matchweek 9` and the like are
+//!   included in both directions, and two different parts in one name contradict. "Full HD" is a
+//!   picture size. For golf a round number, or a day from 1 to 4, must be the round picked, and a
+//!   date beside it must be the day of that round, give or take one.
+//!   For team sports `Round 12`, `Matchweek 9` and the like are
 //!   a competition round, compared with the stored round when there is one and tolerated
 //!   otherwise, never a part.
 //! - **Non-event markers**: the single shoulder words and the multi-word sequences the release
 //!   parser has (`Press Conference`, `Weigh In`, `Post Fight`, ...) over adjacent words across
 //!   any separator, non-event words, and season-and-episode patterns (`S01E02`, `S01.E02`,
 //!   `S01 E02`, `1x02`, `Episode 2`, `Ep 2`).
-//! - **Other competitions** (catalogue aliases that are not part of the event's own name), other
-//!   sports' labels (soccer, basketball, golf, mma), and, for golf, a known major that is not the
-//!   event's own.
+//! - **Other competitions** (catalogue aliases that are not part of the event's own name, nor the
+//!   code of one of its teams in a pair with the other: see `own_teams_code`), other sports' labels
+//!   (soccer, basketball, golf, mma), and, for golf, a known major that is not the event's own.
 //!
 //! Component boundaries are hard: a date, a season or a pair never runs from one path component
 //! into the next. Every folder of every entry is judged (a folder holding only text files too);
@@ -313,51 +319,210 @@ fn without_seasons(w: &[&str]) -> Vec<String> {
     out
 }
 
-/// Every date the words write, each as the list of its valid readings (ambiguous ones have more
-/// than one). Three numbers where one has four digits (the year, first, in the middle or last)
-/// and the other two are a day and a month in either order; the same with a two-digit year (and
-/// `YY MM DD`); eight digits in one word with the year first, in the middle or last (`YYYYMMDD`,
-/// `DDYYYYMM`, `DDMMYYYY` and the swapped day/month forms); and a month's name with a day and a
-/// four-digit year in either order. Season spans are removed first.
-fn dates_in(w: &[&str]) -> Vec<Vec<Date>> {
-    let owned = without_seasons(w);
-    let w: Vec<&str> = owned.iter().map(String::as_str).collect();
+/// Which words are numbers that are never part of a date where the date can be told from them: the
+/// one a competition's name ends with ("Ligue 1", "Top 14") and audio channels ("AAC 5.1",
+/// "DDP5.1", and a bare "5.1" right before a date with its year first).
+fn not_dates(w: &[&str]) -> Vec<bool> {
+    const CODECS: &[&str] = &[
+        "aac", "dd", "ddp", "dts", "ac3", "eac3", "truehd", "flac", "opus", "ma", "atmos", "pcm",
+        "lpcm",
+    ];
+    let mut out = vec![false; w.len()];
+    for alias in catalog::LEAGUES.iter().flat_map(|l| l.aliases) {
+        let a = crate::title::tokens(alias);
+        if a.len() < 2 || !a.last().is_some_and(|x| is_num(x, 1, 2)) {
+            continue;
+        }
+        for i in a.len()..=w.len() {
+            if w[i - a.len()..i].iter().zip(&a).all(|(x, y)| x == y) {
+                out[i - 1] = true;
+            }
+        }
+    }
+    for i in 1..w.len() {
+        let channels = |front: &str| matches!((front, w[i]), ("2", "0") | ("5" | "7", "1"));
+        let joined = CODECS
+            .iter()
+            .any(|c| w[i - 1].strip_prefix(c).is_some_and(channels));
+        let apart = channels(w[i - 1])
+            && (i >= 2 && CODECS.contains(&w[i - 2])
+                || w.get(i + 1..i + 4)
+                    .and_then(numeric_date)
+                    .is_some_and(|(form, _)| form == Form::YearFirst));
+        out[i] |= joined || apart;
+        out[i - 1] |= apart;
+    }
+    out
+}
+
+/// How a date is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    YearFirst,
+    YearMiddle,
+    YearLast,
+    /// With a month's name.
+    Named,
+    ShortYear,
+    /// Eight digits in one word.
+    Compact,
+}
+
+/// One date of a name: where it starts, how it is written, and its valid readings.
+#[derive(Debug, Clone)]
+struct Written {
+    at: usize,
+    form: Form,
+    days: Vec<Date>,
+}
+
+impl Written {
+    /// The words it is written with.
+    fn words(&self) -> std::ops::Range<usize> {
+        let n = if self.form == Form::Compact { 1 } else { 3 };
+        self.at..self.at + n
+    }
+}
+
+/// Whether two words are the time of a day ("20 45").
+fn is_time(w: &[&str]) -> bool {
+    matches!(w, [h, m, ..] if is_num(h, 1, 2) && is_num(m, 2, 2)
+        && h.parse::<u32>().is_ok_and(|h| h < 24) && m.parse::<u32>().is_ok_and(|m| m < 60))
+}
+
+/// Three numbers in a row can be read from more than one place ("Round 5 2026 05 09",
+/// "2026 05 26 12 30"). A reading is left out only where another one that shares words with it is
+/// the date beyond doubt; everywhere else both stay, and both have to fit the event. A date with
+/// its year first stays whatever stands before it: only the time after a date with a month's
+/// name ("9 May 2026 12 30") is read as one and left out.
+fn without_misreadings(w: &[&str], dates: &[Written]) -> Vec<Written> {
+    // A number after one of these may be its own ("Round 5", "PFL 7") and not the day.
+    const NUMBERED: &[&str] = &[
+        "round",
+        "rd",
+        "matchweek",
+        "gameweek",
+        "gw",
+        "mw",
+        "matchday",
+        "md",
+        "week",
+        "wk",
+        "day",
+        "game",
+        "match",
+        "leg",
+        "night",
+        "ufc",
+        "pfl",
+    ];
+    let never = not_dates(w);
+    let other = |d: &Written| d.words().any(|i| never[i]);
+    let numbered = |d: &Written| other(d) || d.at > 0 && NUMBERED.contains(&w[d.at - 1]);
+    let same_year = |a: &Written, b: &Written| {
+        a.days
+            .iter()
+            .any(|x| b.days.iter().any(|y| x.year() == y.year()))
+    };
+    // Whether `c` is no date, because `d` is one.
+    let gives_way = |c: &Written, d: &Written| {
+        let whole = match d.form {
+            Form::YearFirst => !other(d),
+            Form::YearLast => !numbered(d),
+            Form::Named => !other(d),
+            Form::YearMiddle | Form::ShortYear | Form::Compact => false,
+        };
+        let time_after = c.at == d.at + 2 && is_time(&w[c.at + 1..]);
+        match c.form {
+            Form::YearFirst => whole && d.form == Form::Named && time_after,
+            Form::YearLast => d.form == Form::YearFirst && whole && other(c),
+            Form::YearMiddle => whole,
+            // (the number of "Game 3 05 26 2026" and the day of its year are not a date in 2026)
+            Form::ShortYear if whole => {
+                !same_year(c, d)
+                    || other(c)
+                    || d.form == Form::YearFirst && time_after
+                    || d.form == Form::YearLast && d.at == c.at + 1 && numbered(c)
+            }
+            Form::ShortYear | Form::Named | Form::Compact => false,
+        }
+    };
+    let without = |dates: &[Written], gives_way: &dyn Fn(&Written, &Written) -> bool| {
+        dates
+            .iter()
+            .filter(|c| {
+                !dates
+                    .iter()
+                    .any(|d| c.at != d.at && c.at.abs_diff(d.at) < 3 && gives_way(c, d))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    // Between two with a short year, the one that takes in another number gives way; but only to
+    // one that is still a date ("Week 28 05 26 05 2026" can be the 28th).
+    without(&without(dates, &gives_way), &|c, d| {
+        c.form == Form::ShortYear && d.form == Form::ShortYear && numbered(c) && !numbered(d)
+    })
+}
+
+/// The readings of a day and a month, either way round, in a year.
+fn with_year(y: u32, p: u32, q: u32) -> Vec<Date> {
+    [(p, q), (q, p)]
+        .into_iter()
+        .filter_map(|(m, d)| date_of(y as i32, m, d))
+        .collect()
+}
+
+/// Three numbers that are a date, if they are.
+fn numeric_date(w: &[&str]) -> Option<(Form, Vec<Date>)> {
+    let &[x, b, c] = w else { return None };
+    if ![x, b, c].iter().all(|s| is_num(s, 1, 4)) {
+        return None;
+    }
     let n = |s: &str| s.parse::<u32>().unwrap_or(0);
-    let mut out: Vec<Vec<Date>> = vec![];
-    for i in 0..w.len() {
-        let x = w[i];
+    let (form, days) = match (x.len(), b.len(), c.len()) {
+        (4, 1..=2, 1..=2) => (Form::YearFirst, with_year(n(x), n(b), n(c))),
+        (1..=2, 4, 1..=2) => (Form::YearMiddle, with_year(n(b), n(x), n(c))),
+        (1..=2, 1..=2, 4) => (Form::YearLast, with_year(n(c), n(x), n(b))),
+        (first @ 1..=2, 1..=2, 2) => {
+            let mut days = with_year(2000 + n(c), n(x), n(b));
+            // YY MM DD (the first two digits are the year)
+            if first == 2 {
+                days.extend(with_year(2000 + n(x), n(b), n(c)));
+            }
+            (Form::ShortYear, days)
+        }
+        _ => return None,
+    };
+    (!days.is_empty()).then_some((form, days))
+}
+
+/// Every date the words (season spans taken out: `without_seasons`) write, each with the list of
+/// its valid readings (ambiguous ones have more than one). Three numbers where one has four
+/// digits (the year, first, in the middle or last) and the other two are a day and a month in
+/// either order; the same with a two-digit year (and `YY MM DD`); eight digits in one word with
+/// the year first, in the middle or last (`YYYYMMDD`, `DDYYYYMM`, `DDMMYYYY` and the swapped
+/// day/month forms); and a month's name with a day and a four-digit year in either order. A
+/// number that only stands beside a date is not read as part of it (`without_misreadings`).
+fn dates_in(w: &[&str]) -> Vec<Written> {
+    let n = |s: &str| s.parse::<u32>().unwrap_or(0);
+    let mut out: Vec<Written> = vec![];
+    for (i, x) in w.iter().enumerate() {
         let at = |k: usize| w.get(i + k).copied();
-        let mut readings: Vec<Date> = vec![];
-        // The year and the other two (a day and a month, either way).
-        let mut with_year = |y: u32, p: u32, q: u32| {
-            readings.extend(date_of(y as i32, p, q));
-            readings.extend(date_of(y as i32, q, p));
+        let mut add = |form: Form, days: Vec<Date>| {
+            if !days.is_empty() {
+                out.push(Written { at: i, form, days });
+            }
         };
         if is_num(x, 8, 8) {
             let seg = |a: usize, b: usize| n(&x[a..b]);
-            with_year(seg(0, 4), seg(4, 6), seg(6, 8)); // YYYYMMDD, YYYYDDMM
-            with_year(seg(2, 6), seg(0, 2), seg(6, 8)); // DDYYYYMM, MMYYYYDD
-            with_year(seg(4, 8), seg(0, 2), seg(2, 4)); // DDMMYYYY, MMDDYYYY
+            let mut days = with_year(seg(0, 4), seg(4, 6), seg(6, 8)); // YYYYMMDD, YYYYDDMM
+            days.extend(with_year(seg(2, 6), seg(0, 2), seg(6, 8))); // DDYYYYMM, MMYYYYDD
+            days.extend(with_year(seg(4, 8), seg(0, 2), seg(2, 4))); // DDMMYYYY, MMDDYYYY
+            add(Form::Compact, days);
         }
-        if let (true, Some(b), Some(c)) = (is_num(x, 1, 4), at(1), at(2))
-            && is_num(b, 1, 4)
-            && is_num(c, 1, 4)
-        {
-            let lens = (x.len(), b.len(), c.len());
-            match lens {
-                (4, 1..=2, 1..=2) => with_year(n(x), n(b), n(c)),
-                (1..=2, 4, 1..=2) => with_year(n(b), n(x), n(c)),
-                (1..=2, 1..=2, 4) => with_year(n(c), n(x), n(b)),
-                (1..=2, 1..=2, 2) => {
-                    let y = 2000 + n(c);
-                    with_year(y, n(x), n(b));
-                    // YY MM DD (the first two digits are the year)
-                    if lens.0 == 2 {
-                        with_year(2000 + n(x), n(b), n(c));
-                    }
-                }
-                _ => {}
-            }
+        if let Some((form, days)) = w.get(i..i + 3).and_then(numeric_date) {
+            add(form, days);
         }
         // Day, month's name, year; month's name, day, year.
         if let (true, Some(m), Some(y)) = (
@@ -365,20 +530,19 @@ fn dates_in(w: &[&str]) -> Vec<Vec<Date>> {
             at(1).and_then(month_num),
             at(2).filter(|y| is_num(y, 4, 4)),
         ) {
-            readings.extend(date_of(n(y) as i32, u32::from(m), n(x)));
+            let day = date_of(n(y) as i32, u32::from(m), n(x));
+            add(Form::Named, day.into_iter().collect());
         }
         if let (Some(m), Some(d), Some(y)) = (
             month_num(x),
             at(1).filter(|d| is_num(d, 1, 2)),
             at(2).filter(|y| is_num(y, 4, 4)),
         ) {
-            readings.extend(date_of(n(y) as i32, u32::from(m), n(d)));
-        }
-        if !readings.is_empty() {
-            out.push(readings);
+            let day = date_of(n(y) as i32, u32::from(m), n(d));
+            add(Form::Named, day.into_iter().collect());
         }
     }
-    out
+    without_misreadings(w, &out)
 }
 
 /// Every `<league or series word> <number>` in the words.
@@ -433,6 +597,11 @@ fn card_parts(w: &[&str]) -> Vec<Say> {
             "comain" | "bout" | "bouts" => (1, Say::Bout),
             "full" if at(1) == "fight" => (2, Say::Bout),
             "fight" if is_num(at(1), 1, 2) => (2, Say::Bout),
+            // (a picture size, not a part)
+            "full" if at(1) == "hd" => {
+                i += 2;
+                continue;
+            }
             "full" if matches!(at(1), "event" | "card") => (2, Say::Part(Part::Whole)),
             "full" | "complete" => (1, Say::Part(Part::Whole)),
             "whole" if at(1) == "event" => (2, Say::Part(Part::Whole)),
@@ -527,6 +696,11 @@ fn noise(x: &str) -> bool {
 /// words, round words and technical words. A round word takes its letter with it ("Group H", in
 /// front of the name or behind it). At most three words are kept, those nearest the separator.
 fn clean_side(side: &[String], left_side: bool) -> Vec<String> {
+    clean_side_of(side, left_side, &noise)
+}
+
+/// `clean_side`, with what counts as no name.
+fn clean_side_of(side: &[String], left_side: bool, noise: &dyn Fn(&str) -> bool) -> Vec<String> {
     let round = |x: &str| {
         matches!(
             x,
@@ -579,33 +753,211 @@ fn clean_side(side: &[String], left_side: bool) -> Vec<String> {
 }
 
 /// The two sides of every pair separator in the words: up to five words each way, stopping at a
-/// technical word or a number (cleaned by `clean_side`).
-fn pairs_of(w: &[&str]) -> Vec<(Vec<String>, Vec<String>)> {
-    let stop = |x: &str| TECH.contains(&x) || x.bytes().all(|b| b.is_ascii_digit());
-    let mut out = vec![];
-    for (i, x) in w.iter().enumerate() {
-        if !matches!(*x, "vs" | "versus" | "v" | "x") {
-            continue;
-        }
-        let mut left: Vec<String> = w[..i]
-            .iter()
+/// technical word, a number or the next separator (cleaned by `clean_side`). A `v` or an `x`
+/// right after another separator is an initial ("Jones vs V. Pereira"); so is one behind a word
+/// that stands before a fighter's name (`before_names`; `None` for a game), on a card that has
+/// another separator between two names ("Perth V. Pereira vs Jones"). An `x` between two numbers
+/// is a picture size.
+fn pairs_of(
+    w: &[&str],
+    before_names: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<(Vec<String>, Vec<String>)> {
+    let number = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
+    let written = |i: usize| {
+        matches!(w[i], "vs" | "versus" | "v" | "x")
+            && !(i > 0 && number(w[i - 1]) && w.get(i + 1).is_some_and(|x| number(x)))
+    };
+    // (a rematch numeral after a fighter's name does not end it: "Pereira 2 vs Jones")
+    let name_end = |i: usize| match before_names {
+        Some(before) if i > 1 && is_num(w[i - 1], 1, 1) && !before(w[i - 2]) => i - 1,
+        _ => i,
+    };
+    let between_names = |i: usize| {
+        let stop =
+            |j: &usize| TECH.contains(&w[*j]) || number(w[*j]) || written(*j) && w[*j].len() > 1;
+        let words = |j: usize| w[j].to_string();
+        let mut left: Vec<String> = (0..name_end(i))
             .rev()
-            .take_while(|y| !stop(y))
-            .take(5)
-            .map(|y| y.to_string())
+            .take_while(|j| !stop(j))
+            .map(words)
             .collect();
         left.reverse();
-        let right: Vec<String> = w[i + 1..]
-            .iter()
-            .take_while(|y| !stop(y))
+        let right: Vec<String> = (i + 1..w.len())
+            .take_while(|j| !stop(j))
+            .map(words)
+            .collect();
+        !clean_side(&left, true).is_empty() && !clean_side(&right, false).is_empty()
+    };
+    let separator = |i: usize| {
+        let initial = w[i].len() == 1
+            && (i > 0 && matches!(w[i - 1], "vs" | "versus")
+                || before_names.is_some_and(|before| {
+                    let front = name_end(i).checked_sub(1).map(|p| w[p]);
+                    front.is_none_or(|x| number(x) || before(x))
+                        && (0..w.len()).any(|j| j != i && written(j) && between_names(j))
+                }));
+        written(i) && !initial
+    };
+    let single = |i: Option<usize>| {
+        i.and_then(|i| w.get(i))
+            .is_some_and(|x| x.len() == 1 && x.as_bytes()[0].is_ascii_alphabetic())
+    };
+    let stop = |i: usize| {
+        let x = w[i];
+        TECH.contains(&x)
+            || x.bytes().all(|b| b.is_ascii_digit())
+            // (a `v` or an `x` beside another letter may be an initial: "P.S.V.")
+            || separator(i) && (x.len() > 1 || !single(i.checked_sub(1)) && !single(Some(i + 1)))
+    };
+    let mut out = vec![];
+    for i in 0..w.len() {
+        if !separator(i) {
+            continue;
+        }
+        let mut left: Vec<String> = (0..name_end(i))
+            .rev()
+            .take_while(|j| !stop(*j))
             .take(5)
-            .map(|y| y.to_string())
+            .map(|j| w[j].to_string())
+            .collect();
+        left.reverse();
+        let right: Vec<String> = (i + 1..w.len())
+            .take_while(|j| !stop(*j))
+            .take(5)
+            .map(|j| w[j].to_string())
             .collect();
         if !left.is_empty() && !right.is_empty() {
             out.push((left, right));
         }
     }
     out
+}
+
+/// Whether `word`, a competition's name ("LIV"), is the stored code of one of the event's own two
+/// teams here: it is there once, as the whole of one side of a pair whose other side is the other
+/// team, by its code or in full, and the name has no other pair. ("LIV.vs.CHE" is Liverpool and
+/// Chelsea. "LIV.Adelaide", "LIV.vs.EVE" and "LIV.vs.EVE - CHE.vs.ARS" are not that game,
+/// whatever they are.) Or it is the team's feed, behind the two: "Liverpool vs Chelsea DAZN LIV".
+fn own_teams_code(word: &str, w: &[&str], ev: &EventRow, known: &Known) -> bool {
+    let (Some(home), Some(away)) = (&ev.home_id, &ev.away_id) else {
+        return false;
+    };
+    let code = |id: &String| names::code_of(&known.teams, id);
+    let other = match (code(home), code(away)) {
+        (Some(c), _) if c == word => away,
+        (_, Some(c)) if c == word => home,
+        _ => return false,
+    };
+    let keys = names::team_keys(&known.teams, ev);
+    // What a side is: the word alone, the other team, nothing, or something else.
+    #[derive(PartialEq)]
+    enum Side {
+        Word,
+        Other,
+        Nothing,
+        Else,
+    }
+    // (a channel or a format word beside a team is no part of its name, "Chelsea 50fps", unless it
+    // is the other team's code: "NFO")
+    let other_code = code(other);
+    let no_name =
+        |x: &str| other_code.as_deref() != Some(x) && (noise(x) || release::not_a_name(x));
+    let clean_side = |side: &[String], left: bool| clean_side_of(side, left, &no_name);
+    // (the word is a league's, which `clean_side` takes off: it is looked for first)
+    let side_of = |side: &[String], left: bool| {
+        let (beside, rest) = if left {
+            (side.last(), &side[..side.len() - 1])
+        } else {
+            (side.first(), &side[1..])
+        };
+        let clean = clean_side(side, left);
+        if beside.is_some_and(|x| x == word) && clean_side(rest, left).is_empty() {
+            Side::Word
+        } else if clean.is_empty() && !side.iter().any(|x| x == word) {
+            Side::Nothing
+        } else if clean.len() == 1 && other_code.as_ref() == clean.first()
+            || names::resolve_side(&clean, &keys, false) == names::Resolved::Team(other.clone())
+        {
+            Side::Other
+        } else {
+            Side::Else
+        }
+    };
+    let mut at = (0..w.len()).filter(|i| w[*i] == word);
+    let (Some(i), None) = (at.next(), at.next()) else {
+        return false;
+    };
+    if i > 0 && w[i - 1] == "dazn" && w.get(i + 1) != Some(&"golf") {
+        let team = |side: &[String], left: bool| match names::resolve_side(
+            &clean_side(side, left),
+            &keys,
+            false,
+        ) {
+            names::Resolved::Team(id) => Some(id),
+            _ => None,
+        };
+        let of_the_two = pairs_of(&w[..i - 1], None).iter().any(|(l, r)| {
+            let (l, r) = (team(l, true), team(r, false));
+            l.is_some()
+                && r.is_some()
+                && l != r
+                && [&l, &r]
+                    .iter()
+                    .all(|t| t.as_ref() == Some(home) || t.as_ref() == Some(away))
+        });
+        if of_the_two {
+            return true;
+        }
+    }
+    let pairs: Vec<_> = pairs_of(w, None)
+        .iter()
+        .map(|(l, r)| (side_of(l, true), side_of(r, false)))
+        .filter(|(l, r)| *l != Side::Nothing && *r != Side::Nothing)
+        .collect();
+    matches!(
+        pairs.as_slice(),
+        [(Side::Word, Side::Other) | (Side::Other, Side::Word)]
+    )
+}
+
+/// Whether a side has the surname of one of the event's fighters behind a given name or an initial
+/// that is not theirs ("Michel Pereira" for the stored "Alex Pereira"), by the matcher's own
+/// rule (`names::same_fighter`). The surname alone fits, and so does anything before it where the
+/// stored name is only a surname. Words that stand before the names of a card (`before_names`: a
+/// place, a channel) are not a given name.
+fn same_surname_only(side: &[String], event: &str, before_names: &dyn Fn(&str) -> bool) -> bool {
+    let side = names::fold_initials(side.to_vec());
+    let fighters = event.rsplit_once(':').map_or(event, |(_, x)| x);
+    let fighters = names::tokens(fighters);
+    let fighters: Vec<&[String]> = fighters
+        .split(|w| matches!(w.as_str(), "vs" | "v" | "versus"))
+        .map(trimmed)
+        .collect();
+    let Some((end, same)) = (0..side.len()).rev().find_map(|i| {
+        let same: Vec<_> = fighters
+            .iter()
+            .filter(|f| f.last() == Some(&side[i]))
+            .collect();
+        (!same.is_empty()).then_some((i, same))
+    }) else {
+        return false;
+    };
+    let from = side[..end].iter().take_while(|w| before_names(w)).count();
+    let said = &side[from..=end];
+    // (a given name cut short or in full is the same one: "Alex" and "Alexander")
+    let short_form = |f: &[String]| {
+        let (Some(a), Some(b)) = (said.first(), f.first()) else {
+            return false;
+        };
+        said.len() > 1
+            && f.len() > 1
+            && said[1..] == f[1..]
+            && a.len().min(b.len()) >= 3
+            && (a.starts_with(b.as_str()) || b.starts_with(a.as_str()))
+    };
+    !same
+        .iter()
+        .any(|f| names::same_fighter(said, f) || short_form(f))
 }
 
 /// What one name inside a payload claims about this event, compared with the stored event and the
@@ -638,6 +990,12 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
         return says(Claim::Episode);
     }
 
+    let unspanned = without_seasons(&w);
+    let dated: Vec<&str> = unspanned.iter().map(String::as_str).collect();
+    let dates = dates_in(&dated);
+    let rfc = &time::format_description::well_known::Rfc3339;
+    let start = OffsetDateTime::parse(&ev.starts_at, rfc).ok();
+
     // Parts, by sport.
     match sport {
         Sport::Mma => {
@@ -662,12 +1020,21 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
             }
         }
         Sport::Golf => {
-            let (hints, _) = release::scan_parts(&w, true);
+            // (a number of a date is not a day or a round: "Opening Day 02.05.2026")
+            let mut undated = dated.clone();
+            for i in dates.iter().flat_map(Written::words) {
+                undated[i] = "";
+            }
+            let (hints, _) = release::scan_parts(&undated, true);
             let mut rounds: Vec<Part> = vec![];
             for h in hints {
-                if let release::PartHint::Round(n) = h
-                    && !rounds.contains(&Part::Round(n))
-                {
+                // (day N is round N, as the release matcher has it)
+                let n = match h {
+                    release::PartHint::Round(n) => n,
+                    release::PartHint::Day(n) if (1..=4).contains(&n) => n,
+                    _ => continue,
+                };
+                if !rounds.contains(&Part::Round(n)) {
                     rounds.push(Part::Round(n));
                 }
             }
@@ -681,6 +1048,19 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
                     said: (*p).into(),
                     expected: expected.into(),
                 });
+            }
+            // A day or a round and a date have to be of one day of the tournament.
+            let of_a_round = !rounds.is_empty()
+                || dated
+                    .windows(2)
+                    .zip(undated.windows(2))
+                    .any(|(a, b)| matches!(a[0], "day" | "round" | "rd") && a[1] != b[1]);
+            if let (true, Part::Round(n), Some(start)) = (of_a_round, expected, start) {
+                let want = start.date() + time::Duration::days(i64::from(n) - 1);
+                let near = |d: &Date| (*d - want).whole_days().abs() <= 1;
+                if dates.iter().any(|d| !d.days.iter().any(near)) {
+                    return says(Claim::AnotherDay);
+                }
             }
         }
         Sport::Soccer | Sport::Basketball | Sport::RugbyUnion | Sport::RugbyLeague => {
@@ -711,18 +1091,24 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
     }
 
     // Dates.
-    let rfc = &time::format_description::well_known::Rfc3339;
-    if let Ok(start) = OffsetDateTime::parse(&ev.starts_at, rfc) {
+    if let Some(start) = start {
         let first = start.date() - time::Duration::days(1);
         let last = ev
             .ends_at
             .as_deref()
             .and_then(|e| OffsetDateTime::parse(e, rfc).ok())
-            .map_or(start.date(), |e| e.date())
+            .map_or_else(
+                // (a tournament without a stored end still lasts its four days)
+                || match sport {
+                    Sport::Golf => start.date() + time::Duration::days(3),
+                    _ => start.date(),
+                },
+                |e| e.date(),
+            )
             + time::Duration::days(1);
-        if dates_in(&w)
+        if dates
             .iter()
-            .any(|readings| readings.iter().all(|d| *d < first || *d > last))
+            .any(|written| written.days.iter().all(|d| *d < first || *d > last))
         {
             return says(Claim::AnotherDay);
         }
@@ -743,7 +1129,9 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
             }) {
                 continue;
             }
-            if w.windows(seq.len()).any(|x| x == seq.as_slice()) {
+            if w.windows(seq.len()).any(|x| x == seq.as_slice())
+                && !(seq.len() == 1 && own_teams_code(&seq[0], &w, ev, known))
+            {
                 return says(Claim::AnotherCompetition);
             }
         }
@@ -776,7 +1164,22 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
 
     // Pairs, side by side. Each side is first cleaned of what is not a name at either end (league
     // words, series words, dates, part words, rounds and technical words), then judged alone.
-    let pairs = pairs_of(&w);
+    let this_words = participant_words(&ev.name);
+    // What stands before the names of a card: its place, a channel, a language, a format word.
+    let place = names::tokens(&format!(
+        "{} {}",
+        ev.name.rsplit_once(':').map_or("", |(x, _)| x),
+        ev.venue.as_deref().unwrap_or("")
+    ));
+    let before_names = |x: &str| noise(x) || release::not_a_name(x) || place.iter().any(|p| p == x);
+    let pairs = pairs_of(
+        &w,
+        if league.teams {
+            None
+        } else {
+            Some(&before_names)
+        },
+    );
     if !pairs.is_empty() {
         let keys = names::team_keys(&known.teams, ev);
         let mine: Vec<&str> = [&ev.home_id, &ev.away_id]
@@ -784,7 +1187,6 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
             .flatten()
             .map(String::as_str)
             .collect();
-        let this_words = participant_words(&ev.name);
         for (l, r) in &pairs {
             for side in [clean_side(l, true), clean_side(r, false)] {
                 if side.is_empty() {
@@ -806,6 +1208,8 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
                 {
                     // A fighter: only a surname identifies one. The last word of the side is
                     // another stored fighter's surname and none of this event's.
+                    return says(Claim::OtherFighters);
+                } else if same_surname_only(&side, &ev.name, &before_names) {
                     return says(Claim::OtherFighters);
                 }
             }

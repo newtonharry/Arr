@@ -1,0 +1,3 @@
+# Arr builds its web pages into the program byte for byte, so every checkout gets the same line endings,
+# also on Windows. Tests compare some files byte for byte too.
+* text=auto eol=lf

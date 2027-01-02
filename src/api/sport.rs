@@ -803,6 +803,15 @@ pub(super) async fn event_copies(
         ));
     };
     let mut found = found.for_part(want);
+    let native = st.search.as_ref().is_some_and(|b| b.native().is_some());
+    let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
+    found.candidates.retain(|c| {
+        let why = sport::find::not_gettable(&c.release, &loaded.settings, native);
+        if let Some(why) = why {
+            *skipped.entry(why).or_default() += 1;
+        }
+        why.is_none()
+    });
     // A copy that failed for this event before is not offered again; the others are saved so
     // that one of them can be picked ("Get this one") by its reference, for a week.
     let (ev_save, listed) = (ev.clone(), found.candidates.clone());
@@ -838,7 +847,6 @@ pub(super) async fn event_copies(
             .await
             .map_err(internal("sport links"))?;
     found.candidates = kept;
-    let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
     if failed_before > 0 {
         skipped.insert("failed before for this event", failed_before);
     }
@@ -923,6 +931,14 @@ pub(super) async fn event_get(
         .map_err(internal("sport pick"))?;
     let ev = ev
         .ok_or_else(|| ApiError::not_found("no such event; GET /api/v1/sport/events lists them"))?;
+    if let Some(a) = id_part
+        && !catalog::find(&ev.league).is_some_and(|l| parts_of(l).contains(&a))
+    {
+        return Err(ApiError::bad_request(
+            ErrorCode::InvalidRequest,
+            "this event has no such part",
+        ));
+    }
     let listed = listed.ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -930,8 +946,10 @@ pub(super) async fn event_get(
             "this copy is not listed for this event (or its listing is more than a week old); look for copies again",
         )
     })?;
+    // (a file that says it is the whole event is listed for each of its parts: `Found::for_part`)
     if let (Some(a), crate::ids::MediaId::Event(t)) = (id_part, listed.link.target)
         && a != t.part
+        && !(t.part == sport::Part::Whole && listed.part_established)
     {
         return Err(ApiError::bad_request(
             ErrorCode::InvalidRequest,

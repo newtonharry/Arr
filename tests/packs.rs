@@ -332,6 +332,34 @@ async fn a_download_that_finished_after_the_plan_is_not_downloaded_again() {
 }
 
 #[tokio::test]
+async fn a_replaced_download_that_finished_meanwhile_keeps_its_torrent() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (g4, h4) = single(&e, 4, "DONE").await;
+    e.tick().await;
+    make_idle(&e, &g4);
+    e.tick().await;
+    // It finished after the last poll, and has not seeded yet.
+    e.set_state(&h4, "uploading", 1.0);
+    publish_pack(&e);
+    let (s, _, text) = e
+        .json(
+            e.post("/api/v1/plans")
+                .json(&json!({ "media_id": SEASON, "execute": true, "replan": true })),
+        )
+        .await;
+    assert_eq!(s, 201, "{text}");
+    for _ in 0..2 {
+        let g = e.grab_row(&g4);
+        assert_eq!(
+            (g.state.as_str(), g.cleanup.as_str()),
+            ("cancelled", "seeding")
+        );
+        assert!(e.fake.lock().unwrap().torrents.contains_key(&h4));
+        e.tick().await;
+    }
+}
+
+#[tokio::test]
 async fn a_pack_is_not_planned_when_every_missing_episode_keeps_its_download() {
     let e = start_exec(ExecOptions::default()).await;
     // Three downloads are under way and moving; the fourth episode was picked by hand and

@@ -1115,6 +1115,15 @@ async fn a_forwarded_google_link_cannot_complete_someone_elses_sign_in() {
 }
 
 #[tokio::test]
+async fn consent_pages_nobody_answers_do_not_block_the_next_one() {
+    let env = Env::new(&[EMAIL]).await;
+    let query = env.authorize_query(&env.client_id(), REDIRECT);
+    for n in 0..1001 {
+        assert_eq!(env.authorize(&query).await.status(), 200, "start {n}");
+    }
+}
+
+#[tokio::test]
 async fn a_refresh_that_cannot_store_the_new_tokens_keeps_the_old_refresh_token() {
     let env = Env::new(&[EMAIL]).await;
     let (_, rt) = mcp_tokens(&env.tokens().await);

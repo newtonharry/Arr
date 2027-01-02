@@ -14,6 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
 use reqwest::Method;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
@@ -670,6 +671,8 @@ async fn the_app_has_its_sport_screens_and_promises_nothing_it_does_not_do() {
         "if (r && r.timedOut) loadFollowing();",
         "SF.rows = r.data.following || []; SF.state = 'ok';",
         "canHover()",
+        // A list that holds only the prelims says so.
+        "labelled = groups.length > 1 || groups[0] !== 'whole'",
     ] {
         assert!(js.contains(want), "app.js lacks {want}");
     }
@@ -1647,6 +1650,8 @@ const OWNER: &str = "owner@example.com";
 
 struct Google {
     claims: Value,
+    /// The PKCE verifier of the last code sent in.
+    verifier: Option<String>,
 }
 
 async fn start_google() -> (std::net::SocketAddr, Arc<Mutex<Google>>) {
@@ -1655,6 +1660,7 @@ async fn start_google() -> (std::net::SocketAddr, Arc<Mutex<Google>>) {
             "iss": "https://accounts.google.com", "aud": GOOGLE_ID, "sub": "1234567890",
             "email": OWNER, "email_verified": true,
         }),
+        verifier: None,
     }));
     let app =
         axum::Router::new()
@@ -1662,8 +1668,12 @@ async fn start_google() -> (std::net::SocketAddr, Arc<Mutex<Google>>) {
                 "/google/token",
                 post(
                     |State(g): State<Arc<Mutex<Google>>>,
-                     Form(_): Form<HashMap<String, String>>| async move {
-                        let mut claims = g.lock().unwrap().claims.clone();
+                     Form(f): Form<HashMap<String, String>>| async move {
+                        let mut claims = {
+                            let mut g = g.lock().unwrap();
+                            g.verifier = f.get("code_verifier").cloned();
+                            g.claims.clone()
+                        };
                         claims["exp"] = json!(OffsetDateTime::now_utc().unix_timestamp() + 3600);
                         let tok = format!(
                             "{}.{}.unsigned",
@@ -1683,6 +1693,7 @@ async fn start_google() -> (std::net::SocketAddr, Arc<Mutex<Google>>) {
 
 struct GoogleEnv {
     dir: tempfile::TempDir,
+    mock: Arc<Mutex<Google>>,
     google: SocketAddrHolder,
     port: u16,
     base: String,
@@ -1715,6 +1726,7 @@ impl GoogleEnv {
         }
         let mut env = GoogleEnv {
             dir,
+            mock: state.clone(),
             google,
             port,
             base: format!("http://127.0.0.1:{port}"),
@@ -1781,7 +1793,8 @@ impl GoogleEnv {
         assert_eq!(q["redirect_uri"], self.url("/auth/callback"));
         assert_eq!(q["code_challenge_method"], "S256");
         assert!(q["state"].len() >= 32 && q["code_challenge"].len() >= 32);
-        self.http
+        let r = self
+            .http
             .get(self.url(&format!(
                 "/auth/callback?code=google-code&state={}",
                 q["state"]
@@ -1789,7 +1802,12 @@ impl GoogleEnv {
             .header("cookie", browser)
             .send()
             .await
-            .unwrap()
+            .unwrap();
+        // Google refuses a code whose verifier is not the one the sign-in began with.
+        let verifier = self.mock.lock().unwrap().verifier.take().unwrap();
+        let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
+        assert_eq!(challenge, q["code_challenge"]);
+        r
     }
 
     async fn me(&self, cookie: &str) -> (u16, Value) {
@@ -1905,6 +1923,64 @@ async fn the_google_callback_only_completes_in_the_browser_that_started_it() {
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
+}
+
+#[tokio::test]
+async fn sign_ins_nobody_finishes_do_not_block_the_next_one() {
+    let (env, _google) = GoogleEnv::new(&[OWNER]).await;
+    for _ in 0..1001 {
+        let r = env.http.get(env.url("/app/signin")).send().await.unwrap();
+        assert_eq!(r.status(), 302);
+    }
+    assert_eq!(env.sign_in().await.status(), 303);
+}
+
+#[tokio::test]
+async fn a_web_sign_in_works_once_and_only_with_its_own_state() {
+    let (env, _google) = GoogleEnv::new(&[OWNER]).await;
+    let start = || async {
+        let r = env.http.get(env.url("/app/signin")).send().await.unwrap();
+        let cookie = r.headers()["set-cookie"].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_string();
+        let google = reqwest::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
+        let (_, state) = google.query_pairs().find(|(k, _)| k == "state").unwrap();
+        (cookie, state.into_owned())
+    };
+    let finish = |cookie: Option<String>, state: String| {
+        let mut url = reqwest::Url::parse(&env.url("/auth/callback")).unwrap();
+        url.query_pairs_mut()
+            .extend_pairs([("code", "google-code"), ("state", state.as_str())]);
+        let mut rb = env.http.get(url);
+        if let Some(c) = cookie {
+            rb = rb.header("cookie", c);
+        }
+        async move { rb.send().await.unwrap().status().as_u16() }
+    };
+    let (cookie, state) = start().await;
+    let (other_cookie, other_state) = start().await;
+    assert_ne!(state, other_state);
+    // No cookie, another sign-in's cookie, and a state that was changed or made up.
+    assert_eq!(finish(None, state.clone()).await, 400);
+    assert_eq!(finish(Some(other_cookie), state.clone()).await, 400);
+    let later = state.replacen(|c: char| c.is_ascii_digit(), "9", 1);
+    for forged in [
+        format!("{state}A"),
+        later,
+        "web.".into(),
+        "web.9999999999.".into(),
+        "nonsense".into(),
+    ] {
+        if forged != state {
+            assert_eq!(
+                finish(Some(cookie.clone()), forged.clone()).await,
+                400,
+                "{forged}"
+            );
+        }
+    }
+    // The right pair signs in, once.
+    assert_eq!(finish(Some(cookie.clone()), state.clone()).await, 303);
+    assert_eq!(finish(Some(cookie), state).await, 400);
 }
 
 // ------------------------------------------------------------------ posters
@@ -2261,6 +2337,130 @@ async fn notification_routes_need_a_sign_in_and_check_their_input() {
         .await;
     assert_eq!(s, 204);
     assert_eq!(count(), 0);
+
+    // Signing out forgets this device at once, and no other.
+    let other = site.sign_in(&e).await;
+    for (who, endpoint) in [(&cookie, "one"), (&other, "two")] {
+        let (s, _) = site
+            .json(
+                site.app(
+                    Method::POST,
+                    "/app/api/v1/notifications/subscribe",
+                    Some(who),
+                )
+                .json(&subscription(&format!(
+                    "https://fcm.googleapis.com/fcm/send/{endpoint}"
+                ))),
+            )
+            .await;
+        assert_eq!(s, 204);
+    }
+    assert_eq!(count(), 2);
+    let (s, _) = site
+        .json(site.app(Method::POST, "/app/api/signout", c))
+        .await;
+    assert_eq!(s, 204);
+    assert_eq!(count(), 1);
+    let left: String = rusqlite::Connection::open(e.state.cfg.state_dir.join("web.sqlite"))
+        .unwrap()
+        .query_row("SELECT endpoint FROM push_subs", [], |r| r.get(0))
+        .unwrap();
+    assert!(left.ends_with("/two"), "{left}");
+}
+
+/// The body of a top-level function of app.js. There is no JavaScript runtime in the tests, so
+/// what a function does, and in which order, is checked in its text.
+async fn js_function(site: &Site, name: &str) -> String {
+    let r = site.plain(Method::GET, "/app/app.js").send().await.unwrap();
+    let js = r.text().await.unwrap();
+    let (_, rest) = js
+        .split_once(&format!("function {name}("))
+        .unwrap_or_else(|| panic!("app.js has no {name}"));
+    rest.split("\n}\n").next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn the_sign_in_screen_is_never_behind_an_open_title() {
+    let e = exec().await;
+    let site = serve(e.state.clone()).await;
+    let body = js_function(&site, "showSignin").await;
+    let at = |what: &str| {
+        body.find(what)
+            .unwrap_or_else(|| panic!("no {what} in {body}"))
+    };
+    // The sheet and its questions go first: closing it also sets the page's title.
+    assert!(at("closeSheet();") < at("document.title ="));
+    assert!(at("closeSheet();") < at("setView("));
+    let close = js_function(&site, "closeSheet").await;
+    for want in ["P.shown = false", "P.confirm = false", "P.del = null"] {
+        assert!(close.contains(want), "{want}");
+    }
+}
+
+#[tokio::test]
+async fn the_app_keeps_its_subscription_in_step_with_the_sign_in() {
+    let e = exec().await;
+    let site = serve(e.state.clone()).await;
+    // Every start hands Arr the subscription the browser has, for the sign-in in use...
+    assert!(js_function(&site, "start").await.contains("keepPush();"));
+    let keep = js_function(&site, "keepPush").await;
+    assert!(keep.contains("pushSub()"), "{keep}");
+    assert!(keep.contains("'/v1/notifications/subscribe'"), "{keep}");
+    // ...and never makes one: that is the person's choice.
+    for name in ["keepPush", "pushSub"] {
+        let body = js_function(&site, name).await;
+        assert!(!body.contains(".subscribe("), "{body}");
+        assert!(!body.contains("requestPermission"), "{body}");
+    }
+    // Signing out ends it in the browser too; if that fails, the next person does not get it.
+    assert!(js_function(&site, "signOut").await.contains("dropPush()"));
+    let drop = js_function(&site, "dropPush").await;
+    let (mark, end) = (
+        drop.find("setItem(PUSH_LEFT_KEY").unwrap(),
+        drop.find("await").unwrap(),
+    );
+    assert!(mark < end, "before anything that can fail or hang: {drop}");
+    assert!(drop.contains(".unsubscribe("), "{drop}");
+    assert!(
+        js_function(&site, "pushSub")
+            .await
+            .contains("getItem(PUSH_LEFT_KEY)")
+    );
+    assert!(
+        js_function(&site, "turnOn")
+            .await
+            .contains("removeItem(PUSH_LEFT_KEY)")
+    );
+}
+
+#[tokio::test]
+async fn a_sign_out_that_failed_says_so() {
+    let (env, _google) = GoogleEnv::new(&[OWNER]).await;
+    let set = env.sign_in().await.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let cookie = set.split(';').next().unwrap();
+    let db = rusqlite::Connection::open(env.dir.path().join("web.sqlite")).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let sign_out = || {
+        env.http
+            .post(env.url("/app/api/signout"))
+            .header("x-arr-app", "1")
+            .header("cookie", cookie)
+            .send()
+    };
+    db.execute_batch(
+        "CREATE TRIGGER stuck BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+    )
+    .unwrap();
+    let r = sign_out().await.unwrap();
+    assert_eq!(r.status(), 500);
+    assert!(r.headers().get("set-cookie").is_none());
+    assert_eq!(env.me(cookie).await.0, 200, "still signed in");
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    assert_eq!(sign_out().await.unwrap().status(), 204);
+    assert_eq!(env.me(cookie).await.0, 401);
 }
 
 #[tokio::test]

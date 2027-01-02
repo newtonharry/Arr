@@ -1985,6 +1985,50 @@ fn search_texts_are_few_and_plain() {
         vec!["LPGA Tour dow invitational", "dow invitational"]
     );
     assert_eq!(q("event:ufc:6"), vec!["UFC 2026 12 19"]);
+    // An evening game in America is named for the day it was there, whatever the time zone it
+    // was played in; an afternoon one, and a game anywhere else, for the day it is in UTC.
+    let on = |id: &str, start: &str| {
+        let mut e = event(id);
+        e.starts_at = start.into();
+        find::queries_for(&e, catalog::find(&e.league).unwrap())
+    };
+    for (start, ymd, dmy) in [
+        ("2026-11-12T00:00:00Z", "2026 11 11", "11.11.2026"),
+        ("2026-11-12T05:30:00Z", "2026 11 11", "11.11.2026"),
+        ("2026-11-12T18:00:00Z", "2026 11 12", "12.11.2026"),
+    ] {
+        let got = on("event:nba:60", start);
+        assert_eq!(got[0], format!("NBA {ymd}"), "{start}");
+        assert!(got[2].ends_with(dmy), "{start}: {got:?}");
+    }
+    assert_eq!(
+        on("event:ufc:6", "2026-12-20T01:00:00Z"),
+        ["UFC 2026 12 19", "UFC 2026 12 20"]
+    );
+    // (a card in Asia starts in the UTC morning of its own day)
+    assert_eq!(
+        on("event:ufc:6", "2026-12-19T07:00:00Z"),
+        ["UFC 2026 12 19"]
+    );
+    // Where only the date says which event it is, the day in UTC is asked for too: an early card
+    // in Asia, or a day whose time is not known yet.
+    for start in ["2026-12-19T03:00:00Z", "2026-12-19T00:00:00Z"] {
+        assert_eq!(
+            on("event:ufc:6", start),
+            ["UFC 2026 12 18", "UFC 2026 12 19"]
+        );
+    }
+    let mut unnamed = event("event:nba:60");
+    unnamed.starts_at = "2026-11-12T00:00:00Z".into();
+    unnamed.home_name = None;
+    assert_eq!(
+        find::queries_for(&unnamed, catalog::find("nba").unwrap()),
+        ["NBA 2026 11 11", "NBA 2026 11 12"]
+    );
+    assert_eq!(
+        on("event:a-league-men:20", "2026-11-07T02:00:00Z")[0],
+        "A-League 2026 11 07"
+    );
     for e in all_events() {
         assert!(
             find::queries_for(&e, catalog::find(&e.league).unwrap()).len() <= find::MAX_QUERIES
@@ -2018,4 +2062,63 @@ fn an_event_is_over_by_the_clock_of_its_sport() {
         find::availability(&e, Mma, start + time::Duration::days(3)),
         Err("postponed")
     );
+}
+
+/// Settings that know no indexer.
+fn no_indexers() -> crate::settings::Settings {
+    serde_json::from_value(serde_json::json!({
+        "schema_version": 1, "profiles": [], "size_limits": [], "indexers": [],
+        "release_policies": [], "download_clients": [], "root_folders": [],
+        "blocking_issues": [],
+    }))
+    .unwrap()
+}
+
+#[test]
+fn an_indexer_arr_does_not_know_has_no_seed_goal() {
+    let release = |id: Option<i64>, ratio: Option<f64>| -> crate::prowlarr::ProwlarrRelease {
+        serde_json::from_value(serde_json::json!({
+            "title": "UFC 334", "guid": "g", "indexerId": id, "minimumRatio": ratio,
+            "downloadUrl": "http://indexer.example/1",
+        }))
+        .unwrap()
+    };
+    let settings = no_indexers();
+    for id in [None, Some(99), Some(-1)] {
+        assert!(find::not_gettable(&release(id, Some(1.0)), &settings, true).is_some());
+        // a tracker that asks for nothing
+        assert!(find::not_gettable(&release(id, None), &settings, true).is_none());
+    }
+}
+
+#[test]
+fn of_two_copies_of_one_release_the_one_arr_can_seed_enough_is_kept() {
+    let copy = |hash: &str, indexer: i64, seeders: i64, ratio: Option<f64>| {
+        let r: crate::prowlarr::ProwlarrRelease = serde_json::from_value(serde_json::json!({
+            "title": "UFC 334", "guid": "g", "indexerId": indexer, "minimumRatio": ratio,
+            "infoHash": hash, "seeders": seeders, "downloadUrl": "http://indexer.example/1",
+        }))
+        .unwrap();
+        (r, vec![0])
+    };
+    let fetched = crate::search::Fetched {
+        queries: vec![],
+        found: vec![
+            // the copy with more seeders asks for more seeding than Arr is set to do
+            copy("a", 1, 90, Some(5.0)),
+            copy("a", 2, 40, None),
+            // no copy can be seeded enough: one is kept, to be counted as left out
+            copy("b", 1, 10, Some(5.0)),
+            copy("b", 2, 20, Some(5.0)),
+            // both can: the one with more seeders
+            copy("c", 1, 10, None),
+            copy("c", 2, 20, None),
+        ],
+    };
+    let kept: Vec<_> = find::one_gettable_copy_each(fetched, &no_indexers(), true)
+        .iter()
+        .map(|r| (r.info_hash.clone().unwrap(), r.seeders.unwrap()))
+        .collect();
+    let want = [("a", 40), ("b", 20), ("c", 20)].map(|(h, n)| (h.to_string(), n));
+    assert_eq!(kept, want);
 }

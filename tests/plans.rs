@@ -746,25 +746,23 @@ async fn partial_episode_query_failure_is_reported_per_unit() {
 
 #[tokio::test]
 async fn episode_search_budget_records_a_partial_plan() {
+    // The indexer takes all three searches at once and waits longer for an answer than the
+    // budget lasts (three quarters of the request's 8 s). E05's and E06's never come.
+    let (addr, mock) = start_mock().await;
     let app = start_exec(ExecOptions {
-        server_extra: "request_timeout_secs = 4\n".into(),
+        server_extra: "request_timeout_secs = 8\n".into(),
+        indexer: false,
+        extra: format!(
+            "[[indexer]]\nid = 1\nname = \"Indexer\"\nkind = \"torznab\"\nbase_url = \"http://{addr}/tz/\"\napi_key_file = \"secrets/tz_key\"\nmin_interval_ms = 0\ncache_ttl_secs = 0\ntimeout_secs = 60\nmax_concurrent = 8\n"
+        ),
         ..ExecOptions::shadow()
     })
     .await;
-    let (mock, _addr) = (app.mock.clone(), app.mock_addr);
     slow_horses_releases(&mock);
-    {
-        let mut m = mock.lock().unwrap();
-        for q in [
-            "Slow Horses S01E04",
-            "Slow Horses S01E05",
-            "Slow Horses S01E06",
-        ] {
-            m.slow_queries
-                .push((q.into(), std::time::Duration::from_millis(1900)));
-        }
+    for q in ["Slow Horses S01E05", "Slow Horses S01E06"] {
+        let hour = std::time::Duration::from_secs(3600);
+        mock.lock().unwrap().slow_queries.push((q.into(), hour));
     }
-    // request deadline 4 s -> episode budget 3 s; three 1.9 s queries at concurrency 2 exceed it.
     let base = app.base.clone();
     let resp = http_client()
         .post(format!("{base}/api/v1/plans"))
@@ -792,10 +790,11 @@ async fn episode_search_budget_records_a_partial_plan() {
             "owned",
             "planned",
             "owned",
-            "search_failed",
+            "planned",
             "search_failed",
             "search_failed"
-        ]
+        ],
+        "the episode search that answered in time counts"
     );
     assert!(
         plan["blockers"][0]["message"]

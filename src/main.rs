@@ -401,7 +401,14 @@ async fn setup_cmd(
             )
         }
     };
-    let conflicts = setup::replace_conflicts(origin, &prepared.normalized.settings, &index, &grabs);
+    let conflicts = setup::replace_conflicts(
+        origin,
+        active.as_ref().map(|l| &l.settings),
+        &prepared.normalized.settings,
+        &cfg,
+        &index,
+        &grabs,
+    );
     if !conflicts.is_empty() {
         anyhow::bail!("managed setup refused:\n- {}", conflicts.join("\n- "));
     }

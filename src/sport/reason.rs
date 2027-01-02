@@ -234,6 +234,7 @@ pub enum Reason {
         expected: PartKind,
     },
     NotPlayable,
+    ProbeFailed,
     WrongQuality,
     Implausible {
         why: Plausibility,
@@ -288,6 +289,7 @@ pub enum Reason {
     StillSeeding,
     FilesLeft,
     RemovalSkipped,
+    SharedTorrent,
     // ---- nothing better is known
     Generic,
 }
@@ -348,6 +350,7 @@ impl Reason {
             NamesNotEvent { claim } => format!("the download's own names are not this event ({})", claim.words()),
             WrongPart { said, expected } => format!("the download says it is {}, not {}", said.said(), expected.said()),
             NotPlayable => format!("no playable video for {display}"),
+            ProbeFailed => format!("ffprobe could not check the downloaded video of {display}; Arr's log says why, and it will try again"),
             WrongQuality => format!("the video for {display} is not the quality it was listed as"),
             Implausible { why } => format!(
                 "this is not the {display}: {}",
@@ -393,6 +396,7 @@ impl Reason {
             StillSeeding => "still seeding (the client has not stopped it at a share limit)".into(),
             FilesLeft => "the download's own files are left where they are".into(),
             RemovalSkipped => "a file of the download could not be checked for removal; it is left alone".into(),
+            SharedTorrent => "another download of the same torrent still uses it, so the torrent and its data are kept".into(),
             Generic => GENERIC.into(),
         }
     }
@@ -584,6 +588,8 @@ pub fn classify(text: &str) -> String {
         Reason::RemovalSkipped
     } else if t.starts_with("the download's own files are left") {
         Reason::FilesLeft
+    } else if t.starts_with("another download of the same torrent") {
+        Reason::SharedTorrent
     } else {
         tracing::warn!("text withheld from clients for a sport download: {t}");
         Reason::Generic
@@ -628,6 +634,7 @@ mod tests {
                 expected: PartKind::Round(3),
             },
             Reason::NotPlayable,
+            Reason::ProbeFailed,
             Reason::WrongQuality,
             Reason::Implausible {
                 why: TooShort {
@@ -700,6 +707,7 @@ mod tests {
             Reason::StillSeeding,
             Reason::FilesLeft,
             Reason::RemovalSkipped,
+            Reason::SharedTorrent,
             Reason::Generic,
         ];
         for r in &list {
@@ -712,6 +720,7 @@ mod tests {
                 | Reason::NamesNotEvent { .. }
                 | Reason::WrongPart { .. }
                 | Reason::NotPlayable
+                | Reason::ProbeFailed
                 | Reason::WrongQuality
                 | Reason::Implausible { .. }
                 | Reason::Unreadable { .. }
@@ -744,6 +753,7 @@ mod tests {
                 | Reason::StillSeeding
                 | Reason::FilesLeft
                 | Reason::RemovalSkipped
+                | Reason::SharedTorrent
                 | Reason::Generic => {}
             }
         }
@@ -998,6 +1008,10 @@ mod tests {
             (
                 "still seeding (the client has not stopped it at a share limit)",
                 Reason::StillSeeding,
+            ),
+            (
+                "another download of the same torrent still uses it, so the torrent and its data are kept; this one is cancelled",
+                Reason::SharedTorrent,
             ),
         ] {
             assert_eq!(Reason::decode(&classify(text)), Some(want), "{text}");
