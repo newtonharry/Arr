@@ -4,15 +4,14 @@
 //! Everything is built on `ring`, which Arr already uses, so there is no new crate and no native
 //! library beyond it. The VAPID key is `<state>/secrets/vapid_key` (created on first use; an older
 //! Arr ignores the file). Subscriptions and the record of what was already announced live in
-//! `web.sqlite`, in tables an older Arr never reads. A pass runs every minute, reads the web
-//! app's own feed, and sends the items that are new since the last pass; the first pass only
-//! records what is there, so turning this on never announces old items.
+//! `web.sqlite`, in tables an older Arr never reads. A pass runs every minute, reads the
+//! Arrived and Needs-you parts of the web app's feed, and sends the items that are new since the
+//! last pass; the first pass only records what is there, so turning this on never announces old
+//! items.
 
+use crate::api::{self, AppState};
 use crate::fsutil;
 use anyhow::{Context, Result, bail};
-use axum::Router;
-use axum::body::Body;
-use axum::http::Request;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ring::rand::SecureRandom;
@@ -23,7 +22,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tower::ServiceExt;
 
 /// Most devices one Arr will push to.
 const MAX_SUBS: i64 = 100;
@@ -411,8 +409,8 @@ pub fn items_from_feed(feed: &Value) -> Vec<Item> {
         let (Some(what), Some(key)) = (describe(i), i["key"].as_str()) else {
             continue;
         };
-        // Keyed by the item alone: its `at` moves on every download poll, so it is not part
-        // of the key (an unchanged problem must not be announced again).
+        // Keyed by the item alone: its `at` can move, so it is not part of the key (an
+        // unchanged problem must not be announced again).
         out.push(Item {
             key: format!("needs:{key}"),
             body: format!("{what} needs you"),
@@ -657,33 +655,14 @@ impl Push {
     }
 }
 
-/// The feed as the web app sees it, read in-process with the API token.
-async fn read_feed(api: &Router, token: &str) -> Option<Value> {
-    let mut auth = axum::http::HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
-    auth.set_sensitive(true);
-    let req = Request::builder()
-        .uri("/api/v1/feed")
-        .header(axum::http::header::AUTHORIZATION, auth)
-        .body(Body::empty())
-        .ok()?;
-    let Ok(resp) = api.clone().oneshot(req).await;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
-        .await
-        .ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
 /// The background task: a pass every minute, for as long as Arr runs.
-pub async fn run(push: std::sync::Arc<Push>, api: Router, token: String) {
+pub async fn run(push: Arc<Push>, st: Arc<AppState>) {
     let mut every = tokio::time::interval(tick());
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;
-        if let Some(feed) = read_feed(&api, &token).await
-            && let Err(e) = push.pass(&feed).await
+        if let Ok(news) = api::feed_news(&st).await
+            && let Err(e) = push.pass(&news).await
         {
             tracing::warn!(error = %e, "notification pass failed");
         }

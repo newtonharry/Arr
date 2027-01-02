@@ -4924,91 +4924,68 @@ fn download_covers(request: MediaId, grab: MediaId) -> bool {
     }
 }
 
-async fn feed(State(st): St, headers: HeaderMap) -> ApiResult {
-    st.loaded()?;
-    let now = OffsetDateTime::now_utc();
-    let index = st.index();
-    // Arrived shows the last day only: the home is about what's new, Plex holds the rest.
-    let since = rfc3339(now - Duration::from_secs(86_400));
-    let (active, imported, requests) = st
-        .store
-        .with(move |c| {
-            Ok((
-                downloads::select(c, "active = 1 ORDER BY created_at LIMIT 200", &[])?,
-                downloads::select(
-                    c,
-                    "state = 'imported' AND imported_at >= ?1 ORDER BY imported_at DESC LIMIT 20",
-                    &[&since],
-                )?,
-                worker::list_requests(c, true)?,
-            ))
-        })
-        .await
-        .map_err(internal("feed"))?;
-    let targets_of = |g: &downloads::Grab| -> Vec<MediaId> {
-        let t: Vec<MediaId> = g.targets.iter().map(|t| t.target).collect();
-        if t.is_empty() { vec![g.target] } else { t }
-    };
-    // Sport downloads are named from the stored event, which the catalogue index does not know.
-    let facts = st
-        .store
-        .with(|c| crate::sport::get::feed_facts(c))
-        .await
-        .map_err(internal("feed sport"))?;
-    let entry = |id: MediaId, targets: &[MediaId]| {
-        let (title, year) = match id {
-            MediaId::Event(_) => (
-                facts
-                    .names
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| "Sport event".into()),
-                None,
-            ),
-            MediaId::Movie { .. }
-            | MediaId::Series(_)
-            | MediaId::Season(..)
-            | MediaId::Episode(..) => feed_title(&index, id),
-        };
-        (title, year, feed_detail(&index, targets))
-    };
+/// Arrived shows the last day only: the home is about what's new, Plex holds the rest.
+const ARRIVED_FOR: Duration = Duration::from_secs(86_400);
 
-    let on_its_way: Vec<Value> = active
-        .iter()
-        .filter_map(|g| {
-            let stage = match g.state.as_str() {
-                "queued" | "unconfirmed" => "found",
-                "downloading" => "downloading",
-                "completed" | "importing" => "checking",
-                _ => return None,
-            };
-            let targets = targets_of(g);
-            let (title, year, detail) = entry(targets[0], &targets);
-            let paused = g.user_paused || g.client_state.as_deref() == Some("paused");
-            // Time left, from the download rate; none when unknown, paused or stalled.
-            let eta = (stage == "downloading" && !paused && g.client_state.as_deref() == Some("downloading") && g.stalled_since.is_none())
-                .then(|| st.worker.eta_seconds(&g.id))
-                .flatten();
-            Some(json!({
-                "grab_id": g.id, "media_id": targets[0], "title": title, "year": year, "detail": detail,
-                "stage": stage,
-                "progress": (stage == "downloading").then_some(g.progress).flatten().map(|p| p.clamp(0.0, 1.0)),
-                "paused": paused,
-                "eta_seconds": eta,
-            }))
-        })
-        .collect();
+/// The downloads imported since `since`, newest first (the home's Arrived).
+fn arrived_since(c: &rusqlite::Connection, since: &str) -> anyhow::Result<Vec<downloads::Grab>> {
+    downloads::select(
+        c,
+        "state = 'imported' AND imported_at >= ?1 ORDER BY imported_at DESC LIMIT 20",
+        &[&since],
+    )
+}
 
-    let arrived: Vec<Value> = imported
+fn feed_targets(g: &downloads::Grab) -> Vec<MediaId> {
+    let t: Vec<MediaId> = g.targets.iter().map(|t| t.target).collect();
+    if t.is_empty() { vec![g.target] } else { t }
+}
+
+/// Title, year and detail of a feed item about `targets` of `id`.
+fn feed_entry(
+    index: &CatalogIndex,
+    facts: &crate::sport::get::FeedFacts,
+    id: MediaId,
+    targets: &[MediaId],
+) -> (String, Option<u16>, Option<String>) {
+    let (title, year) = match id {
+        MediaId::Event(_) => (
+            facts
+                .names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "Sport event".into()),
+            None,
+        ),
+        MediaId::Movie { .. } | MediaId::Series(_) | MediaId::Season(..) | MediaId::Episode(..) => {
+            feed_title(index, id)
+        }
+    };
+    (title, year, feed_detail(index, targets))
+}
+
+fn feed_arrived(
+    index: &CatalogIndex,
+    facts: &crate::sport::get::FeedFacts,
+    imported: &[downloads::Grab],
+) -> Vec<Value> {
+    imported
         .iter()
         .map(|g| {
-            let targets = targets_of(g);
-            let (title, year, detail) = entry(targets[0], &targets);
+            let targets = feed_targets(g);
+            let (title, year, detail) = feed_entry(index, facts, targets[0], &targets);
             json!({ "media_id": targets[0], "title": title, "year": year, "detail": detail, "at": g.imported_at })
         })
-        .collect();
+        .collect()
+}
 
-    let needs_you: Vec<Value> = attention_list(&st, now, false, true)
+async fn feed_needs_you(
+    st: &AppState,
+    index: &CatalogIndex,
+    facts: &crate::sport::get::FeedFacts,
+    now: OffsetDateTime,
+) -> Result<Vec<Value>, ApiError> {
+    Ok(attention_list(st, now, false, true)
         .await?
         .into_iter()
         .filter_map(|a| {
@@ -5037,7 +5014,7 @@ async fn feed(State(st): St, headers: HeaderMap) -> ApiResult {
                 .map(|v| v.iter().filter_map(|x| x.as_str()?.parse().ok()).collect())
                 .filter(|v: &Vec<MediaId>| !v.is_empty())
                 .unwrap_or_else(|| vec![target]);
-            let (title, year, detail) = entry(target, &covers);
+            let (title, year, detail) = feed_entry(index, facts, target, &covers);
             Some(json!({
                 "key": format!("{kind}:{}", grab_id.map_or_else(|| target.to_string(), str::to_string)),
                 "media_id": media_id, "target": target, "title": title, "year": year, "detail": detail,
@@ -5053,9 +5030,81 @@ async fn feed(State(st): St, headers: HeaderMap) -> ApiResult {
                 "at": a.get("at").or_else(|| a.get("since")).cloned().unwrap_or(Value::Null),
             }))
         })
+        .collect())
+}
+
+/// The parts of the feed that notifications are made from: `arrived` and `needs_you`, as the
+/// feed has them.
+pub(crate) async fn feed_news(st: &AppState) -> Result<Value, ApiError> {
+    st.loaded()?;
+    let now = OffsetDateTime::now_utc();
+    let index = st.index();
+    let since = rfc3339(now - ARRIVED_FOR);
+    let (imported, facts) = st
+        .store
+        .with(move |c| Ok((arrived_since(c, &since)?, crate::sport::get::feed_facts(c)?)))
+        .await
+        .map_err(internal("feed news"))?;
+    Ok(json!({
+        "arrived": feed_arrived(&index, &facts, &imported),
+        "needs_you": feed_needs_you(st, &index, &facts, now).await?,
+    }))
+}
+
+async fn feed(State(st): St, headers: HeaderMap) -> ApiResult {
+    st.loaded()?;
+    let now = OffsetDateTime::now_utc();
+    let index = st.index();
+    let since = rfc3339(now - ARRIVED_FOR);
+    let (active, imported, requests) = st
+        .store
+        .with(move |c| {
+            Ok((
+                downloads::select(c, "active = 1 ORDER BY created_at LIMIT 200", &[])?,
+                arrived_since(c, &since)?,
+                worker::list_requests(c, true)?,
+            ))
+        })
+        .await
+        .map_err(internal("feed"))?;
+    // Sport downloads are named from the stored event, which the catalogue index does not know.
+    let facts = st
+        .store
+        .with(|c| crate::sport::get::feed_facts(c))
+        .await
+        .map_err(internal("feed sport"))?;
+    let entry = |id: MediaId, targets: &[MediaId]| feed_entry(&index, &facts, id, targets);
+
+    let on_its_way: Vec<Value> = active
+        .iter()
+        .filter_map(|g| {
+            let stage = match g.state.as_str() {
+                "queued" | "unconfirmed" => "found",
+                "downloading" => "downloading",
+                "completed" | "importing" => "checking",
+                _ => return None,
+            };
+            let targets = feed_targets(g);
+            let (title, year, detail) = entry(targets[0], &targets);
+            let paused = g.user_paused || g.client_state.as_deref() == Some("paused");
+            // Time left, from the download rate; none when unknown, paused or stalled.
+            let eta = (stage == "downloading" && !paused && g.client_state.as_deref() == Some("downloading") && g.stalled_since.is_none())
+                .then(|| st.worker.eta_seconds(&g.id))
+                .flatten();
+            Some(json!({
+                "grab_id": g.id, "media_id": targets[0], "title": title, "year": year, "detail": detail,
+                "stage": stage,
+                "progress": (stage == "downloading").then_some(g.progress).flatten().map(|p| p.clamp(0.0, 1.0)),
+                "paused": paused,
+                "eta_seconds": eta,
+            }))
+        })
         .collect();
 
-    let covered: Vec<MediaId> = active.iter().flat_map(&targets_of).collect();
+    let arrived = feed_arrived(&index, &facts, &imported);
+    let needs_you = feed_needs_you(&st, &index, &facts, now).await?;
+
+    let covered: Vec<MediaId> = active.iter().flat_map(feed_targets).collect();
     let today = now.date().to_string();
     let looking: Vec<Value> = requests
         .iter()
