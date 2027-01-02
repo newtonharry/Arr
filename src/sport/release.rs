@@ -754,7 +754,6 @@ const LEAD_WORDS: &[&str] = &[
     "of",
     "the",
     "vs",
-    "v",
 ];
 
 const WOMEN: &[&str] = &[
@@ -899,6 +898,11 @@ fn tail_marker(s: &str) -> bool {
             && s[..s.len() - 3].bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// "Full" of "Full HD": a resolution, so a technical word and not "Full Event".
+fn full_hd(word: Option<&str>, next: Option<&str>) -> bool {
+    word == Some("full") && next == Some("hd")
+}
+
 fn part_word(s: &str) -> bool {
     matches!(s, "prelims" | "prelim" | "early" | "main" | "full")
 }
@@ -1000,6 +1004,25 @@ fn channel_word(w: &str, prev: Option<&str>) -> bool {
         || CHANNEL_WORDS.contains(&w)
         || is_language(w)
         || (prev == Some("dazn") && FEED_REGIONS.contains(&w))
+}
+
+/// Whether a word in front of a fighter's surname is none of their given names: a channel, a
+/// language, a format or a part word, in the languages part words are read in.
+pub(crate) fn not_a_name(w: &str) -> bool {
+    const OTHER: &[&str] = &[
+        "on",
+        "title",
+        "replay",
+        "iptv",
+        "webdl",
+        "cartelera",
+        "preliminar",
+        "preliminares",
+        "principal",
+        "estelar",
+    ];
+    // (one letter is an initial)
+    w.len() > 1 && (channel_word(w, None) || tail_vocab(w) || part_word(w) || OTHER.contains(&w))
 }
 
 /// The regions a broadcaster's feed is labelled with ("DAZN-IND"): a closed list. A team's feed
@@ -1278,6 +1301,11 @@ pub(crate) fn scan_parts<'a>(w: &[&'a str], part_sport: bool) -> (Vec<PartHint>,
             "co" if at(1) == Some("main") => (2, PartHint::Bout),
             "comain" | "bout" | "bouts" => (1, PartHint::Bout),
             "full" if at(1) == Some("fight") => (2, PartHint::Bout),
+            // "Full HD" is a picture size (`full_hd`), not a part.
+            "full" if at(1) == Some("hd") => {
+                i += 2;
+                continue;
+            }
             "full" if matches!(at(1), Some("event" | "card")) => (2, PartHint::Full),
             "full" => (1, PartHint::Full),
             "fight" if at(1).and_then(|n| digits(n, 1, 2)).is_some() => (2, PartHint::Bout),
@@ -1483,8 +1511,12 @@ fn parse_bounded(
         .map(|g| claim_tokens(g, part_sport, &mut assertions))
         .collect();
     let body_start = primary.map_or(0, |h| h.end);
+    let word_at = |i: usize| match toks.get(i) {
+        Some(Tok::W(w, _)) => Some(w.as_str()),
+        _ => None,
+    };
     let tail = (body_start..toks.len())
-        .find(|&i| matches!(&toks[i], Tok::W(s, _) if tail_marker(s)))
+        .find(|&i| word_at(i).is_some_and(tail_marker) || full_hd(word_at(i), word_at(i + 1)))
         .unwrap_or(toks.len());
 
     let prefix_ok = |s: &str| BROADCASTERS.contains(&s) || s == "the" || s == "men" || s == "mens";
@@ -1663,6 +1695,16 @@ fn parse_bounded(
         }
         (start + skip, run.split_off(skip))
     };
+    // A `v` with no name before it is an initial ("UFC 334 V. Pereira vs Jones").
+    let initial =
+        |k: usize| matches!(&body[k], Tok::W(s, _) if s == "v") && left_of(k).1.is_empty();
+    cands.retain(|(k, _)| !initial(*k));
+    if sep_at.is_some_and(|(k, _)| initial(k)) {
+        sep_at = cands
+            .iter()
+            .copied()
+            .find(|(k, sep)| *sep == Sep::Vs || matches!(body[*k], Tok::At));
+    }
     if let Some(i) = force_split
         && let Some(c) = cands.get(i)
     {
@@ -1791,10 +1833,6 @@ fn parse_bounded(
     let raw_main = main.trim();
     let mut roles: Vec<(String, Role)> = vec![];
     let in_hit = |i: usize| hits.iter().any(|h| i >= h.start && i < h.end);
-    let word_at = |i: usize| match toks.get(i) {
-        Some(Tok::W(w, _)) => Some(w.as_str()),
-        _ => None,
-    };
     let last_word = toks
         .iter()
         .rposition(|t| matches!(t, Tok::W(..)))
@@ -1878,7 +1916,7 @@ fn parse_bounded(
                 } else {
                     Role::Free
                 }
-            } else if tail_vocab(w) {
+            } else if tail_vocab(w) || full_hd(Some(w), word_at(i + 1)) {
                 Role::Format
             } else if take_part(w) {
                 Role::Part
@@ -1962,8 +2000,9 @@ fn parse_bounded(
                 after_language = true;
             }
             let mut prev: Option<&str> = None;
-            for (w, claim) in seg {
+            for (wi, (w, claim)) in seg.iter().enumerate() {
                 let w = *w;
+                let next = seg.get(wi + 1).map(|(n, _)| *n);
                 let role = if lone_tag {
                     Role::Group
                 } else if let Some(c) = claim {
@@ -1993,7 +2032,7 @@ fn parse_bounded(
                     } else {
                         Role::Free
                     }
-                } else if tail_vocab(w) {
+                } else if tail_vocab(w) || full_hd(Some(w), next) {
                     Role::Format
                 } else if take_part(w) {
                     Role::Part

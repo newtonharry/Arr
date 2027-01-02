@@ -75,7 +75,8 @@ no saved transfer resumes. `check` never starts it.
 
 **Order at SIGINT/SIGTERM.**
 1. HTTP stops.
-2. The worker finishes its current pass and exits (it is aborted after 120 s).
+2. The worker finishes its current pass and exits (it is aborted after 120 s). Work that
+   outlived its request (an add, a delete, a restore) finishes within the same 120 s.
 3. The engine records every torrent's counters and stops its session.
 4. Running piece checks finish.
 5. Only then is the state's engine lock released.
@@ -169,7 +170,12 @@ from the files on disk, streaming, before a completed torrent is reported comple
 - every file must be a regular file of exactly its length, reached without symlinks;
 - until that check passes, the torrent is reported `checking`, so nothing is imported;
 - at most two of these checks run at once; others wait their turn, still `checking`;
-- a mismatch is reported as an error.
+- a mismatch is reported as an error;
+- a file that cannot be read (a failing or unplugged drive) says nothing about the release, so
+  nothing is recorded against it. The download stays `checking`, its `last_error` says why, and
+  the check runs again after 5 minutes, then after longer waits of up to an hour. A file that is
+  not there is reported as `missing_files`, which fails the download after 30 minutes without
+  blocklisting the release.
 
 **When it runs again.**
 - **Every engine start, before restore.** The check of every completed download not yet
@@ -222,7 +228,8 @@ torrent, so the grab fails and the release is blocklisted.
   file for any of its episodes refuses the grab and leaves the torrent alone; otherwise the
   files of its episodes are added to the torrent's selection (never removed from it), the
   completed check is run again, and a torrent stopped at its share limit goes on. The seeding
-  cleanup of the earlier grab leaves the torrent while a later grab on it is active.
+  cleanup of the earlier grab leaves the torrent while a later grab on it is active, and
+  cancelling either one leaves the torrent to the other.
 
 - **Sizes and progress.** The engine's size, progress and "amount left" count the selected
   files, so a partial pack completes and imports like any other. The import takes only files
@@ -280,8 +287,10 @@ torrent, so the grab fails and the release is blocklisted.
 
 **Share limits.** Effective limits are the indexer goal recorded at grab time, else
 `ratio_limit` / `seeding_time_limit_minutes`, else none. When either limit is met, the
-engine pauses the torrent, as qBittorrent's pause action does. The unchanged cleanup logic
-then sees a completed, stopped torrent with a met limit and removes the download.
+engine pauses the torrent, as qBittorrent's pause action does. A second grab of the same
+torrent raises its limits to that grab's goal when it is higher. The unchanged cleanup logic
+then sees a completed, stopped torrent with a met limit and removes the download. With
+clean-up off the limit holds as well: the torrent stops and its data stays.
 
 **States.** These are reported in the shared vocabulary, from the engine's real state:
 
@@ -289,6 +298,7 @@ then sees a completed, stopped torrent with a met limit and removes the download
 |---|---|
 | initializing | `checking` |
 | complete, piece check pending | `checking` |
+| complete, a file missing at the piece check | `missing_files` |
 | error, or a failed piece check | `error` |
 | live, complete | `seeding` |
 | live, no peers and no data | `stalled` |
@@ -354,7 +364,7 @@ The engine tests need `/usr/bin/ffmpeg` and `/usr/bin/ffprobe`. They use loopbac
 each test uses its own temporary directories and ephemeral ports.
 
 ```bash
-cargo test --locked --test embedded                    # 14 tests, about 6 s
+cargo test --locked --test embedded                    # 20 tests, about a minute
 cargo test --locked --test embedded -- --ignored       # opt-in: the real binary, SIGKILL mid-download
 cargo test --locked --lib embedded                      # piece check, inspection, counter deltas, error privacy, check tokens
 cargo test --locked --lib embedded_section              # configuration
@@ -383,8 +393,9 @@ cargo test --locked --test embedded_parent_review --test embedded_process   # re
   - A magnet-only release gets its metadata from the peer, then is imported.
   - Invalidated counters give an unknown ratio, and a torrent-and-data cancel is refused
     `seed_criteria_unmet`.
-  - A foreign file at a new torrent's destination: the grab fails (`invalid_torrent`), and
-    the file is byte-for-byte untouched.
+  - A foreign file at a new torrent's destination: the grab is tried again, then fails
+    (`submission_failed`) without blocklisting the release, and the file is byte-for-byte
+    untouched.
 - **`grabs_beyond_the_active_download_limit_wait_in_the_outbox`.** With
   `max_active_downloads = 1`, the second grab stays queued with no attempt until the first
   finishes downloading, then is imported.
@@ -536,9 +547,9 @@ seeding obligation remains.
   `metadata_timeout_secs` (default 180 s). A timed-out attempt drops the magnet from the
   engine, so the peers found so far are lost and the next attempt starts again.
 - **Slots.** A queued grab starts when fewer than `max_active_downloads` downloads are
-  making progress. A download with no progress for 5 minutes, and a grab still waiting for
-  magnet metadata, do not use a slot. At most `2 × max_active_downloads` incomplete grabs
-  are in the engine at once, however idle.
+  making progress. A download with no progress for 5 minutes, a paused one, a finished one that
+  waits for its piece check, and a grab still waiting for magnet metadata, do not use a slot. At
+  most `2 × max_active_downloads` incomplete grabs are in the engine at once, however idle.
 - **Counters are approximate.** Within one observation interval they undercount, never
   overcount.
 - **Private torrents.** librqbit uses only the first tracker of a private multi-tracker

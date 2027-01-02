@@ -215,7 +215,7 @@ fn series_from_catalog(s: &Series) -> SeriesTarget {
         identity_conflict: s.identity_conflict,
         metadata_source: Source::Catalog,
         in_catalog: true,
-        tvdb_id: Some(s.tvdb_id),
+        tvdb_id: Some(s.tvdb_id).filter(|t| *t > 0),
         tvmaze_id: s.tvmaze_id,
     }
 }

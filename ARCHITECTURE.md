@@ -171,9 +171,15 @@ scans the item's folder, then searches (the default).
 
 - **Scoped add.** A new series added for one season or episode monitors only that scope.
   Seasons that appear later are not monitored (`media.monitor_new = 0`). An existing
-  series keeps its other choices.
+  series keeps its other choices. Adding the whole series later turns following new episodes on.
 - **Concurrency.** Library mutations (add, `PATCH`, `DELETE`) are serialised by one lock,
-  so a release cannot fall between another request's check and its change.
+  so a release cannot fall between another request's check and its change. The lock is let go
+  before the search. Searches (`AppState::acquire`) run one at a time per title, so a second
+  request for the same thing sees what the first one queued. What was read before a search is
+  checked again after it: adoption by every grab (below), and by the code that registers a retry
+  (`library::still_wanted`). An add, a Get, a follow, a stop, a remove, a plan, a delete, a restore
+  from the bin and emptying it run as their own task, so a caller that goes away does not stop them halfway;
+  a server that stops waits for them (at most 120 s, with the worker).
 - **Grabs and releases.** Every grab re-reads adoption from the stored
   rows (`library::not_adopted_now`) inside the SQLite transaction that records it. That
   covers manual, plan, request, RSS and worker grabs. The release and the grab transaction
@@ -241,6 +247,11 @@ before confirmation) and `imported`. A movie that is not available is blocked
   imported. A plan that queued nothing keeps its shadow state, so it can be executed again.
   After a partial or total refusal, the explicit request stays active for retry while a
   refused planned unit is covered by no active grab.
+- **Cancelling during an execution.** The grab transaction re-reads the plan's state, and the
+  cancel looks for an active grab of the plan in its own transaction, so one of them is first:
+  a cancelled (or superseded) plan queues nothing more, and a plan with a queued download is no
+  longer cancellable. What the execution did is recorded over the stored state, never undoing
+  a cancel (`Store::record_execution`).
 - Plan executions and worker searches are **automatic** grabs. `POST /grabs` with a
   `release_ref` the user chose is **interactive**. This matters for the
   `autoRedownloadFailed` and `autoRedownloadFailedFromInteractiveSearch` policies.
@@ -262,7 +273,8 @@ targets) until it is imported, failed, cancelled or released.
   origins, never its key elsewhere), or from the configured Prowlarr's download proxy. With the
   embedded engine, a payload that could find no peer (no usable tracker, DHT off or a private
   torrent, no initial peers) is refused (`no_peer_discovery`), never queued. A native
-  indexer's grab limit is checked before the payload is fetched. Link fields are classified by content, not by
+  indexer's grab limit is checked before the payload is fetched, and again in the transaction
+  that records the grab. Link fields are classified by content, not by
   name: Prowlarr's search API can put the HTTP proxy in `magnetUrl` with no `downloadUrl`.
   A valid magnet (from `magnetUrl`, else `downloadUrl`) is used without a fetch. Otherwise
   each HTTP link is fetched, `downloadUrl` first, through the proxy rules: same origin,
@@ -319,14 +331,16 @@ For each completed grab, and only from its own torrent:
    `import_blocked`.
 1. Map the reported save path into `local_path`.
 2. Select video files with plain relative names. Skip extras and sample folders, sample
-   names, unwanted and incomplete files, and containers ffprobe cannot read. For a movie, also
+   names (the word does not count in the episode's own title), unwanted and incomplete
+   files, and containers ffprobe cannot read. For a movie, also
    skip a video under 1% of the largest one's size (a release group's intro clip).
 3. Map each file to the grab's exact targets. Multi-episode files own all of their
    episodes; two files claiming one episode block the import. The torrent, folder and file
    names must not contradict the item. A contradiction fails the grab (`wrong_payload`):
    it is blocklisted and replaced automatically, never imported. Explicit language markers
    in those names (file first, then download name) must satisfy the profile's language
-   rule, or the grab fails (`wrong_language`, replaced). Unmarked names rely on the
+   rule, or the grab fails (`wrong_language`, replaced); words of the titles of the
+   episodes a name holds are not markers. Unmarked names rely on the
    approved release; stream languages are not guessed.
 4. Probe with ffprobe and check the native sample durations. The **effective quality** is
    the source the payload names (file, then download name; else the advertised one) at the
@@ -336,7 +350,9 @@ For each completed grab, and only from its own torrent:
 5. Hardlink (same filesystem and `copyUsingHardlinks`) or copy into staging; a copy is
    probed again.
 6. Check free space against `minimumFreeSpaceWhenImporting`.
-7. Publish without clobbering, then commit to the database.
+7. Publish without clobbering, then commit to the database. The staged file is hardlinked to
+   its name; on a drive without hard links (exFAT, some network drives) the name is claimed
+   with a new empty file and the staged file renamed onto that.
 
 Destinations are `Root/Folder/` or `Root/Series/Season N/`. With rename off, file names follow
 native rules: the download title plus the file's extension for single-file and
@@ -344,8 +360,9 @@ single-episode downloads, and the original file names for season packs.
 
 Each file has an `import_journal` row:
 `planned → staged → [backed_up →] published → committed [→ backup_removed]`. At startup,
-uncommitted rows are rolled back: the staged or published inode is removed only if it is
-still ours, and a moved-aside original is restored. A revision upgrade moves only the old
+uncommitted rows are rolled back: the staged or published file is removed only if it is
+still ours, and a moved-aside original is restored. While the library folder is missing or
+empty (its drive not mounted), the row waits. A revision upgrade moves only the old
 managed file aside, and deletes it after the commit. Unplayable media fails the grab
 (`invalid_media`, blocklisted) and is never owned.
 
@@ -359,6 +376,8 @@ This follows native `removeCompletedDownloads`/`removeFailedDownloads`, captured
   recorded save path, has no symlinked component, its library files are committed and
   present, qBittorrent has stopped it, the applicable share limit is met (evaluated
   explicitly) and the indexer seed goal is met.
+- One torrent can serve several downloads (a pack grabbed again for other episodes). It stays,
+  also when one of them is cancelled, until the last one is done with it (`other_use`).
 - The applicable limit is the per-torrent one, or the global one when the torrent uses `-2`.
   With no limit, or unknown fields, the source is kept.
 - The removal is journaled (`removing`, with the file list, sizes and inodes) before
@@ -619,7 +638,9 @@ A person picks a copy by hand; nothing is ever picked automatically.
     (`.`, `-`, `_`, space or none: `2026.01.01`, `01.2026.01`, `01-01-2026`, `20260101`,
     `01012026`), a two-digit year (`01.01.26`), and English month names or abbreviations as day,
     month, year or month, day, year (`Jan.01.2026`, `1 January 2026`). A season span (`2026-27`)
-    is never a date.
+    is never a date, and a number beside a date is not part of it (`Ligue.1.2026.05.09`,
+    `Round.5.2026.05.09`, `AAC.5.1.2026.05.09`, the time in `09.05.2026.20.45`); where it is not
+    clear which three numbers are the date, each reading has to fit (`09.05.2026.12.30`).
     Where day and month are ambiguous it contradicts only if no reading is within a day of the
     event (or outside the tournament, for golf). Not dates: a labelled checksum or id
     (`CRC32.20240101`), a hex run (`[ABCD1234]`), anything inside a resolution, codec or audio
@@ -629,22 +650,27 @@ A person picks a copy by hand; nothing is ever picked automatically.
     of the next (`UFC/333/video.mkv`); one number is tolerated when the stored name has none, two
     different ones are not.
   - *Pairs*: `vs`, `v`, `versus`, `x`, a spaced hyphen. Each side alone, cleaned of league, series,
-    date, part, round and technical words at both ends: a club resolving to another team of the
+    date, part, round and technical words at both ends and cut at the next separator: a club
+    resolving to another team of the
     league contradicts even if the other side is right; a fighter does when the side's last word
-    is the surname of a fighter in another stored event within a year and not of this event; a
+    is the surname of a fighter in another stored event within a year and not of this event, or
+    of a fighter of this event behind another given name or initial (`names::same_fighter`; "Alex" and "Alexander" are one); a
     side that resolves to nobody (given names, initials) is tolerated. No shared words is never a
     contradiction by itself.
   - *Parts* (fight cards): prelims, prelim, preliminary card, preliminaries, early prelims, early
     preliminary card, main card, main event (a single bout), full event, full card, complete,
     and the Spanish and Portuguese forms (preliminares, cartelera preliminar, cartelera
     principal, estelar, card principal, card preliminar); any part other than the one picked,
-    whole event included in both directions, or two in one name, contradicts. Golf: a round number
-    must be the round picked. Team sports: `Round 12`, `Matchweek 9` are a competition round,
+    whole event included in both directions, or two in one name, contradicts ("Full HD" is a
+    picture size, not a part). Golf: a round number, or a day from 1 to 4, must be the round
+    picked, and a date beside it must be that round's day, give or take one. Team sports: `Round 12`, `Matchweek 9` are a competition round,
     compared with the stored round if there is one, never a part.
   - *Markers*: the shoulder words and the multi-word shoulder sequences of the release parser
     (`Press Conference`, `Weigh In`, `Post Fight`, ...), non-event words, and season-and-episode
     patterns (`S01E02`, `S01.E02`, `S01 E02`, `1x02`, `Episode 2`, `Ep 2`).
-  - *Other competitions* (catalogue aliases not part of the event's own name), other sports'
+  - *Other competitions* (catalogue aliases not part of the event's own name; "LIV" is Liverpool
+    when it is the code of one of the event's teams, and only as one side of the name's one pair
+    with the other team), other sports'
     labels, and for golf a known major that is not the event's own.
   Component boundaries are hard (no date, season or pair runs across one); every folder of every
   entry is judged, the base name only of a video. Videos are counted over every extension the code
@@ -727,11 +753,13 @@ own title carries, and a wrong file under an event is the failure it exists to a
   only `likely` (one uploader and two cards are all the evidence): beside a prelims file of the
   same uploader it is sure, beside an explicit "Main Card" file it is the whole event. A rematch
   numeral ("Walker 2") that the schedule does not state is `likely`, unless the store holds an
-  earlier meeting of the pair. With neither number nor names, only a date in the title and no
+  earlier meeting of the pair. A given name written as an initial ("A. Pereira") has to be the
+  first letter of the stored one, and is `likely` then.
+  With neither number nor names, only a date in the title and no
   other card within a day, or the card's place ("PFL Tampa"), give a `likely`.
 - **A golf tournament** needs its name (all of the title's name words are the event's) and a day
   inside it (the source's end date is early by an evening, so the last day is allowed), and `Day N`
-  must agree with the date.
+  must agree with the date. A title with no round answers a request for no round.
 - **The contract of phases C and D: no recommendation, no assurance.** Six rounds did not make
   a `sure` that automation can trust, and nothing automatic exists yet. The matcher keeps its
   internal `sure` / `likely` and every reason, exactly as below (the automatic phase will need

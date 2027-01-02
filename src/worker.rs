@@ -1138,6 +1138,7 @@ async fn search_missing(
     now: OffsetDateTime,
 ) -> Result<CommandOutcome> {
     let index = st.index();
+    let scope = scope.map(|s| index.canonical(s));
     let wanted = st
         .store
         .with({
@@ -1165,10 +1166,7 @@ async fn search_missing(
         .collect();
     let mut groups: BTreeMap<String, (MediaId, Option<String>)> = BTreeMap::new();
     for w in wanted {
-        if let Some(s) = scope
-            && w.media_id != s
-            && w.target != s
-        {
+        if scope.is_some_and(|s| !w.is_in(s)) {
             continue;
         }
         if w.last_search_at
@@ -1182,7 +1180,9 @@ async fn search_missing(
         }
         let unit = match w.target {
             MediaId::Episode(k, s, _)
-                if !held_seasons.contains(&(w.media_id, s))
+                // (asked for by itself, an episode is not searched with its season)
+                if scope != Some(w.target)
+                    && !held_seasons.contains(&(w.media_id, s))
                     // Coexistence: a season is searched as a whole only when all of it is
                     // adopted here; otherwise its adopted episodes are searched one by one.
                     && crate::downloads::not_adopted(st, &[MediaId::Season(k, s)]).is_none() =>
@@ -1353,6 +1353,25 @@ pub fn settle_request(
         "UPDATE requests SET state = ?2, last_result = ?3, updated_at = ?4 WHERE target = ?1 AND state = 'active'",
         params![target.to_string(), state, result, ts(now)],
     )?;
+    Ok(())
+}
+
+/// Ends every active request for something `ended` accepts.
+pub fn cancel_requests(
+    c: &Connection,
+    ended: impl Fn(MediaId) -> bool,
+    why: &str,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let mut stmt = c.prepare("SELECT target FROM requests WHERE state = 'active'")?;
+    let targets: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for t in targets.iter().filter_map(|t| t.parse().ok()) {
+        if ended(t) {
+            settle_request(c, t, "cancelled", why, now)?;
+        }
+    }
     Ok(())
 }
 

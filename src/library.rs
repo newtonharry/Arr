@@ -773,14 +773,24 @@ pub fn not_adopted_now(
     let mut stmt = c.prepare(
         "SELECT monitored FROM episodes WHERE series_id = ?1 AND season = ?2 AND number = ?3",
     )?;
+    let mut unlisted = c.prepare(
+        "SELECT monitored FROM seasons WHERE series_id = ?1 AND season = ?2
+         AND NOT EXISTS (SELECT 1 FROM episodes WHERE series_id = ?1 AND season = ?2)",
+    )?;
     for t in covers {
         match *t {
             // As in the index check: a listed episode must be monitored; one the stored list
-            // does not know yet is covered by its monitored series.
+            // does not know yet is covered by its monitored series. When none of its season is
+            // listed, a stop of that season shows only on the season itself.
             MediaId::Episode(_, s, e) => {
-                let m: Option<bool> = stmt
+                let mut m: Option<bool> = stmt
                     .query_row(params![key, s, e], |r| r.get(0))
                     .optional()?;
+                if m.is_none() {
+                    m = unlisted
+                        .query_row(params![key, s], |r| r.get(0))
+                        .optional()?;
+                }
                 if m == Some(false) {
                     return Ok(Some(format!("{t} is no longer monitored here")));
                 }
@@ -790,6 +800,28 @@ pub fn not_adopted_now(
         }
     }
     Ok(None)
+}
+
+/// From the stored rows: whether `target` (a movie, a season or an episode) is still acquired
+/// here. A season is while any of its episodes is; when none is listed, its own flag decides.
+pub fn still_wanted(c: &Connection, target: MediaId) -> Result<bool> {
+    let (title, covers) = match target {
+        MediaId::Season(k, _) => (MediaId::Series(k), vec![]),
+        MediaId::Episode(k, _, _) => (MediaId::Series(k), vec![target]),
+        other @ (MediaId::Movie { .. } | MediaId::Series(_) | MediaId::Event(_)) => (other, vec![]),
+    };
+    if not_adopted_now(c, title, &covers)?.is_some() {
+        return Ok(false);
+    }
+    let MediaId::Season(_, season) = target else {
+        return Ok(true);
+    };
+    Ok(c.query_row(
+        "SELECT COALESCE(SUM(monitored) > 0, (SELECT monitored FROM seasons WHERE series_id = ?1 AND season = ?2), 1)
+         FROM episodes WHERE series_id = ?1 AND season = ?2",
+        params![title.to_string(), season],
+        |r| r.get(0),
+    )?)
 }
 
 /// Stops managing an item (unmonitored, hidden from library views). Files, history and
@@ -1246,6 +1278,15 @@ pub struct Wanted {
     pub last_search_at: Option<String>,
     pub next_search_at: Option<String>,
     pub search_failures: i64,
+}
+
+impl Wanted {
+    /// Whether this unit is part of `scope` (a canonical id: a title, a season or an episode).
+    pub fn is_in(&self, scope: MediaId) -> bool {
+        self.media_id == scope
+            || self.target == scope
+            || matches!((scope, self.target), (MediaId::Season(k, n), MediaId::Episode(k2, n2, _)) if k == k2 && n == n2)
+    }
 }
 
 fn aired(date: Option<&str>, now: OffsetDateTime) -> bool {
