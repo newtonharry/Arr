@@ -346,6 +346,34 @@ async fn scheduled_mass_missing_is_held_back_but_explicit_rescan_applies() {
 }
 
 #[tokio::test]
+async fn a_file_replaced_in_place_counts_once_towards_the_mass_missing_guard() {
+    let e = start_exec(ExecOptions::default()).await;
+    // With the five episodes of the standard library: fifteen recorded files.
+    let path = |n| format!("Scan Show/Season 1/Scan.Show.S01E{n:02}.720p.HDTV.x264-GRP.mkv");
+    for n in 1..=10 {
+        write_media(&e.tv, &path(n), &mkv(1));
+    }
+    e.add("series:tvdb:999200").await;
+    let files = || -> i64 {
+        let sql = "SELECT COUNT(*) FROM files WHERE present = 1 AND media_id LIKE 'series:%'";
+        e.state
+            .store
+            .blocking(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+            .unwrap()
+    };
+    assert_eq!(files(), 15);
+    for n in 1..=5 {
+        write_media(&e.tv, &path(n), &mkv(2));
+    }
+    let report = arr::scan::scan(&e.state, time::OffsetDateTime::now_utc(), false)
+        .await
+        .unwrap();
+    let tv = &report[1];
+    assert_eq!((tv.status, tv.added, tv.retired), ("ok", 5, 5), "{tv:?}");
+    assert_eq!(files(), 15);
+}
+
+#[tokio::test]
 async fn scan_keeps_a_franchise_prefixed_alias_file_and_never_attributes_wrong_names() {
     let e = start_exec(ExecOptions::default()).await;
     e.add_movie(
