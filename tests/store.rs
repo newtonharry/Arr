@@ -449,3 +449,30 @@ async fn schema_3_columns_added_later_are_migrated_in_place() {
     // Idempotent.
     Store::open(&db).unwrap();
 }
+
+#[test]
+fn several_can_open_an_empty_database_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..20 {
+        let path = dir.path().join(format!("{n}.db"));
+        arr::fsutil::write_new_private_file(&path, b"").unwrap();
+        // (several that switch one file to WAL at once can't wait for each other)
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.pragma_update(None, "journal_mode", "WAL").unwrap();
+        drop(c);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        Store::open(&path).map(|_| ())
+                    })
+                })
+                .collect();
+            for one in all {
+                one.join().unwrap().unwrap();
+            }
+        });
+    }
+}

@@ -313,7 +313,13 @@ fn ensure_column(c: &Connection, table: &str, column: &str, decl: &str) -> Resul
 /// The schema version the database records: none in a new one, an error for one this build
 /// does not know.
 fn schema_version(c: &Connection) -> Result<Option<String>> {
-    if !c.table_exists(None, "meta")? {
+    // (a query, not `table_exists`: that can answer from what this connection read before)
+    let created: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !created {
         return Ok(None);
     }
     let version: Option<String> = c
