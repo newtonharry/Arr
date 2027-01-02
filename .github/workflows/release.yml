@@ -44,7 +44,8 @@ jobs:
             target
           key: release-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        # arr-background is only for Windows.
+        run: cargo build --release --locked --target ${{ matrix.target }} ${{ !matrix.exe && '--bin arr' || '' }}
       - name: Smoke test
         if: matrix.target != 'x86_64-apple-darwin'
         run: target/${{ matrix.target }}/release/arr${{ matrix.exe }} --version

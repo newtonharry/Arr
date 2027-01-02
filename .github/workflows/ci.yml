@@ -37,7 +37,7 @@ jobs:
       # install.sh and uninstall.sh as a user runs them (sudo, systemd), with remote access.
       - name: Installer
         run: |
-          cargo build --release --locked
+          cargo build --release --locked --bin arr
           sh tests/installer/linux.sh
       # Starting at boot, with stand-ins for what only a Mac or an administrator has (launchd,
       # sudo, loginctl): which kind of install is chosen, when a password may be asked for, and
@@ -79,15 +79,13 @@ jobs:
             ~/.cargo/git
             target
           key: ci-macos-${{ hashFiles('Cargo.lock') }}
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked --bin arr
       - name: Installer
         run: sh tests/installer/macos.sh
 
   windows:
     runs-on: windows-2025
     steps:
-      # Keep LF line endings: tests compare files byte for byte.
-      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - name: Install Rust and FFmpeg
         run: |
