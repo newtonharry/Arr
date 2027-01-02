@@ -839,3 +839,74 @@ async fn a_slow_pass_still_gives_a_late_add_its_full_grace_period() {
         "the late torrent is removed once the client lists it"
     );
 }
+
+/// With one download slot, two adds waiting for an answer fill the engine's hard limit. They
+/// are settled first, however many queued grabs wait for a slot beside them: those of the same
+/// second, or older ones put back in the queue.
+#[tokio::test]
+async fn adds_awaiting_an_answer_are_settled_before_a_full_queue_is_looked_at() {
+    for queued_at in ["2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z"] {
+        let mut e = start_exec(ExecOptions {
+            library: false,
+            ..Default::default()
+        })
+        .await;
+        let path = e.dir.join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let one = text.replace("[embedded]\n", "[embedded]\nmax_active_downloads = 1\n");
+        assert_ne!(one, text);
+        std::fs::write(&path, one).unwrap();
+        e.restart().await;
+        let save = e.fake.lock().unwrap().save_path.clone();
+        for n in 0..22 {
+            let (state, at) = if n < 20 {
+                ("queued", queued_at)
+            } else {
+                ("unconfirmed", "2026-01-02T00:00:00Z")
+            };
+            let (hash, save2) = (format!("{n:040x}"), save.clone());
+            if state == "unconfirmed" {
+                // The client took the add: it only has to be asked.
+                e.fake.lock().unwrap().torrents.insert(
+                    hash.clone(),
+                    arr::client::fake::FakeTorrent {
+                        hash: hash.clone(),
+                        name: "t".into(),
+                        category: "um-movies".into(),
+                        tags: "unified-media".into(),
+                        save_path: save.clone(),
+                        state: "downloading".into(),
+                        progress: 0.0,
+                        files: vec![],
+                        ratio: 0.0,
+                        ratio_limit: -2.0,
+                        seeding_time: 0,
+                        seeding_time_limit: -2,
+                        priorities: vec![],
+                        speed: 0,
+                    },
+                );
+            }
+            e.state
+                .store
+                .blocking(move |c| {
+                    c.execute(
+                        "INSERT INTO grabs (id, media_id, target, release_ref, info_hash, title, category, save_path, remove_completed, remove_failed, origin, payload_kind, payload, state, active, next_attempt_at, created_at, updated_at) VALUES (?1, 'movie:tmdb:603', 'movie:tmdb:603', ?1, ?2, 't', 'um-movies', ?3, 0, 0, 'automatic', 'magnet', CAST('magnet:?xt=urn:btih:' || ?2 AS BLOB), ?4, 1, ?5, ?5, ?5)",
+                        [format!("g_{n:02}"), hash, save2, state.into(), at.into()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        e.tick().await;
+        for n in 0..22 {
+            let g = e.grab_row(&format!("g_{n:02}"));
+            let want = if n < 20 { "queued" } else { "downloading" };
+            assert_eq!(
+                g.state, want,
+                "{n}, queued at {queued_at}: {:?}",
+                g.last_error
+            );
+        }
+    }
+}

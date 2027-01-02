@@ -1859,7 +1859,8 @@ pub async fn submit_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
     let now_s = ts(now);
     let due = st
         .store
-        .with(move |c| select(c, "active = 1 AND state IN ('queued', 'unconfirmed') AND next_attempt_at <= ?1 ORDER BY created_at LIMIT 20", &[&now_s]))
+        // (those awaiting an answer first: they can hold the slots the queued ones wait for)
+        .with(move |c| select(c, "active = 1 AND state IN ('queued', 'unconfirmed') AND next_attempt_at <= ?1 ORDER BY state = 'queued', created_at, rowid LIMIT 20", &[&now_s]))
         .await?;
     retry_late_adds(st, &qb, now).await?;
     let mut confirmed = 0;
