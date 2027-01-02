@@ -499,7 +499,9 @@ signs in with an allowed Google account.
 - Access tokens (`arr_at_...`) and refresh tokens (`arr_rt_...`) are random; only their
   SHA-256 is stored, in `oauth.sqlite` in the state directory (mode 0600), so they survive a
   restart but cannot be read from disk. Authorization codes, consent transactions and used
-  assertion ids are in memory only and are lost on restart.
+  assertion ids are in memory only and are lost on restart. At most 1000 sign-ins are kept in
+  progress; past that the oldest one has to start again. (The web app's own sign-in keeps
+  nothing until Google sends the browser back.)
 - OAuth access tokens reach `/mcp` only. The REST API refuses them, as it refuses the MCP
   token; `/mcp` still accepts the static MCP token. A refused `/mcp` request answers `401` with
   `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp"`.

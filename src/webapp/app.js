@@ -2334,6 +2334,7 @@ function movieBody() {
 
 // ---------- sign in ----------
 function showSignin(data) {
+  closeSheet(); // an open title, or its question, would cover this screen and keep it out of reach
   S.out = true; authGen++; token++; S.feedEtag = ''; S.ideasEtag = ''; dropFeed();
   clearTimeout(pollT); clearTimeout(retryT); clearTimeout(watchT); watchT = 0;
   setBanner(''); S.setup = false;
@@ -2490,10 +2491,7 @@ async function pushState() {
   if (isIos && !isStandalone()) return 'home';
   if (!canPush()) return 'none';
   if (Notification.permission === 'denied') return 'blocked';
-  try {
-    const reg = await navigator.serviceWorker.getRegistration(SW_SCOPE);
-    return reg && (await reg.pushManager.getSubscription()) ? 'on' : 'off';
-  } catch { return 'off'; }
+  try { return (await pushSub()) ? 'on' : 'off'; } catch { return 'off'; }
 }
 async function turnOn() {
   if ((await Notification.requestPermission()) !== 'granted') return Notification.permission === 'denied' ? 'blocked' : 'off';
@@ -2506,6 +2504,7 @@ async function turnOn() {
   const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(k.data.key) });
   const r = await api('/v1/notifications/subscribe', { method: 'POST', body: sub.toJSON() });
   if (!r.ok) { await sub.unsubscribe(); throw new Error('subscribe'); }
+  try { localStorage.removeItem(PUSH_LEFT_KEY); } catch { /* storage blocked: it was never set */ }
   return 'on';
 }
 async function turnOff() {
@@ -2516,6 +2515,32 @@ async function turnOff() {
     await api('/v1/notifications/subscribe', { method: 'DELETE', body: { endpoint: sub.endpoint } });
   }
   return 'off';
+}
+// Set when someone signs out here: the browser may fail to end its subscription, and it must not
+// pass to whoever signs in next. Turning notifications on clears it.
+const PUSH_LEFT_KEY = 'arr.pushLeft';
+// The subscription this browser has for the person signed in, if any. Never asks for one.
+async function pushSub() {
+  try { if (localStorage.getItem(PUSH_LEFT_KEY)) return null; } catch { /* storage blocked: go by the browser */ }
+  return browserSub();
+}
+async function browserSub() {
+  if (!canPush()) return null;
+  const reg = await navigator.serviceWorker.getRegistration(SW_SCOPE);
+  return reg ? reg.pushManager.getSubscription() : null;
+}
+// Arr sends a device notifications only while the sign-in they were turned on with lasts, and the
+// browser keeps its subscription for longer. So each start hands it over again, for this sign-in.
+async function keepPush() {
+  try {
+    const sub = await pushSub();
+    if (sub) await api('/v1/notifications/subscribe', { method: 'POST', body: sub.toJSON() });
+  } catch { /* the next start does it */ }
+}
+// Signed out: whoever signs in next on this device chooses for themselves.
+async function dropPush() {
+  try { localStorage.setItem(PUSH_LEFT_KEY, '1'); } catch { /* storage blocked: ending it has to do */ }
+  try { const sub = await browserSub(); if (sub) await sub.unsubscribe(); } catch { /* Arr has forgotten it already */ }
 }
 const NOTIFY_TEXT = {
   on: 'On', off: 'Off',
@@ -2848,7 +2873,10 @@ function Footer() {
 }
 async function signOut() {
   authGen++; dropFeed();
-  try { await api('/signout', { method: 'POST' }); } catch { /* signed out anyway */ }
+  let done = false;
+  try { done = (await api('/signout', { method: 'POST' })).ok; } catch (e) { done = e.message === 'signed out'; }
+  if (!done) { setBanner("Couldn't sign you out. Try again."); return; }
+  await Promise.race([dropPush(), new Promise((ok) => setTimeout(ok, 3000))]); // the push service may not answer
   location.hash = ''; location.reload();
 }
 
@@ -2967,6 +2995,7 @@ function start() {
   // The feed also says whether TMDB is used, which the footer credit needs on every screen.
   if (!onHome()) loadFeed();
   if (!U.checkedAt) loadUpdate();
+  keepPush();
 }
 async function boot2() {
   try {

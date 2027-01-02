@@ -955,8 +955,16 @@ Arr checks the web app's feed once a minute and pushes "*Title* is ready to watc
 new item in Arrived and "*Title* needs you" for each new item in Needs you, as an encrypted
 (RFC 8291 `aes128gcm`) message with a VAPID (RFC 8292) `Authorization` header. The message is
 `{"title", "body", "url"}`. The first pass after the feature is first used only records what
-is there. A subscription the push service answers `404` or `410` for is dropped. The service
-worker is served at `/app/sw.js` (scope `/app/`).
+is there. A subscription the push service answers `404` or `410` for is dropped. A message that
+could not be delivered (no connection, `408`, `429` or a server error) is tried again after 1, 5
+and 15 minutes, then 1, 3 and 6 hours, while the feed still shows its item; any other refusal is
+final. The service worker is served at `/app/sw.js` (scope `/app/`).
+
+A subscription lasts as long as the sign-in it was sent with. Signing out drops it at once; when
+the session expires, or its address is taken off `allowed_emails` (and Arr restarted), nothing
+more is sent to it and it is dropped at the next pass. Other devices of the same person are not
+affected. At each start the web app sends the subscription its browser still has, so
+notifications go on after signing in again.
 
 ### Update, app settings and health
 
