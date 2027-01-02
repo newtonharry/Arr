@@ -20,7 +20,7 @@ use crate::ids::MediaId;
 use crate::import::rfc3339;
 use crate::library;
 use crate::paths;
-use crate::probe::{self, Probe};
+use crate::probe::{self, Probe, ProbeError};
 use crate::quality::Quality;
 use crate::release::{self, Numbering, Revision};
 use crate::settings::{MediaKind, MediaManagement};
@@ -231,6 +231,15 @@ fn confined(root: &Path, file: Option<&Path>, apart: &[PathBuf]) -> Result<(), R
 pub struct Replacement {
     pub file_id: i64,
     pub path: String,
+    /// The owned file's size and time when it was judged: another one put there since is not
+    /// the one being replaced.
+    pub seen: Option<(u64, i64)>,
+}
+
+/// The size and time by which a changed file is noticed; `None` when it cannot be looked at.
+fn size_and_time(p: &Path) -> Option<(u64, i64)> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    Some((m.len(), crate::fsutil::mtime(&m)))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -573,7 +582,11 @@ pub fn select(
                     .existing
                     .as_ref()
                     .and_then(|ev| ev.path.clone())
-                    .map(|path| Replacement { file_id: 0, path });
+                    .map(|path| Replacement {
+                        file_id: 0,
+                        path,
+                        seen: None,
+                    });
                 planned.push(Planned {
                     source: local_save.join(rel),
                     rel: rel.clone(),
@@ -661,10 +674,11 @@ pub fn select(
                         existing.iter().map(|ev| ev.path.as_ref()).collect();
                     match (all_replace, paths.len(), existing.len() == eps.len()) {
                         (true, 1, true) => {
-                            replace = existing[0]
-                                .path
-                                .clone()
-                                .map(|path| Replacement { file_id: 0, path });
+                            replace = existing[0].path.clone().map(|path| Replacement {
+                                file_id: 0,
+                                path,
+                                seen: None,
+                            });
                         }
                         _ => {
                             skipped.push(Skipped {
@@ -737,7 +751,6 @@ pub enum Outcome {
     NotReady,
 }
 
-/// Imports every due completed grab (bounded per pass).
 /// What an error from the download client says at import time: for a sport grab the typed
 /// reason (sign-in failed, unreachable, ...; the client's text goes to the log), for any other
 /// the label and the error as before.
@@ -755,9 +768,11 @@ fn client_blocked(g: &Grab, label: &str, e: &crate::upstream::UpstreamError) -> 
 
 /// A place the import can be made to stop dead, for tests of crash recovery: `(grab id, point)`.
 /// The points are `after_stage`, `after_backup` (a replaced file moved aside, before the journal
-/// says so), `after_link` (published but the staged copy not yet removed), `after_published`,
-/// `after_commit` and `before_apply`. Stopping there leaves exactly what a
-/// crash at that line leaves: the import's own writes so far, and the grab `importing`.
+/// says so), `after_claim` (the name taken, before the rename onto it), `after_link` (published
+/// but the staged copy not yet removed), `after_published`, `after_commit` and `before_apply`.
+/// Stopping there leaves exactly what a crash at that line leaves: the import's own writes so
+/// far, and the grab `importing`. Two stop nothing: with `no_hard_links` the library behaves like
+/// a drive that has none, and with `no_restore` a moved-aside original cannot be put back.
 #[doc(hidden)]
 pub static CRASH_AT: std::sync::Mutex<Vec<(String, &'static str)>> =
     std::sync::Mutex::new(Vec::new());
@@ -812,15 +827,17 @@ async fn still_ours(st: &AppState, id: &str) -> Result<bool> {
         .await
 }
 
+/// Imports every due completed grab, and tries blocked ones whose backoff has passed again
+/// (bounded per pass).
 pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
     let now_s = rfc3339(now);
     // A grab whose import lease ran out is not being imported (imports run one at a time, in
-    // the worker): it goes back to `completed` and is tried again now, not only after a restart.
+    // the worker): it goes back to what it was and is tried again now, not only after a restart.
     let n2 = now_s.clone();
     st.store
         .with(move |c| {
             c.execute(
-                "UPDATE grabs SET state = 'completed', lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE state = 'importing' AND lease_until <= ?1",
+                "UPDATE grabs SET state = CASE WHEN last_error IS NULL THEN 'completed' ELSE 'import_blocked' END, lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE state = 'importing' AND lease_until <= ?1",
                 [n2],
             )?;
             Ok(())
@@ -831,7 +848,9 @@ pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
         .with(move |c| {
             downloads::select(
                 c,
-                "state = 'completed' AND next_attempt_at <= ?1 ORDER BY completed_at LIMIT 5",
+                // (finished downloads first: blocked imports being tried again, however many,
+                // never hold them up)
+                "state IN ('completed', 'import_blocked') AND next_attempt_at <= ?1 ORDER BY state = 'import_blocked', CASE state WHEN 'completed' THEN completed_at ELSE next_attempt_at END LIMIT 5",
                 &[&now_s],
             )
         })
@@ -843,14 +862,14 @@ pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
             Ok(false) => {}
             Err(e) => {
                 // An error part way (the database refusing a write) leaves the grab
-                // `importing`: it goes back to `completed`, tried again after a while.
+                // `importing`: it goes back to what it was, tried again after a while.
                 let (id, owner) = (g.id.clone(), st.worker.instance.clone());
                 let (n, retry) = (rfc3339(now), rfc3339(now + Duration::from_secs(300)));
                 let _ = st
                     .store
                     .with(move |c| {
                         c.execute(
-                            "UPDATE grabs SET state = 'completed', lease_owner = NULL, lease_until = NULL, next_attempt_at = ?3, updated_at = ?4 WHERE id = ?1 AND state = 'importing' AND lease_owner = ?2",
+                            "UPDATE grabs SET state = CASE WHEN last_error IS NULL THEN 'completed' ELSE 'import_blocked' END, lease_owner = NULL, lease_until = NULL, next_attempt_at = ?3, updated_at = ?4 WHERE id = ?1 AND state = 'importing' AND lease_owner = ?2",
                             params![id, owner, retry, n],
                         )?;
                         Ok(())
@@ -877,7 +896,7 @@ async fn import_one(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<bool
         st.store
             .with(move |c| {
                 Ok(c.execute(
-                    "UPDATE grabs SET state = 'importing', lease_owner = ?2, lease_until = ?3 WHERE id = ?1 AND state = 'completed'",
+                    "UPDATE grabs SET state = 'importing', lease_owner = ?2, lease_until = ?3 WHERE id = ?1 AND state IN ('completed', 'import_blocked')",
                     params![id, owner, until],
                 )?)
             })
@@ -898,6 +917,15 @@ async fn import_one(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<bool
             Outcome::Blocked(R::Internal.encode())
         }
         Err(e) => Outcome::Blocked(format!("{e:#}")),
+    };
+    // A blocked import had its whole download: a torrent that is not ready now (its drive is
+    // away, or it is being checked) is waited for. Back among the downloads, it would be failed
+    // and blocklisted for the time it has already been in trouble.
+    let outcome = match outcome {
+        Outcome::NotReady if g.state == "import_blocked" => {
+            Outcome::Blocked(g.last_error.clone().unwrap_or_default())
+        }
+        o => o,
     };
     if matches!(outcome, Outcome::Imported { .. }) && failpoint(&g.id, "before_apply").is_err() {
         return Ok(false);
@@ -998,7 +1026,9 @@ async fn apply(st: &AppState, g: &Grab, outcome: Outcome, now: OffsetDateTime) -
                     Ok(())
                 })
                 .await?;
-            if g.last_error.as_deref() != Some(reason.as_str()) {
+            // (the same reason at every retry is one event, whatever numbers it names now)
+            let plain = |s: &str| s.replace(|c: char| c.is_ascii_digit(), "");
+            if g.last_error.as_deref().map(plain) != Some(plain(&reason)) {
                 let (media_s, target_s, gid) =
                     (g.media_id.to_string(), g.target.to_string(), g.id.clone());
                 let at = rfc3339(now);
@@ -1289,9 +1319,17 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
     // example the native app) put into the item's folder since the last scan is recognised
     // now, so this download never adds a second copy. Covered targets are then skipped, or
     // the grab waits as import_blocked; revision replacements still see the owned file.
-    if let Err(e) = crate::scan::scan_item(st, g.media_id, now).await {
+    let unseen = match crate::scan::scan_item(st, g.media_id, now).await {
+        // (the folder, or part of it, could not be looked at: what it holds is not known)
+        Ok(v) if v["status"] == "incomplete" || v["status"] == "unavailable" => {
+            Some(v["detail"].as_str().unwrap_or("incomplete").to_string())
+        }
+        Ok(_) => None,
+        Err(e) => Some(format!("{e:#}")),
+    };
+    if let Some(why) = unseen {
         return Ok(Outcome::Blocked(format!(
-            "the destination folder could not be reconciled before importing: {e:#}"
+            "the destination folder could not be reconciled before importing: {why}"
         )));
     }
     let item = match item_info(st, g, &mm) {
@@ -1411,30 +1449,40 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
                 .and_then(|q| crate::decision::revision_rule(ev.as_ref(), q, grab_revision))
         };
         let (path, ms) = (r.path.clone(), media_s.clone());
-        let row: Option<(i64, Vec<String>)> = st
+        type Row = (i64, Option<i64>, Option<i64>, Vec<String>);
+        let row: Option<Row> = st
             .store
             .with(move |c| {
-                let id: Option<i64> = c
+                let file: Option<(i64, Option<i64>, Option<i64>)> = c
                     .query_row(
-                        "SELECT id FROM files WHERE media_id = ?1 AND path = ?2 AND present = 1",
+                        "SELECT id, size, mtime FROM files WHERE media_id = ?1 AND path = ?2 AND present = 1",
                         params![ms, path],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                let Some(id) = id else { return Ok(None) };
+                let Some((id, size, mtime)) = file else {
+                    return Ok(None);
+                };
                 let mut stmt = c.prepare("SELECT target FROM file_targets WHERE file_id = ?1")?;
                 let targets = stmt
                     .query_map([id], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(Some((id, targets)))
+                Ok(Some((id, size, mtime, targets)))
             })
             .await?;
-        let covered = row.as_ref().is_some_and(|(_, t)| {
+        let covered = row.as_ref().is_some_and(|(.., t)| {
             t.iter()
                 .all(|x| p.targets.iter().any(|y| y.to_string() == *x))
         });
         match (check, row) {
-            (Ok(()), Some((id, _))) if covered => r.file_id = id,
+            (Ok(()), Some((id, size, mtime, _))) if covered => {
+                r.file_id = id;
+                // What was judged is the file as recorded: one swapped in since the scan looked
+                // is not it. (What the record does not say is taken from the disk.)
+                r.seen = size_and_time(&root.join(&r.path)).filter(|(s, t)| {
+                    size.is_none_or(|x| x as u64 == *s) && mtime.is_none_or(|x| x == *t)
+                });
+            }
             (Err(e), _) => {
                 return Ok(Outcome::Blocked(format!(
                     "revision replacement of {} refused at import: {e}",
@@ -1518,7 +1566,14 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
                 probes.push(pr);
                 ok_planned.push(p);
             }
-            Err(e) => media_failures.push(format!("{}: {e}", p.rel)),
+            // ffprobe itself in trouble says nothing about the download: never blocklist for it.
+            Err(ProbeError::Tool(e)) => {
+                return Ok(Outcome::Blocked(format!(
+                    "{}: the file could not be checked: {e}",
+                    p.rel
+                )));
+            }
+            Err(ProbeError::Media(e)) => media_failures.push(format!("{}: {e}", p.rel)),
         }
     }
     if ok_planned.is_empty() {
@@ -1799,7 +1854,11 @@ async fn import_event(
     }
     let pr = match probe::run(&lib.ffprobe, &canonical, lib.probe_timeout).await {
         Ok(pr) => pr,
-        Err(err) => {
+        Err(ProbeError::Tool(err)) => {
+            tracing::warn!(grab = %g.id, "sport download could not be checked: {err}");
+            return Ok(Outcome::Blocked(R::ProbeFailed.encode()));
+        }
+        Err(ProbeError::Media(err)) => {
             tracing::warn!(grab = %g.id, "sport download failed the media probe: {err}");
             return Ok(Outcome::Failed("invalid_media", R::NotPlayable.encode()));
         }
@@ -2255,6 +2314,52 @@ fn rollback_staged(
     Ok(())
 }
 
+/// Puts the staged file in place on a drive without hard links (exFAT, some network and FUSE
+/// drives). The name is claimed with a new empty file, which fails when anything is there, and
+/// the rename replaces only that. Once the name is ours, and not before, what tells the file from
+/// anyone else's after a crash is journaled: its time, as such a drive can number its files anew
+/// each time it is mounted. (A stop in between leaves an empty file, which recovery keeps.)
+fn place_by_rename(
+    store: &crate::store::Store,
+    g: &Grab,
+    s: &Staged,
+) -> Result<std::io::Result<()>, FileError> {
+    let mtime = match std::fs::symlink_metadata(&s.staged) {
+        Ok(m) => crate::fsutil::mtime(&m),
+        Err(e) => return Ok(Err(e)),
+    };
+    store.blocking(|c| {
+        c.execute(
+            "UPDATE import_journal SET staged_ino = NULL WHERE id = ?1",
+            [s.journal],
+        )?;
+        Ok(())
+    })?;
+    if let Err(e) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&s.dest)
+    {
+        return Ok(Err(e));
+    }
+    let unclaim = || {
+        if std::fs::symlink_metadata(&s.dest).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(&s.dest);
+        }
+    };
+    store
+        .blocking(|c| {
+            c.execute(
+                "UPDATE import_journal SET placed_mtime = ?2 WHERE id = ?1",
+                params![s.journal, mtime],
+            )?;
+            Ok(())
+        })
+        .inspect_err(|_| unclaim())?;
+    failpoint(&g.id, "after_claim")?;
+    Ok(std::fs::rename(&s.staged, &s.dest).inspect_err(|_| unclaim()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish(
     store: &crate::store::Store,
@@ -2273,6 +2378,11 @@ fn publish(
         paths::check_no_symlinks(root, &old).map_err(FileError::Blocked)?;
         match std::fs::symlink_metadata(&old) {
             Ok(m) if m.file_type().is_file() => {
+                if r.seen != Some((m.len(), crate::fsutil::mtime(&m))) {
+                    let why = format!("{} changed during the import; not replaced", r.path);
+                    rollback_staged(store, s.journal, &s.staged, &why)?;
+                    return Err(FileError::Blocked(why));
+                }
                 // Where the original goes and which file it is are journaled before it moves,
                 // so a crash (or a database error) right after the move still restores it. A
                 // rename keeps the file's identity. (A random token: never another's name.)
@@ -2293,6 +2403,19 @@ fn publish(
                 })?;
                 failpoint(&g.id, "after_backup")?;
                 store.blocking(|c| journal_set(c, s.journal, "backed_up", None))?;
+                // What was moved is looked at again: another file can have taken the name between
+                // the look above and the move.
+                if size_and_time(&b) != r.seen {
+                    let why = format!("{} changed during the import; not replaced", r.path);
+                    if let Err(e) = put_back(&b, &old) {
+                        let _ = std::fs::remove_file(&s.staged);
+                        let why = format!("{why}; then it could not be put back: {e:#}");
+                        store.blocking(|c| journal_set(c, s.journal, "backed_up", Some(&why)))?;
+                        return Err(FileError::Blocked(why));
+                    }
+                    rollback_staged(store, s.journal, &s.staged, &why)?;
+                    return Err(FileError::Blocked(why));
+                }
                 backup = Some(b);
             }
             Ok(_) => {
@@ -2315,12 +2438,31 @@ fn publish(
         store.blocking(|c| journal_set(c, s.journal, "rolled_back", Some(&why)))?;
         return Err(FileError::Blocked(why));
     }
-    if let Err(e) = std::fs::hard_link(&s.staged, &s.dest) {
-        // Restore the original before reporting.
-        if let (Some(b), Some(r)) = (&backup, &p.replace) {
-            let _ = std::fs::rename(b, root.join(&r.path));
-        }
+    let linked = match failpoint(&g.id, "no_hard_links") {
+        Ok(()) => std::fs::hard_link(&s.staged, &s.dest),
+        Err(_) => Err(std::io::ErrorKind::Unsupported.into()),
+    };
+    let placed = match linked {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => place_by_rename(store, g, s)?,
+        r => r,
+    };
+    if let Err(e) = placed {
         let _ = std::fs::remove_file(&s.staged);
+        // Restore the original before reporting. While it cannot go back, the row stays
+        // unfinished: the next attempt, or a restart, tries again.
+        if let (Some(b), Some(r)) = (&backup, &p.replace)
+            && let Err(why) = failpoint(&g.id, "no_restore")
+                .map_err(|_| anyhow::anyhow!("stopped for a test"))
+                .and_then(|()| put_back(b, &root.join(&r.path)))
+        {
+            let why = format!(
+                "cannot publish {}: {}; then the original could not be put back: {why:#}",
+                s.dest.display(),
+                e.kind()
+            );
+            store.blocking(|c| journal_set(c, s.journal, "backed_up", Some(&why)))?;
+            return Err(FileError::Blocked(why));
+        }
         store.blocking(|c| {
             journal_set(
                 c,
@@ -2433,14 +2575,44 @@ fn publish(
     })?;
     failpoint(&g.id, "after_commit")?;
     if let Some(b) = backup {
-        let _ = std::fs::remove_file(&b);
-        store.blocking(|c| journal_set(c, s.journal, "backup_removed", None))?;
+        match std::fs::remove_file(&b) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                // The row stays `committed`: the next start tries again.
+                tracing::warn!("cannot remove the replaced file {}: {e}", b.display());
+            }
+            _ => store.blocking(|c| journal_set(c, s.journal, "backup_removed", None))?,
+        }
     }
     Ok(())
 }
 
+/// Moves a moved-aside original back to its place, never over a file that has taken it since.
+/// (A stop part way on a drive without hard links leaves an empty file at its place. That may be
+/// someone's, so it is reported like any other and the original stays kept.)
+fn put_back(backup: &Path, original: &Path) -> Result<()> {
+    let kept = || format!("the original is kept as {}", backup.display());
+    let moved = match crate::trash::move_no_clobber(backup, original) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let id = |p: &Path| {
+                crate::fsutil::file_id(p)
+                    .with_context(|| format!("cannot look at {}", p.display()))
+                    .with_context(kept)
+            };
+            if id(backup)? != id(original)? {
+                anyhow::bail!("{}: another file is at {}", kept(), original.display());
+            }
+            // Linked back by an attempt that stopped before the backup name was removed.
+            std::fs::remove_file(backup)
+        }
+        r => r,
+    };
+    moved
+        .with_context(|| format!("cannot restore {}", original.display()))
+        .with_context(kept)
+}
+
 /// Startup recovery of interrupted imports. Uncommitted rows are rolled back: our staged or
-/// published inode is removed (only if it is still ours) and a moved-aside original is
+/// published file is removed (only if it is still ours) and a moved-aside original is
 /// restored. Committed rows with a leftover backup have it removed.
 pub fn recover(c: &Connection) -> Result<Vec<String>> {
     recover_rows(c, None)
@@ -2457,7 +2629,7 @@ const GRAB_ROWS: &str =
 fn recover_rows(c: &Connection, grab: Option<(&str, &str)>) -> Result<Vec<String>> {
     let mut notes = vec![];
     let mut stmt = c.prepare(&format!(
-        "SELECT id, root, dest, state, staged, staged_ino, replaced_path, backup, backup_ino FROM import_journal WHERE state IN ('planned', 'staged', 'backed_up', 'published', 'committed') AND (state != 'committed' OR backup IS NOT NULL) AND (?1 IS NULL OR {GRAB_ROWS})"
+        "SELECT id, root, dest, state, staged, staged_ino, replaced_path, backup, backup_ino, size, placed_mtime FROM import_journal WHERE state IN ('planned', 'staged', 'backed_up', 'published', 'committed') AND (state != 'committed' OR backup IS NOT NULL) AND (?1 IS NULL OR {GRAB_ROWS})"
     ))?;
     let (gid, hash) = (grab.map(|g| g.0), grab.map(|g| g.1));
     let rows: Vec<JournalRow> = stmt
@@ -2472,6 +2644,8 @@ fn recover_rows(c: &Connection, grab: Option<(&str, &str)>) -> Result<Vec<String
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -2517,11 +2691,36 @@ type JournalRow = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    i64,
+    Option<i64>,
 );
+
+/// Whether this is a staging or backup name only journal row `id` can have given: it carries the
+/// row's number and a random token.
+fn own_name(p: &Path, id: i64) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.starts_with(".um-"))
+        .and_then(|n| n.split_once(&format!("-{id}-")))
+        .and_then(|(_, rest)| rest.split_once('.'))
+        .is_some_and(|(token, _)| token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 fn recover_row(
     c: &Connection,
-    (id, root, dest, state, staged, staged_ino, replaced, backup, backup_ino): JournalRow,
+    (
+        id,
+        root,
+        dest,
+        state,
+        staged,
+        staged_ino,
+        replaced,
+        backup,
+        backup_ino,
+        size,
+        placed_mtime,
+    ): JournalRow,
     ino_of: &dyn Fn(&Path) -> Result<Option<i64>>,
     notes: &mut Vec<String>,
 ) -> Result<()> {
@@ -2535,11 +2734,12 @@ fn recover_row(
         }
     };
     let root = PathBuf::from(root);
+    crate::trash::mounted(&root)?;
     let dest_abs = root.join(&dest);
     if state == "committed" {
         if let Some(b) = backup.as_deref().map(PathBuf::from)
             && let Some(ino) = ino_of(&b)?
-            && Some(ino) == backup_ino
+            && (Some(ino) == backup_ino || own_name(&b, id))
         {
             remove(&b)?;
         }
@@ -2551,33 +2751,32 @@ fn recover_row(
     }
     if let Some(sp) = staged.as_deref().map(PathBuf::from)
         && let Some(ino) = ino_of(&sp)?
-        && (staged_ino.is_none() || Some(ino) == staged_ino)
+        && (staged_ino.is_none() || Some(ino) == staged_ino || own_name(&sp, id))
     {
         remove(&sp)?;
     }
-    // Our published (or linked-before-recorded) inode is removed; anything else is kept.
-    if staged_ino.is_some() && ino_of(&dest_abs)? == staged_ino {
+    // Our published (or linked-before-recorded) file is removed; anything else is kept. One put
+    // in place by a rename is known by its size and time, or is still the empty file that
+    // claimed the name: the inode of such a drive says nothing later.
+    let ours = match placed_mtime {
+        None => staged_ino.is_some() && ino_of(&dest_abs)? == staged_ino,
+        Some(at) => {
+            ino_of(&dest_abs)?.is_some()
+                && std::fs::symlink_metadata(&dest_abs).is_ok_and(|m| {
+                    m.len() == 0
+                        || (m.len() as i64 == size && (crate::fsutil::mtime(&m) - at).abs() <= 2)
+                })
+        }
+    };
+    if ours {
         remove(&dest_abs)?;
     }
-    if let (Some(b), Some(r)) = (backup.as_deref().map(PathBuf::from), replaced.as_deref()) {
-        let original = root.join(r);
-        let free = match std::fs::symlink_metadata(&original) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(e) => {
-                return Err(
-                    anyhow::Error::new(e).context(format!("cannot look at {}", original.display()))
-                );
-            }
-            Ok(_) => false,
-        };
-        if let Some(ino) = ino_of(&b)?
-            && Some(ino) == backup_ino
-            && free
-        {
-            std::fs::rename(&b, &original)
-                .with_context(|| format!("journal {id}: cannot restore {}", original.display()))?;
-            notes.push(format!("journal {id}: restored the original {r}"));
-        }
+    if let (Some(b), Some(r)) = (backup.as_deref().map(PathBuf::from), replaced.as_deref())
+        && let Some(ino) = ino_of(&b)?
+        && (Some(ino) == backup_ino || own_name(&b, id))
+    {
+        put_back(&b, &root.join(r))?;
+        notes.push(format!("journal {id}: restored the original {r}"));
     }
     journal_set(
         c,

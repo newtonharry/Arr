@@ -769,7 +769,9 @@ pub(crate) async fn probe_pending(
     for (id, rel, quality) in todo {
         let abs = root.join(&rel);
         let result = match crate::probe::validate(&abs, &[root]) {
-            Ok(p) => crate::probe::run(&lib.ffprobe, &p, lib.probe_timeout).await,
+            Ok(p) => crate::probe::run(&lib.ffprobe, &p, lib.probe_timeout)
+                .await
+                .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
         probed += 1;

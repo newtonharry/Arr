@@ -1205,7 +1205,7 @@ impl Embedded {
         // directory to the output folder and to each file must be a real directory or file.
         for f in std::iter::once(output.clone()).chain(t.files.iter().map(|f| output.join(f))) {
             paths::check_no_symlinks(&self.cfg.download_dir, &f)
-                .map_err(|e| invalid(format_args!("{e}; nothing is written through a symlink")))?;
+                .map_err(crate::upstream::files_in_the_way)?;
         }
         // Admission. Existing files may be resumed only by an admitted, active record of this
         // torrent at the same place: one whose files the engine itself created. A record that
@@ -1221,8 +1221,8 @@ impl Embedded {
                 .iter()
                 .find(|f| std::fs::symlink_metadata(output.join(f)).is_ok())
         {
-            return Err(invalid(format_args!(
-                "{} already exists at the destination and was not created by this app's engine; existing files are never overwritten",
+            return Err(crate::upstream::files_in_the_way(format_args!(
+                "{} already exists at the destination and was not created by this app's engine",
                 f.display()
             )));
         }
@@ -1305,11 +1305,28 @@ impl Embedded {
                             Ok(())
                         })
                         .await;
+                    // What the engine made before it stopped would be in the way of the next
+                    // try. None of these files was there before, and an empty one holds nothing.
+                    for f in t.files.iter().map(|f| output.join(f)) {
+                        if std::fs::symlink_metadata(&f).is_ok_and(|m| m.is_file() && m.len() == 0)
+                        {
+                            let _ = std::fs::remove_file(&f);
+                        }
+                    }
                 }
-                Err(invalid(format_args!(
-                    "the engine refused it ({}); existing files at the destination are never overwritten",
-                    failure_kind(&e)
-                )))
+                use std::io::ErrorKind as K;
+                let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>());
+                Err(match io.map(std::io::Error::kind) {
+                    Some(K::AlreadyExists) => {
+                        crate::upstream::files_in_the_way("a file is already at the destination")
+                    }
+                    // (a name this drive cannot hold is the torrent's own)
+                    None | Some(K::InvalidInput | K::InvalidFilename) => {
+                        invalid(format_args!("the engine refused it ({})", failure_kind(&e)))
+                    }
+                    // The drive's fault, not the torrent's: tried again.
+                    Some(_) => engine_failure("adding the torrent", &e),
+                })
             }
         }
     }

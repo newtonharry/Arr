@@ -234,6 +234,7 @@ pub enum Reason {
         expected: PartKind,
     },
     NotPlayable,
+    ProbeFailed,
     WrongQuality,
     Implausible {
         why: Plausibility,
@@ -348,6 +349,7 @@ impl Reason {
             NamesNotEvent { claim } => format!("the download's own names are not this event ({})", claim.words()),
             WrongPart { said, expected } => format!("the download says it is {}, not {}", said.said(), expected.said()),
             NotPlayable => format!("no playable video for {display}"),
+            ProbeFailed => format!("ffprobe could not check the downloaded video of {display}; Arr's log says why, and it will try again"),
             WrongQuality => format!("the video for {display} is not the quality it was listed as"),
             Implausible { why } => format!(
                 "this is not the {display}: {}",
@@ -628,6 +630,7 @@ mod tests {
                 expected: PartKind::Round(3),
             },
             Reason::NotPlayable,
+            Reason::ProbeFailed,
             Reason::WrongQuality,
             Reason::Implausible {
                 why: TooShort {
@@ -712,6 +715,7 @@ mod tests {
                 | Reason::NamesNotEvent { .. }
                 | Reason::WrongPart { .. }
                 | Reason::NotPlayable
+                | Reason::ProbeFailed
                 | Reason::WrongQuality
                 | Reason::Implausible { .. }
                 | Reason::Unreadable { .. }

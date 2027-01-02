@@ -333,7 +333,9 @@ For each completed grab, and only from its own torrent:
 5. Hardlink (same filesystem and `copyUsingHardlinks`) or copy into staging; a copy is
    probed again.
 6. Check free space against `minimumFreeSpaceWhenImporting`.
-7. Publish without clobbering, then commit to the database.
+7. Publish without clobbering, then commit to the database. The staged file is hardlinked to
+   its name; on a drive without hard links (exFAT, some network drives) the name is claimed
+   with a new empty file and the staged file renamed onto that.
 
 Destinations are `Root/Folder/` or `Root/Series/Season N/`. With rename off, file names follow
 native rules: the download title plus the file's extension for single-file and
@@ -341,8 +343,9 @@ single-episode downloads, and the original file names for season packs.
 
 Each file has an `import_journal` row:
 `planned → staged → [backed_up →] published → committed [→ backup_removed]`. At startup,
-uncommitted rows are rolled back: the staged or published inode is removed only if it is
-still ours, and a moved-aside original is restored. A revision upgrade moves only the old
+uncommitted rows are rolled back: the staged or published file is removed only if it is
+still ours, and a moved-aside original is restored. While the library folder is missing or
+empty (its drive not mounted), the row waits. A revision upgrade moves only the old
 managed file aside, and deletes it after the commit. Unplayable media fails the grab
 (`invalid_media`, blocklisted) and is never owned.
 

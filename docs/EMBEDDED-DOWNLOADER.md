@@ -383,8 +383,9 @@ cargo test --locked --test embedded_parent_review --test embedded_process   # re
   - A magnet-only release gets its metadata from the peer, then is imported.
   - Invalidated counters give an unknown ratio, and a torrent-and-data cancel is refused
     `seed_criteria_unmet`.
-  - A foreign file at a new torrent's destination: the grab fails (`invalid_torrent`), and
-    the file is byte-for-byte untouched.
+  - A foreign file at a new torrent's destination: the grab is tried again, then fails
+    (`submission_failed`) without blocklisting the release, and the file is byte-for-byte
+    untouched.
 - **`grabs_beyond_the_active_download_limit_wait_in_the_outbox`.** With
   `max_active_downloads = 1`, the second grab stays queued with no attempt until the first
   finishes downloading, then is imported.

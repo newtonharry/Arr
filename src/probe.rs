@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Demuxers accepted (FFmpeg names): Matroska/WebM, MP4/MOV, AVI, MPEG-TS/PS, ASF/WMV.
 pub const FORMAT_WHITELIST: &str = "matroska,mov,avi,mpegts,mpeg,asf";
@@ -44,6 +44,38 @@ impl Probe {
         )
     }
 }
+
+/// Why there is no answer about a file.
+#[derive(Debug)]
+pub enum ProbeError {
+    /// ffprobe looked at the file, and it is not usable media.
+    Media(String),
+    /// ffprobe could not do its work (missing, stopped, out of time, the drive failing): this
+    /// says nothing about the file, and a later try may succeed.
+    Tool(String),
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProbeError::Media(why) | ProbeError::Tool(why) => f.write_str(why),
+        }
+    }
+}
+
+/// What ffprobe says of a file it could not get at, rather than of what is in it.
+const NOT_THE_MEDIA: &[&str] = &[
+    "Input/output error",
+    "No such file or directory",
+    "Permission denied",
+    "Resource temporarily unavailable",
+    "Stale file handle",
+    "No such device",
+    "No such device or address",
+    "Transport endpoint is not connected",
+    "Host is down",
+    "Connection timed out",
+];
 
 /// Preflight for the media-validation dependency: runs `ffprobe -version` (bounded, empty
 /// environment). Media validation is never skipped, so a missing or broken ffprobe is an
@@ -117,7 +149,8 @@ pub fn validate(file: &Path, roots: &[&Path]) -> Result<PathBuf, String> {
 }
 
 /// Runs ffprobe on an already validated canonical path.
-pub async fn run(ffprobe: &Path, file: &Path, timeout: Duration) -> Result<Probe, String> {
+pub async fn run(ffprobe: &Path, file: &Path, timeout: Duration) -> Result<Probe, ProbeError> {
+    use ProbeError::{Media, Tool};
     let mut cmd = tokio::process::Command::new(ffprobe);
     cmd.args([
         "-v",
@@ -177,40 +210,73 @@ pub async fn run(ffprobe: &Path, file: &Path, timeout: Duration) -> Result<Probe
     cmd.creation_flags(job::CREATE_NO_WINDOW | job::CREATE_SUSPENDED);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("cannot start ffprobe: {}", e.kind()))?;
+        .map_err(|e| Tool(format!("cannot start ffprobe: {}", e.kind())))?;
     #[cfg(windows)]
     let _job = {
-        let job = job::confine(&child, cpu).map_err(|e| format!("cannot limit ffprobe: {e}"))?;
-        job::resume(child.id().unwrap_or(0)).map_err(|e| format!("cannot start ffprobe: {e}"))?;
+        let job =
+            job::confine(&child, cpu).map_err(|e| Tool(format!("cannot limit ffprobe: {e}")))?;
+        job::resume(child.id().unwrap_or(0))
+            .map_err(|e| Tool(format!("cannot start ffprobe: {e}")))?;
         job
     };
-    let mut stdout = child.stdout.take().expect("piped").take(MAX_STDOUT);
-    let mut stderr = child.stderr.take().expect("piped").take(MAX_STDERR);
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
     let work = async {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let (a, b) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
-        a.and(b)
-            .map_err(|e| format!("cannot read ffprobe output: {}", e.kind()))?;
+        let (out, err) = tokio::try_join!(
+            read_first(stdout, MAX_STDOUT),
+            read_first(stderr, MAX_STDERR)
+        )
+        .map_err(|e| Tool(format!("cannot read ffprobe output: {}", e.kind())))?;
         let status = child
             .wait()
             .await
-            .map_err(|e| format!("ffprobe failed: {}", e.kind()))?;
-        Ok::<_, String>((status, out, err))
+            .map_err(|e| Tool(format!("ffprobe failed: {}", e.kind())))?;
+        Ok::<_, ProbeError>((status, out, err))
     };
     let (status, out, err) = match tokio::time::timeout(timeout, work).await {
         Ok(r) => r?,
-        Err(_) => return Err(format!("ffprobe exceeded {} s", timeout.as_secs())),
+        Err(_) => {
+            return Err(Tool(format!(
+                "ffprobe exceeded {} s ([library] probe_timeout_secs)",
+                timeout.as_secs()
+            )));
+        }
     };
+    // ffprobe itself answers 0 or 1. Anything else is a signal, or a program that never got
+    // going (a missing library, say).
+    if !matches!(status.code(), Some(0 | 1)) {
+        return Err(Tool(format!("ffprobe did not finish ({status})")));
+    }
+    let text = String::from_utf8_lossy(&err);
+    if let Some(why) = NOT_THE_MEDIA
+        .iter()
+        .find(|w| text.lines().any(|l| l.trim_end().ends_with(**w)))
+    {
+        return Err(Tool(format!("ffprobe could not read the file ({why})")));
+    }
     if !status.success() {
-        return Err(format!(
+        return Err(Media(format!(
             "unreadable media ({})",
-            first_line(&err).unwrap_or("ffprobe failed")
-        ));
+            first_line(&err).as_deref().unwrap_or("ffprobe failed")
+        )));
     }
     if let Some(line) = first_line(&err) {
-        return Err(format!("media errors while reading packets ({line})"));
+        return Err(Media(format!(
+            "media errors while reading packets ({line})"
+        )));
     }
-    parse(&out)
+    let answer = serde_json::from_slice(&out)
+        .map_err(|_| Tool("ffprobe gave no usable answer".to_string()))?;
+    parse(&answer).map_err(Media)
+}
+
+/// The first `max` bytes of `from`, read to its end: a program whose output is no longer read
+/// stops at its next write.
+async fn read_first(mut from: impl AsyncRead + Unpin, max: u64) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    (&mut from).take(max).read_to_end(&mut kept).await?;
+    tokio::io::copy(&mut from, &mut tokio::io::sink()).await?;
+    Ok(kept)
 }
 
 /// Windows programs can fail to start without `SystemRoot`, even with nothing else set.
@@ -338,22 +404,16 @@ mod job {
     }
 }
 
-fn first_line(err: &[u8]) -> Option<&str> {
-    let s = std::str::from_utf8(err)
-        .ok()?
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
-    // ffprobe prefixes messages with the input URL; keep only the reason (160 characters,
-    // never splitting a UTF-8 character).
+fn first_line(err: &[u8]) -> Option<String> {
+    // (what is kept of it can end inside a character)
+    let err = String::from_utf8_lossy(err);
+    let s = err.lines().map(str::trim).find(|l| !l.is_empty())?;
+    // ffprobe prefixes messages with the input URL; keep only the reason (160 characters).
     let r = s.rsplit(": ").next().unwrap_or(s);
-    let end = r.char_indices().nth(160).map(|(i, _)| i).unwrap_or(r.len());
-    Some(&r[..end])
+    Some(r.chars().take(160).collect())
 }
 
-fn parse(out: &[u8]) -> Result<Probe, String> {
-    let v: serde_json::Value =
-        serde_json::from_slice(out).map_err(|_| "ffprobe output is not JSON".to_string())?;
+fn parse(v: &serde_json::Value) -> Result<Probe, String> {
     let stream = v["streams"]
         .as_array()
         .and_then(|s| s.first())
@@ -420,6 +480,7 @@ mod tests {
 
     #[test]
     fn parses_and_rejects() {
+        let parse = |out: &[u8]| parse(&serde_json::from_slice(out).unwrap());
         let ok = br#"{"streams":[{"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"nb_read_packets":"1440"}],"format":{"format_name":"matroska,webm","duration":"60.0"}}"#;
         let p = parse(ok).unwrap();
         assert_eq!((p.width, p.height, p.packets), (1920, 1080, 1440));
@@ -434,5 +495,34 @@ mod tests {
         assert_eq!(line.chars().count(), 160);
         assert!(first_line("x: ab€".repeat(100).as_bytes()).is_some());
         assert_eq!(minimum_duration_secs(45), 600);
+    }
+
+    /// A stand-in ffprobe: a shell script.
+    #[cfg(unix)]
+    async fn run_script(script: &str) -> (Result<Probe, String>, Duration) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("ffprobe");
+        std::fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let r = run(&p, Path::new("/x.mkv"), Duration::from_secs(20)).await;
+        (r.map_err(|e| e.to_string()), started.elapsed())
+    }
+
+    #[cfg(unix)] // a shell-script ffprobe
+    #[tokio::test]
+    async fn an_ffprobe_with_a_lot_to_say_is_not_held_up() {
+        const OK: &str = r#"echo '{"streams":[{"codec_name":"h264","codec_type":"video","width":2,"height":2,"nb_read_packets":"3"}],"format":{"format_name":"matroska","duration":"1.0"}}'"#;
+        let (r, _) = run_script(OK).await;
+        assert!(r.is_ok(), "{r:?}");
+        // More than what is kept of it, and what is kept ends inside a character.
+        let (r, took) = run_script(&format!(
+            "printf a >&2; i=0; while [ $i -lt 4096 ]; do printf '{}'; i=$((i+1)); done >&2\n{OK}",
+            "é".repeat(32)
+        ))
+        .await;
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        assert!(r.unwrap_err().contains("media errors"));
     }
 }
