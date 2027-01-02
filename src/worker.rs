@@ -563,11 +563,21 @@ async fn due(st: &AppState, name: &'static str, now: OffsetDateTime) -> Result<b
     Ok(next.as_deref().and_then(parse_ts).is_none_or(|n| n <= now))
 }
 
+/// Clears the running task when its run ends in any way (finished, panicked, dropped).
+struct Running<'a>(&'a Worker);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        *self.0.running() = None;
+    }
+}
+
 /// Runs a task now and records its status and next run.
 pub async fn run_task(st: &AppState, name: &str, now: OffsetDateTime) -> Result<Value> {
     let name_s = name.to_string();
     let started = ts(now);
     *st.worker.running() = Some((name_s.clone(), started.clone()));
+    let _running = Running(&st.worker);
     let result: Result<Value> = match name {
         "downloads" => downloads_pass(st, now).await,
         "rss_sync" => crate::rss::sync(st, now, false).await.map(|r| json!(r)),
@@ -589,8 +599,7 @@ pub async fn run_task(st: &AppState, name: &str, now: OffsetDateTime) -> Result<
     let next = interval(st, name).map(|i| ts(now + i));
     let finished = ts(OffsetDateTime::now_utc().max(now));
     let msg = value.to_string();
-    let saved = st
-        .store
+    st.store
         .with(move |c| {
             c.execute(
                 "INSERT INTO tasks (name, last_started, last_finished, last_status, last_message, next_run) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -599,9 +608,7 @@ pub async fn run_task(st: &AppState, name: &str, now: OffsetDateTime) -> Result<
             )?;
             Ok(())
         })
-        .await;
-    *st.worker.running() = None;
-    saved?;
+        .await?;
     result
 }
 

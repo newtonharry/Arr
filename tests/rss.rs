@@ -879,6 +879,10 @@ async fn a_sync_that_dies_between_two_grabs_repeats_neither_and_skips_nothing() 
     assert!(seen(&e, movie).is_none());
     sync.abort();
     assert!(sync.await.unwrap_err().is_cancelled());
+    let (_, v, _) = e.json(e.get("/api/v1/system/tasks")).await;
+    let tasks = v["tasks"].as_array().unwrap();
+    let task = tasks.iter().find(|t| t["name"] == "rss_sync").unwrap();
+    assert!(task["last_started"].is_null(), "no longer running: {task}");
     e.mock.lock().unwrap().download_gate = None;
     e.restart().await;
     // Only the record keeps the episode from being grabbed again: its grab is over, and it is
