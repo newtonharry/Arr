@@ -1407,6 +1407,27 @@ async fn concurrent_controls_fabricate_no_bytes_and_seeding_time_accrues_below_a
         seeding1,
         "a diagnostics read records nothing"
     );
+    // At its share limit it is stopped once, also when two grabs of it ask in one call.
+    let h = hash.clone();
+    e.state
+        .store
+        .blocking(move |c| {
+            Ok(c.execute(
+                "UPDATE embedded_torrents SET seeding_time_limit = 0 WHERE info_hash = ?1",
+                [h],
+            )?)
+        })
+        .unwrap();
+    let twice = [hash.clone(), hash.to_ascii_uppercase()];
+    let states: Vec<String> = e
+        .engine()
+        .info(&twice)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.state)
+        .collect();
+    assert_eq!(states, ["pausedUP"]);
 }
 
 #[tokio::test]
