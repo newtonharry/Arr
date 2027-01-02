@@ -810,3 +810,94 @@ async fn a_season_is_searched_as_a_whole_only_when_all_of_it_is_monitored() {
     }
     assert!(!q.iter().any(|q| q.contains("S01E04")), "{q:?}");
 }
+
+/// `(status, grab_id)` recorded for the item with this title.
+fn seen(e: &Exec, title: &str) -> Option<(String, Option<String>)> {
+    let title = title.to_string();
+    e.state
+        .store
+        .blocking(move |c| {
+            let mut stmt = c.prepare("SELECT status, grab_id FROM rss_seen WHERE title = ?1")?;
+            let mut rows = stmt.query_map([title], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.next().transpose()?)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_sync_that_dies_between_two_grabs_repeats_neither_and_skips_nothing() {
+    let mut e = start_exec(ExecOptions::default()).await;
+    let (episode, movie, other) = (
+        "Slow.Horses.S01E02.1080p.WEB-DL.x264-RSS",
+        "The.Matrix.1999.1080p.WEB-DL.x264-RSS",
+        "Unknown.Show.S01E01.1080p.WEB-DL.x264-RSS",
+    );
+    let items: Vec<FeedItem> = [(episode, 1.5, 5040), (movie, 8.0, 2040), (other, 1.5, 5040)]
+        .into_iter()
+        .map(|(t, gib, cat)| item(&e, t, vec![(format!("{t}.mkv"), mkv(1))], gib, &[cat]))
+        .collect();
+    set_feed(&e, &items);
+    // Every .torrent is held until let go, so the sync can be stopped at a known point.
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    e.mock.lock().unwrap().download_gate = Some(gate.clone());
+    let asked = |n: usize| {
+        let mock = e.mock.clone();
+        async move {
+            let wait = async {
+                while mock.lock().unwrap().downloads.len() < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), wait)
+                .await
+                .expect("the .torrent is asked for");
+        }
+    };
+    let st = e.state.clone();
+    let sync = tokio::spawn(async move {
+        let _ = arr::rss::sync(&st, time::OffsetDateTime::now_utc(), true).await;
+    });
+    asked(1).await;
+    assert_eq!(
+        seen(&e, other).unwrap().0,
+        "ignored",
+        "saved before the grabs"
+    );
+    assert!(seen(&e, episode).is_none());
+    gate.notify_one();
+    asked(2).await;
+    // The first grab is recorded although the sync goes on; then the process dies.
+    let (status, grab) = seen(&e, episode).expect("recorded right after the grab");
+    assert_eq!(status, "grabbed");
+    let grab = grab.unwrap();
+    assert!(seen(&e, movie).is_none());
+    sync.abort();
+    assert!(sync.await.unwrap_err().is_cancelled());
+    e.mock.lock().unwrap().download_gate = None;
+    e.restart().await;
+    // Only the record keeps the episode from being grabbed again: its grab is over, and it is
+    // not in the library.
+    let g = grab.clone();
+    e.state
+        .store
+        .blocking(move |c| {
+            Ok(c.execute(
+                "UPDATE grabs SET state = 'cancelled', active = 0 WHERE id = ?1",
+                [g],
+            )?)
+        })
+        .unwrap();
+    e.state.reload_index().await.unwrap();
+    let r = arr::rss::sync(&e.state, time::OffsetDateTime::now_utc(), false)
+        .await
+        .unwrap();
+    assert_eq!((r.already_grabbed, r.grabbed), (1, 1), "{r:?}");
+    assert_eq!(seen(&e, episode).unwrap(), ("grabbed".into(), Some(grab)));
+    assert_eq!(seen(&e, movie).unwrap().0, "grabbed");
+    let grabs: i64 = e
+        .state
+        .store
+        .blocking(|c| Ok(c.query_row("SELECT COUNT(*) FROM grabs", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(grabs, 2);
+}

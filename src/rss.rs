@@ -502,7 +502,12 @@ pub async fn sync(st: &AppState, now: OffsetDateTime, force: bool) -> Result<Syn
         }
     }
     report.items = items.len();
-    process(st, settings, items, now, &mut report).await?;
+    let mut marks = Marks::default();
+    let done = process(st, settings, items, now, &mut report, &mut marks).await;
+    // (also after an error: what was decided before it is kept)
+    let saved = marks.save(st, now).await;
+    done?;
+    saved?;
     for (indexer, list, newest) in fetched {
         let gap = report
             .indexers
@@ -535,32 +540,65 @@ pub async fn sync(st: &AppState, now: OffsetDateTime, force: bool) -> Result<Syn
     Ok(report)
 }
 
-async fn mark(
-    st: &AppState,
-    r: &ProwlarrRelease,
-    status: &str,
+/// What a sync decided about each item it read, kept until `save` writes them in one commit.
+/// Only `grabbed` changes what a later sync does (the item is skipped), so that one is saved
+/// right after its grab; the rest are for diagnostics, and a sync that stops before saving them
+/// reads the same items again next time.
+#[derive(Default)]
+struct Marks(Vec<Mark>);
+
+struct Mark {
+    key: String,
+    indexer: i64,
+    title: String,
+    published: Option<String>,
+    status: &'static str,
     detail: String,
     grab: Option<String>,
-    now: OffsetDateTime,
-) -> Result<()> {
-    let (key, indexer, title, published) = (
-        r.dedupe_key(),
-        r.indexer_id.unwrap_or(0),
-        r.title.clone().unwrap_or_default(),
-        r.publish_date.clone(),
-    );
-    let (status, now_s) = (status.to_string(), rfc3339(now));
-    let key = crate::import::sha256_hex(key.as_bytes());
-    st.store
-        .with(move |c| {
-            c.execute(
-                "INSERT INTO rss_seen (key, indexer_id, title, published_at, first_seen, last_seen, status, detail, grab_id) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)
-                 ON CONFLICT (key) DO UPDATE SET last_seen = ?5, status = CASE WHEN status = 'grabbed' THEN status ELSE ?6 END, detail = CASE WHEN status = 'grabbed' THEN detail ELSE ?7 END, grab_id = COALESCE(grab_id, ?8)",
-                params![key, indexer, title.chars().take(300).collect::<String>(), published, now_s, status, detail, grab],
-            )?;
-            Ok(())
-        })
-        .await
+}
+
+impl Marks {
+    fn add(
+        &mut self,
+        r: &ProwlarrRelease,
+        status: &'static str,
+        detail: String,
+        grab: Option<String>,
+    ) {
+        self.0.push(Mark {
+            key: crate::import::sha256_hex(r.dedupe_key().as_bytes()),
+            indexer: r.indexer_id.unwrap_or(0),
+            title: r.title.iter().flat_map(|t| t.chars()).take(300).collect(),
+            published: r.publish_date.clone(),
+            status,
+            detail,
+            grab,
+        });
+    }
+
+    async fn save(&mut self, st: &AppState, now: OffsetDateTime) -> Result<()> {
+        let marks = std::mem::take(&mut self.0);
+        if marks.is_empty() {
+            return Ok(());
+        }
+        let now_s = rfc3339(now);
+        st.store
+            .with(move |c| {
+                let tx = c.transaction()?;
+                {
+                    let mut stmt = tx.prepare(
+                        "INSERT INTO rss_seen (key, indexer_id, title, published_at, first_seen, last_seen, status, detail, grab_id) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)
+                         ON CONFLICT (key) DO UPDATE SET last_seen = ?5, status = CASE WHEN status = 'grabbed' THEN status ELSE ?6 END, detail = CASE WHEN status = 'grabbed' THEN detail ELSE ?7 END, grab_id = COALESCE(grab_id, ?8)",
+                    )?;
+                    for m in marks {
+                        stmt.execute(params![m.key, m.indexer, m.title, m.published, now_s, m.status, m.detail, m.grab])?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
 }
 
 struct Evaluated {
@@ -574,6 +612,7 @@ async fn process(
     items: Vec<ProwlarrRelease>,
     now: OffsetDateTime,
     report: &mut SyncReport,
+    marks: &mut Marks,
 ) -> Result<()> {
     let native = st.search.as_ref().is_some_and(|b| b.native().is_some());
     let index = st.index();
@@ -608,22 +647,19 @@ async fn process(
     for r in items {
         if grabbed.contains(&crate::import::sha256_hex(r.dedupe_key().as_bytes())) {
             report.already_grabbed += 1;
-            mark(
-                st,
+            marks.add(
                 &r,
                 "grabbed",
                 "already grabbed from an earlier sync".into(),
                 None,
-                now,
-            )
-            .await?;
+            );
             continue;
         }
         let parsed = release::parse(r.title.as_deref().unwrap_or(""));
         let id = match match_item(&index, &r, &parsed) {
             Match::Ignored(why) => {
                 report.ignored += 1;
-                mark(st, &r, "ignored", why, None, now).await?;
+                marks.add(&r, "ignored", why, None);
                 continue;
             }
             Match::Movie(id) => id,
@@ -637,15 +673,12 @@ async fn process(
             .is_some_and(|ix| ix.enable_rss)
         {
             report.ignored += 1;
-            mark(
-                st,
+            marks.add(
                 &r,
                 "ignored",
                 format!("the indexer is not RSS-enabled for {}", media.label()),
                 None,
-                now,
-            )
-            .await?;
+            );
             continue;
         }
         report.matched += 1;
@@ -657,7 +690,7 @@ async fn process(
                 }
                 Err(e) => {
                     report.deferred += 1;
-                    mark(st, &r, "deferred", e.message, None, now).await?;
+                    marks.add(&r, "deferred", e.message, None);
                     continue;
                 }
             }
@@ -675,7 +708,7 @@ async fn process(
             Ok(p) => p,
             Err(e) => {
                 report.rejected += 1;
-                mark(st, &r, "rejected", e.message, None, now).await?;
+                marks.add(&r, "rejected", e.message, None);
                 continue;
             }
         };
@@ -735,10 +768,10 @@ async fn process(
                 .collect();
             if transient {
                 report.deferred += 1;
-                mark(st, &r, "deferred", codes.join(", "), None, now).await?;
+                marks.add(&r, "deferred", codes.join(", "), None);
             } else {
                 report.rejected += 1;
-                mark(st, &r, "rejected", codes.join(", "), None, now).await?;
+                marks.add(&r, "rejected", codes.join(", "), None);
             }
             continue;
         }
@@ -760,6 +793,8 @@ async fn process(
             target,
         });
     }
+    // Everything above is saved before the grabs, which can take minutes (payload fetches).
+    marks.save(st, now).await?;
     // Best first per target; nothing covering an already chosen unit.
     let prefer = |m: MediaKind| {
         settings
@@ -789,30 +824,24 @@ async fn process(
             };
             if link.covers.iter().any(|t| taken.contains(t)) {
                 report.deferred += 1;
-                mark(
-                    st,
+                marks.add(
                     &c.release,
                     "deferred",
                     "a better release for the same item was grabbed in this sync".into(),
                     None,
-                    now,
-                )
-                .await?;
+                );
                 continue;
             }
             if grabs >= MAX_GRABS_PER_SYNC {
                 report.deferred += 1;
-                mark(
-                    st,
+                marks.add(
                     &c.release,
                     "deferred",
                     format!(
                         "more than {MAX_GRABS_PER_SYNC} grabs in one sync; continues next sync"
                     ),
                     None,
-                    now,
-                )
-                .await?;
+                );
                 continue;
             }
             let covers = link.covers.clone();
@@ -834,15 +863,14 @@ async fn process(
                     grabs += 1;
                     report.grabbed += 1;
                     taken.extend(covers);
-                    mark(
-                        st,
+                    marks.add(
                         &c.release,
                         "grabbed",
                         format!("grabbed as {}", g.id),
                         Some(g.id),
-                        now,
-                    )
-                    .await?;
+                    );
+                    // At once: this is what keeps a later sync from grabbing it again.
+                    marks.save(st, now).await?;
                 }
                 Err(EnqueueError::Refused(code, msg)) => {
                     let status = if matches!(code, "covers_queued" | "duplicate_torrent") {
@@ -855,12 +883,11 @@ async fn process(
                     } else {
                         report.rejected += 1
                     }
-                    mark(st, &c.release, status, format!("{code}: {msg}"), None, now).await?;
+                    marks.add(&c.release, status, format!("{code}: {msg}"), None);
                 }
                 Err(EnqueueError::Upstream(e)) => {
                     report.deferred += 1;
-                    mark(
-                        st,
+                    marks.add(
                         &c.release,
                         "deferred",
                         format!(
@@ -869,9 +896,7 @@ async fn process(
                             e.describe()
                         ),
                         None,
-                        now,
-                    )
-                    .await?;
+                    );
                 }
                 Err(EnqueueError::Internal(e)) => return Err(e),
             }
