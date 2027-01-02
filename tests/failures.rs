@@ -9,7 +9,7 @@ use serde_json::json;
 use std::time::Duration;
 use time::OffsetDateTime;
 
-async fn downloading_episode(e: &Exec, ep: u16, tag: &str) -> (String, String) {
+async fn chosen_episode(e: &Exec, ep: u16, tag: &str) -> (String, String) {
     let title = format!("Slow.Horses.S01E{ep:02}.1080p.WEB-DL.x264-{tag}");
     let (hash, r) = e.publish(
         &title,
@@ -25,6 +25,11 @@ async fn downloading_episode(e: &Exec, ep: u16, tag: &str) -> (String, String) {
         .as_str()
         .unwrap_or_else(|| panic!("{text}"))
         .to_string();
+    (id, hash)
+}
+
+async fn downloading_episode(e: &Exec, ep: u16, tag: &str) -> (String, String) {
+    let (id, hash) = chosen_episode(e, ep, tag).await;
     e.tick().await;
     assert_eq!(e.grab_row(&id).state, "downloading");
     (id, hash)
@@ -225,6 +230,66 @@ async fn client_outage_changes_nothing() {
     let g = e.grab_row(&id);
     assert_eq!(g.state, "downloading", "{:?}", g.last_error);
     assert_eq!(g.client_state.as_deref(), Some("stalled"));
+}
+
+/// The stall clock of a new install's first download over a restart: `before` is what each poll
+/// sees until the process stops (minutes, the client's label, and whether it moved), then Arr
+/// is off for two hours. Returns the state at each of `after` (minutes since the start).
+async fn stall_over_a_restart(
+    tag: &str,
+    before: &[(u64, &str, bool)],
+    after: &[u64],
+) -> Vec<String> {
+    let mut e = start_exec(ExecOptions {
+        stall_timeout_minutes: Some(30),
+        ..Default::default()
+    })
+    .await;
+    let (id, hash) = chosen_episode(&e, 6, tag).await;
+    let t0 = OffsetDateTime::now_utc();
+    assert_eq!(arr::downloads::submit_due(&e.state, t0).await.unwrap(), 1);
+    let stall = Duration::from_secs(30 * 60);
+    let at = |m: u64| t0 + Duration::from_secs(m * 60);
+    let mut progress = 0.2;
+    for (m, label, moved) in before {
+        progress += if *moved { 0.01 } else { 0.0 };
+        e.set_state(&hash, label, progress);
+        arr::downloads::poll(&e.state, at(*m), stall).await.unwrap();
+    }
+    assert!(e.grab_row(&id).stalled_since.is_some());
+    e.restart().await;
+    let mut seen = vec![];
+    for m in after {
+        arr::downloads::poll(&e.state, at(*m), stall).await.unwrap();
+        seen.push(e.grab_row(&id).state);
+    }
+    seen
+}
+
+#[tokio::test]
+async fn time_arr_was_off_never_counts_as_a_stall_and_time_it_watched_always_does() {
+    // Its clock starts at the very last poll before the stop, after a long time of progress.
+    let moved: Vec<_> = (0..=40).map(|m| (m, "downloading", m < 40)).collect();
+    assert_eq!(
+        stall_over_a_restart("LATE", &moved, &[160, 189, 191]).await,
+        ["downloading", "downloading", "failed"]
+    );
+    // It stood still for 20 minutes before the stop (nothing about it changed): 10 are left.
+    let still: Vec<_> = (0..=21).map(|m| (m, "downloading", m < 2)).collect();
+    assert_eq!(
+        stall_over_a_restart("HALF", &still, &[141, 151, 153]).await,
+        ["downloading", "downloading", "failed"]
+    );
+    // It waited in the client's queue, then started without progress just before the stop.
+    let queued = [
+        (0, "queuedDL", false),
+        (1, "queuedDL", false),
+        (2, "downloading", false),
+    ];
+    assert_eq!(
+        stall_over_a_restart("WAIT", &queued, &[122, 151, 153]).await,
+        ["downloading", "downloading", "failed"]
+    );
 }
 
 #[tokio::test]
