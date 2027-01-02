@@ -6,6 +6,7 @@ name: Release cache
 on:
   push:
     branches: [main]
+  pull_request: # TRIAL
 
 permissions:
   contents: read
