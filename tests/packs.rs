@@ -430,27 +430,19 @@ async fn a_download_that_turns_idle_with_time_alone_is_replaceable_at_the_next_p
     let e = start_exec(ExecOptions::default()).await;
     let (g4, _) = single(&e, 4, "IDLE").await;
     e.tick().await;
-    // Without progress for five minutes, less ten seconds.
-    let since =
-        OffsetDateTime::now_utc() - arr::downloads::IDLE_SLOT_AFTER + Duration::from_secs(10);
-    let (id, at) = (g4.clone(), arr::import::rfc3339(since));
-    e.state
-        .store
-        .blocking(move |c| {
-            c.execute(
-                "UPDATE grabs SET stalled_since = ?2 WHERE id = ?1",
-                [id, at],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    let without_progress_for = |time: Duration| {
+        let at = arr::import::rfc3339(OffsetDateTime::now_utc() - time);
+        let q = "UPDATE grabs SET stalled_since = ?2 WHERE id = ?1";
+        let done = e.state.store.blocking(|c| Ok(c.execute(q, [&g4, &at])?));
+        assert_eq!(done.unwrap(), 1);
+    };
+    let limit = arr::downloads::IDLE_SLOT_AFTER;
+    without_progress_for(limit / 2);
     poll(&e).await;
     assert_eq!(indexed(&e, 4), (true, true, false));
     let row = e.grab_row(&g4);
-    let idle_at = since + arr::downloads::IDLE_SLOT_AFTER + Duration::from_secs(1);
-    while OffsetDateTime::now_utc() < idle_at {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    // (the clock is moved instead of waited for: nothing else is written)
+    without_progress_for(limit + Duration::from_secs(1));
     poll(&e).await;
     assert_eq!(
         e.grab_row(&g4).updated_at,

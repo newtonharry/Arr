@@ -282,8 +282,9 @@ impl AppState {
         }
         let now = OffsetDateTime::now_utc();
         let (source, index) = store.blocking(|c| {
-            let source = library::index_source(&store, c, now)?;
-            let index = library::load_index(c, &source)?;
+            let c = c.transaction()?;
+            let source = library::index_source(&store, &c, now)?;
+            let index = library::load_index(&c, &source)?;
             Ok((source, index))
         })?;
         let loaded = active.map(|l| Arc::new(Loaded::from(l)));
@@ -400,11 +401,13 @@ impl AppState {
             let same = only_if_changed.then(|| built_from.clone());
             let store = self.store.clone();
             let read = self.store.with(move |c| {
-                let source = library::index_source(&store, c, OffsetDateTime::now_utc())?;
+                // One transaction, so what another program writes meanwhile is in all of it or none.
+                let c = c.transaction()?;
+                let source = library::index_source(&store, &c, OffsetDateTime::now_utc())?;
                 if same.as_ref() == Some(&source) {
                     return Ok(None);
                 }
-                let idx = library::load_index(c, &source)?;
+                let idx = library::load_index(&c, &source)?;
                 Ok(Some((source, idx)))
             });
             let Some((source, idx)) = read.await? else {
