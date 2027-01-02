@@ -272,8 +272,174 @@ fn has_dash(sep: &str) -> bool {
 
 const MAX_RANGE: u16 = 100;
 
-/// Extends an episode list from `toks[i..]`; returns the next unconsumed index.
-fn extend_episodes(toks: &[Tok], mut i: usize, eps: &mut Vec<u16>, cont: &Regex) -> Option<usize> {
+/// Words that follow an episode range in a release name, besides the markers `parse` reads
+/// (source, resolution, language, subtitles, 3D). After a number, any other word is taken for
+/// an episode title.
+const RELEASE_WORDS: &[&str] = &[
+    "web",
+    "dl",
+    "rip",
+    "hdrip",
+    "raw",
+    "ray",
+    "bdiso",
+    "bd",
+    "brd",
+    "blu",
+    "uhd",
+    "fhd",
+    "hd",
+    "sd",
+    "hdr",
+    "hdr10",
+    "hdr10plus",
+    "hdr10p",
+    "hlg",
+    "hi10p",
+    "dv",
+    "dovi",
+    "sdr",
+    "10bit",
+    "8bit",
+    "avc",
+    "h",
+    "x",
+    "vp9",
+    "vc1",
+    "mpeg2",
+    "audio",
+    "multisub",
+    "multisubs",
+    "softsub",
+    "softsubs",
+    "half",
+    "end",
+    "fin",
+    "final",
+    "season",
+    "r",
+    "real",
+    "hybrid",
+    "unrated",
+    "complete",
+    "of",
+    "batch",
+    "uncut",
+    "uncensored",
+    "remastered",
+    "extended",
+    "internal",
+    "nf",
+    "amzn",
+    "atvp",
+    "dsnp",
+    "hmax",
+    "hulu",
+    "pcok",
+    "pmtp",
+    "stan",
+    "itv",
+    "hbo",
+    "bbc",
+    "itunes",
+];
+
+fn is_release_word(t: &str) -> bool {
+    re!(
+        AUDIO,
+        r"^(?:aac|ac3|eac3|dd|ddp|ddpa|dts|dtshd|dtsx|truehd|flac|opus|atmos|mp3|pcm|lpcm)\d?$"
+    );
+    re!(REVISION, r"^(?:proper|repack|rerip|v)\d$");
+    STRONG_MARKERS.contains(&t)
+        || RELEASE_WORDS.contains(&t)
+        || REVISION.is_match(t)
+        || crate::identity::VIDEO_EXTENSIONS.contains(&t)
+        || SOURCE_TOKENS.iter().any(|(tok, _)| *tok == t)
+        || LANGUAGE_TOKENS.iter().any(|(tok, _)| *tok == t)
+        || [MULTI_TOKENS, DUB_TOKENS, SUBTITLE_TOKENS, THREE_D_TOKENS]
+            .iter()
+            .any(|tokens| tokens.contains(&t))
+        || is_hardcoded_sub_token(t)
+        || RES.is_match(t)
+        || DIMENSIONS.is_match(t)
+        || YEAR.is_match(t)
+        || AUDIO.is_match(t)
+}
+
+enum AfterDash {
+    RangeEnd,
+    Title,
+    Unclear,
+}
+
+/// What a number after an episode and a dash is: the end of a range ("S01E01-03",
+/// "S01E01 - 10 1080p") or the start of the episode's title ("S01E03 - 10 Things"). A dash
+/// that joins the two, or an explicit `E`, makes a range; after a dash set off by spaces or
+/// dots, what follows the number decides.
+fn after_dash(toks: &[Tok], i: usize, eps: &[u16]) -> AfterDash {
+    let t = &toks[i];
+    let set_off = t
+        .sep
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '.' | '_'));
+    let (Some(first), Some(last), true, Some(n)) =
+        (eps.first(), eps.last(), set_off, num::<u16>(&t.text))
+    else {
+        return AfterDash::RangeEnd;
+    };
+    // "S01E04 - 06": written like an episode number.
+    if t.text.len() == 2 && t.text.starts_with('0') {
+        return AfterDash::RangeEnd;
+    }
+    let next_in_line = n == last.saturating_add(1);
+    // A word that goes on from the one before it: no group, bracketed note or number.
+    let word = |j: usize| {
+        toks.get(j)
+            .filter(|w| {
+                !has_dash(&w.sep)
+                    && !w.sep.contains(['(', '[', '{'])
+                    && w.text.chars().any(char::is_alphabetic)
+            })
+            .map(|w| w.text.as_str())
+    };
+    let ordinary = |w: &str| !is_release_word(w);
+    let title_follows = match word(i + 1) {
+        // "10-GRP", but "10-Minute Workout" could be either.
+        None if toks
+            .get(i + 1)
+            .is_some_and(|w| w.sep == "-" && ordinary(&w.text))
+            && word(i + 2).is_some_and(ordinary) =>
+        {
+            return AfterDash::Unclear;
+        }
+        None => false,
+        Some(w) if ordinary(w) => true,
+        Some(w) if STRONG_MARKERS.contains(&w) || RES.is_match(w) => false,
+        // "12 END 1080p", but "12 End Street" and "12 French Hens" could be either.
+        Some(_) if word(i + 2).is_some_and(ordinary) => {
+            return AfterDash::Unclear;
+        }
+        Some(_) => false,
+    };
+    match (title_follows, next_in_line) {
+        // "S01E09 - 10 The End" could be either.
+        (true, true) => AfterDash::Unclear,
+        (true, false) => AfterDash::Title,
+        (false, true) => AfterDash::RangeEnd,
+        // "S01E01 - 10" is how packs are named; "S01E03 - 24" is as likely a title.
+        (false, false) if *first == 1 => AfterDash::RangeEnd,
+        (false, false) => AfterDash::Unclear,
+    }
+}
+
+/// Extends an episode list of `season` from `toks[i..]`; returns the next unconsumed index.
+fn extend_episodes(
+    toks: &[Tok],
+    mut i: usize,
+    season: u16,
+    eps: &mut Vec<u16>,
+    cont: &Regex,
+) -> Option<usize> {
     while i < toks.len() {
         let t = &toks[i];
         let last = *eps.last()?;
@@ -281,6 +447,18 @@ fn extend_episodes(toks: &[Tok], mut i: usize, eps: &mut Vec<u16>, cont: &Regex)
             let Some(c) = cont.captures(&t.text) else {
                 break;
             };
+            // "1x02-2x04" runs into another season.
+            if NXM
+                .captures(&t.text)
+                .is_some_and(|x| num::<u16>(&x[1]) != Some(season))
+            {
+                return None;
+            }
+            match after_dash(toks, i, eps) {
+                AfterDash::RangeEnd => {}
+                AfterDash::Title => break,
+                AfterDash::Unclear => return None,
+            }
             let end: u16 = num(&c[1])?;
             if end <= last || end - last > MAX_RANGE {
                 return None;
@@ -321,7 +499,7 @@ fn after_season(
     }
     if let Some(c) = EP_NEXT.captures(&next.text) {
         let mut eps: Vec<u16> = num(&c[1]).into_iter().collect();
-        return match extend_episodes(toks, i + 1, &mut eps, &EP_CONT) {
+        return match extend_episodes(toks, i + 1, season, &mut eps, &EP_CONT) {
             Some(n) => (
                 Some(Numbering::Episodes {
                     season,
@@ -337,7 +515,7 @@ fn after_season(
             return (None, i + 1);
         };
         let mut eps: Vec<u16> = num(&c[1]).into_iter().collect();
-        return match extend_episodes(toks, i + 2, &mut eps, &EP_CONT) {
+        return match extend_episodes(toks, i + 2, season, &mut eps, &EP_CONT) {
             Some(n) => (
                 Some(Numbering::Episodes {
                     season,
@@ -366,9 +544,23 @@ fn after_season(
     (Some(Numbering::Season { season }), i)
 }
 
-/// Finds every TV numbering marker. Returns the merged numbering and the index of the first.
-fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
+/// Whether `toks[i]` is the end of an audio format joined to the codec ("DD5.1x264"), which
+/// has the shape of season 1, episode 264.
+fn is_channels_and_codec(toks: &[Tok], i: usize) -> bool {
+    re!(CHANNELS, r"^(?:[a-z]+[a-z0-9]*)?[1-7]$");
+    matches!(
+        toks[i].text.as_str(),
+        "0x264" | "0x265" | "1x264" | "1x265" | "2x264" | "2x265"
+    ) && toks[i].sep == "."
+        && i > 0
+        && CHANNELS.is_match(&toks[i - 1].text)
+}
+
+/// Finds every TV numbering marker. Returns the merged numbering, the index of the first and
+/// the index after it.
+fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>, usize) {
     let mut found: Vec<(usize, Option<Numbering>)> = Vec::new();
+    let mut first_end = 0;
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i].text.as_str();
@@ -379,9 +571,10 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
                 .filter(|s| !s.is_empty())
                 .filter_map(num)
                 .collect();
+            let season = num::<u16>(&c[1]);
             match (
-                num::<u16>(&c[1]),
-                extend_episodes(toks, i + 1, &mut eps, &EP_CONT),
+                season,
+                season.and_then(|s| extend_episodes(toks, i + 1, s, &mut eps, &EP_CONT)),
             ) {
                 (Some(season), Some(n)) => (
                     Some(Numbering::Episodes {
@@ -404,11 +597,12 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
                 Some(s) => after_season(toks, i + 1, s, false),
                 None => (None, i + 1),
             }
-        } else if let Some(c) = NXM.captures(t) {
+        } else if let Some(c) = NXM.captures(t).filter(|_| !is_channels_and_codec(toks, i)) {
             let mut eps: Vec<u16> = num(&c[2]).into_iter().collect();
+            let season = num::<u16>(&c[1]);
             match (
-                num::<u16>(&c[1]),
-                extend_episodes(toks, i + 1, &mut eps, &NXM_CONT),
+                season,
+                season.and_then(|s| extend_episodes(toks, i + 1, s, &mut eps, &NXM_CONT)),
             ) {
                 (Some(season), Some(n)) => (
                     Some(Numbering::Episodes {
@@ -449,16 +643,19 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
             i += 1;
             continue;
         };
-        found.push((start, parsed));
         i = next.max(start + 1);
+        if found.is_empty() {
+            first_end = i;
+        }
+        found.push((start, parsed));
     }
     let Some(first) = found.first().map(|(idx, _)| *idx) else {
-        return (Numbering::None, None);
+        return (Numbering::None, None, 0);
     };
     let mut merged: Option<Numbering> = None;
     for (_, n) in found {
         let Some(mut n) = n else {
-            return (Numbering::Ambiguous, Some(first));
+            return (Numbering::Ambiguous, Some(first), first_end);
         };
         if let Numbering::Episodes { episodes, .. } = &mut n {
             episodes.sort_unstable();
@@ -467,14 +664,14 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
                 || episodes.contains(&0)
                 || episodes.len() > usize::from(MAX_RANGE)
             {
-                return (Numbering::Ambiguous, Some(first));
+                return (Numbering::Ambiguous, Some(first), first_end);
             }
         }
         if let Numbering::Seasons { seasons } = &mut n {
             seasons.sort_unstable();
             seasons.dedup();
             match seasons.as_slice() {
-                [] => return (Numbering::Ambiguous, Some(first)),
+                [] => return (Numbering::Ambiguous, Some(first), first_end),
                 [only] => n = Numbering::Season { season: *only },
                 _ => {}
             }
@@ -482,7 +679,7 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
         match &merged {
             None => merged = Some(n),
             Some(m) if *m == n => {}
-            Some(_) => return (Numbering::Ambiguous, Some(first)),
+            Some(_) => return (Numbering::Ambiguous, Some(first), first_end),
         }
     }
     let merged = merged.unwrap_or(Numbering::Ambiguous);
@@ -494,9 +691,9 @@ fn numbering(toks: &[Tok]) -> (Numbering, Option<usize>) {
         _ => false,
     };
     if zero_season {
-        return (Numbering::Ambiguous, Some(first));
+        return (Numbering::Ambiguous, Some(first), first_end);
     }
-    (merged, Some(first))
+    (merged, Some(first), first_end)
 }
 
 fn adjacent(toks: &[Tok], a: &str, b: &str) -> bool {
@@ -524,6 +721,55 @@ enum Source {
     Regional,
 }
 
+const SOURCE_TOKENS: &[(&str, Source)] = &[
+    ("bluray", Source::Bluray),
+    ("bdrip", Source::Bluray),
+    ("brrip", Source::Bluray),
+    ("bdremux", Source::Bluray),
+    ("uhdbluray", Source::Bluray),
+    ("webdl", Source::Webdl),
+    ("webhd", Source::Webdl),
+    ("webrip", Source::Webrip),
+    ("webhdrip", Source::Webrip),
+    ("hdtv", Source::Tv),
+    ("pdtv", Source::Tv),
+    ("sdtv", Source::Tv),
+    ("dsr", Source::Tv),
+    ("dsrip", Source::Tv),
+    ("tvrip", Source::Tv),
+    ("hdtvrip", Source::Tv),
+    ("satrip", Source::Tv),
+    ("dvdr", Source::Dvdr),
+    ("dvd9", Source::Dvdr),
+    ("dvd5", Source::Dvdr),
+    ("dvdrip", Source::Dvd),
+    ("dvd", Source::Dvd),
+    ("cam", Source::Cam),
+    ("camrip", Source::Cam),
+    ("hdcam", Source::Cam),
+    ("hqcam", Source::Cam),
+    ("ts", Source::Telesync),
+    ("telesync", Source::Telesync),
+    ("hdts", Source::Telesync),
+    ("tsrip", Source::Telesync),
+    ("hdtsrip", Source::Telesync),
+    ("pdvd", Source::Telesync),
+    ("tc", Source::Telecine),
+    ("telecine", Source::Telecine),
+    ("hdtc", Source::Telecine),
+    ("workprint", Source::Workprint),
+    ("wp", Source::Workprint),
+    ("dvdscr", Source::Screener),
+    ("dvdscreener", Source::Screener),
+    ("screener", Source::Screener),
+    ("scr", Source::Screener),
+    ("bdscr", Source::Screener),
+    ("webscr", Source::Screener),
+    ("r5", Source::Regional),
+    ("r6", Source::Regional),
+    ("regional", Source::Regional),
+];
+
 fn quality(post: &[Tok]) -> (Quality, QualityBasis) {
     use Quality::*;
     let has = |t: &str| post.iter().any(|x| x.text == t);
@@ -536,11 +782,11 @@ fn quality(post: &[Tok]) -> (Quality, QualityBasis) {
         if DIMENSIONS.is_match(&t.text) {
             return t.text.split('x').nth(1).and_then(num::<u16>);
         }
-        match t.text.as_str() {
-            "4k" | "uhd" => Some(2160),
-            _ => None,
-        }
+        None
     });
+    // "UHD" and "4K" also name the disc a smaller encode was made from, so a stated
+    // resolution wins over them.
+    let res = res.or_else(|| any(&["4k", "uhd"]).then_some(2160));
     let res = res.map(|r| match r {
         540 | 360 => 480,
         r => r,
@@ -559,52 +805,25 @@ fn quality(post: &[Tok]) -> (Quality, QualityBasis) {
             sources.push(s);
         }
     };
-    if any(&["bluray", "bdrip", "brrip", "bdremux", "uhdbluray"]) || adjacent(post, "blu", "ray") {
+    for (token, source) in SOURCE_TOKENS {
+        if has(token) {
+            add(*source);
+        }
+    }
+    if adjacent(post, "blu", "ray") {
         add(Source::Bluray);
     }
-    if any(&["webdl", "webhd"]) || adjacent(post, "web", "dl") {
-        add(Source::Webdl);
-    }
-    if any(&["webrip", "webhdrip"]) || adjacent(post, "web", "rip") {
+    if adjacent(post, "web", "rip") {
         add(Source::Webrip);
     }
-    if has("web") && !adjacent(post, "web", "dl") && !adjacent(post, "web", "rip") {
+    if adjacent(post, "web", "dl") || (has("web") && !adjacent(post, "web", "rip")) {
         add(Source::Webdl);
     }
-    if any(&[
-        "hdtv", "pdtv", "sdtv", "dsr", "dsrip", "tvrip", "hdtvrip", "satrip",
-    ]) {
-        add(Source::Tv);
-    }
-    if any(&["dvdr", "dvd9", "dvd5"]) || adjacent(post, "dvd", "r") {
+    if adjacent(post, "dvd", "r") {
         add(Source::Dvdr);
-    } else if any(&["dvdrip", "dvd"]) {
-        add(Source::Dvd);
     }
-    if any(&["cam", "camrip", "hdcam", "hqcam"]) {
-        add(Source::Cam);
-    }
-    if any(&["ts", "telesync", "hdts", "tsrip", "hdtsrip", "pdvd"]) {
-        add(Source::Telesync);
-    }
-    if any(&["tc", "telecine", "hdtc"]) {
-        add(Source::Telecine);
-    }
-    if any(&["workprint", "wp"]) {
-        add(Source::Workprint);
-    }
-    if any(&[
-        "dvdscr",
-        "dvdscreener",
-        "screener",
-        "scr",
-        "bdscr",
-        "webscr",
-    ]) {
-        add(Source::Screener);
-    }
-    if any(&["r5", "r6", "regional"]) {
-        add(Source::Regional);
+    if sources.contains(&Source::Dvdr) {
+        sources.retain(|s| *s != Source::Dvd);
     }
     let remux = any(&["remux", "bdremux"]);
 
@@ -662,6 +881,11 @@ fn quality(post: &[Tok]) -> (Quality, QualityBasis) {
         _ => (Unknown, QualityBasis::Unknown),
     }
 }
+
+const MULTI_TOKENS: &[&str] = &["multi", "multilang", "multilanguage", "nordic", "dual"];
+const DUB_TOKENS: &[&str] = &["dubbed", "dub"];
+const SUBTITLE_TOKENS: &[&str] = &["sub", "subs", "subbed", "subtitle", "subtitles", "srt"];
+const THREE_D_TOKENS: &[&str] = &["3d", "hsbs", "sbs", "hou", "htab"];
 
 const LANGUAGE_TOKENS: &[(&str, &str)] = &[
     ("english", "english"),
@@ -749,14 +973,77 @@ fn is_hardcoded_sub_token(t: &str) -> bool {
 }
 
 pub fn parse(raw_title: &str) -> ParsedRelease {
+    parse_episode(raw_title, &[])
+}
+
+/// The tokens of `titles` that stand right after the numbering (`from`): the episode's own
+/// title, which says nothing about the release. A title made only of markers ("French",
+/// "Behind the Scenes") is not taken for one: there the release may well mean the marker.
+fn episode_title(toks: &[Tok], from: usize, titles: &[&str]) -> std::ops::Range<usize> {
+    let mut end = from;
+    while let Some(len) = titles
+        .iter()
+        .map(|t| title::tokens(t))
+        .filter(|words| {
+            !words.is_empty()
+                && !EXTRA_PHRASES.contains(
+                    &words
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                )
+                && !words.iter().all(|w| {
+                    is_release_word(w)
+                        || EXTRA_KEYWORDS.contains(&w.as_str())
+                        || BUNDLE_KEYWORDS.contains(&w.as_str())
+                })
+                && toks
+                    .get(end..end + words.len())
+                    .is_some_and(|at| at.iter().zip(words).all(|(t, w)| t.text == *w))
+        })
+        .map(|words| words.len())
+        .max()
+    {
+        end += len;
+    }
+    from..end
+}
+
+/// `parse` with the titles of the episodes the name itself says it holds (`title_of` a season
+/// and episode number).
+pub fn parse_titled<'a>(
+    raw_title: &str,
+    title_of: impl Fn(u16, u16) -> Option<&'a str>,
+) -> ParsedRelease {
+    let parsed = parse(raw_title);
+    let Numbering::Episodes { season, episodes } = &parsed.numbering else {
+        return parsed;
+    };
+    let titles: Vec<&str> = episodes
+        .iter()
+        .filter_map(|e| title_of(*season, *e))
+        .collect();
+    if titles.is_empty() {
+        return parsed;
+    }
+    parse_episode(raw_title, &titles)
+}
+
+/// `parse` for a name that may be one of the episodes called `titles`: words of the episode's
+/// title ("The Interview", "The French Connection") are not read as markers.
+fn parse_episode(raw_title: &str, titles: &[&str]) -> ParsedRelease {
     let lowered = raw_title.trim().to_ascii_lowercase();
     let dangerous_file_type = [
         ".exe", ".msi", ".bat", ".cmd", ".lnk", ".scr", ".vbs", ".apk", ".js", ".zipx",
     ]
     .iter()
     .any(|ext| lowered.ends_with(ext));
-    let toks = tokenize(strip_prefix(raw_title));
-    let (numbering, first_numbering) = numbering(&toks);
+    let mut toks = tokenize(strip_prefix(raw_title));
+    let (numbering, first_numbering, numbering_end) = numbering(&toks);
+    if matches!(numbering, Numbering::Episodes { .. }) {
+        toks.drain(episode_title(&toks, numbering_end, titles));
+    }
 
     let first_strong = toks.iter().position(|t| {
         STRONG_MARKERS.contains(&t.text.as_str())
@@ -792,12 +1079,9 @@ pub fn parse(raw_title: &str) -> ParsedRelease {
     let mut languages: Vec<&'static str> = Vec::new();
     for (i, t) in post.iter().enumerate() {
         // "ENG SUBS" names a subtitle language, not the audio.
-        let subtitle = post.get(i + 1).is_some_and(|n| {
-            matches!(
-                n.text.as_str(),
-                "sub" | "subs" | "subbed" | "subtitle" | "subtitles" | "srt"
-            )
-        });
+        let subtitle = post
+            .get(i + 1)
+            .is_some_and(|n| SUBTITLE_TOKENS.contains(&n.text.as_str()));
         if let Some((_, lang)) = LANGUAGE_TOKENS.iter().find(|(tok, _)| *tok == t.text)
             && !subtitle
             && !languages.contains(lang)
@@ -805,18 +1089,10 @@ pub fn parse(raw_title: &str) -> ParsedRelease {
             languages.push(lang);
         }
     }
-    let multi_language = post.iter().any(|t| {
-        matches!(
-            t.text.as_str(),
-            "multi" | "multilang" | "multilanguage" | "nordic" | "dual"
-        )
-    });
-    let dubbed = post
-        .iter()
-        .any(|t| matches!(t.text.as_str(), "dubbed" | "dub"));
-    let three_d = post
-        .iter()
-        .any(|t| matches!(t.text.as_str(), "3d" | "hsbs" | "sbs" | "hou" | "htab"));
+    let any = |tokens: &[&str]| post.iter().any(|t| tokens.contains(&t.text.as_str()));
+    let multi_language = any(MULTI_TOKENS);
+    let dubbed = any(DUB_TOKENS);
+    let three_d = any(THREE_D_TOKENS);
     let hardcoded_subs = post.iter().any(|t| is_hardcoded_sub_token(&t.text));
 
     let mut extra_markers: Vec<String> = toks
@@ -1164,5 +1440,163 @@ mod tests {
         assert!(p.bundle_markers.contains(&"year range".to_string()));
         let p = parse("The Matrix 1999 1080p WEB-DL.exe");
         assert!(p.dangerous_file_type);
+    }
+
+    fn eps(season: u16, episodes: &[u16]) -> Numbering {
+        Episodes {
+            season,
+            episodes: episodes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn an_episode_title_that_starts_with_a_number_is_not_a_range() {
+        for (name, want) in [
+            ("Show - S01E03 - 10 Things.mkv", eps(1, &[3])),
+            ("Show - S01E03 - 10 Things WEBDL-1080p.mkv", eps(1, &[3])),
+            ("Show.S01E03.-.10.Things.1080p.WEB", eps(1, &[3])),
+            ("Show - 1x03 - 10 Things.mkv", eps(1, &[3])),
+            ("Show Season 1 Episode 3 - 10 Things 720p", eps(1, &[3])),
+            ("Show - S02E05 - 3 Men.mkv", eps(2, &[5])),
+            ("Show - S02E05 - 1984 Again.mkv", eps(2, &[5])),
+            ("Show - S01E01-02 - 10 Things.mkv", eps(1, &[1, 2])),
+            // Ranges keep their meaning: joined, marked, padded, next in line, or from the start.
+            ("Show S01E01-03 1080p", eps(1, &[1, 2, 3])),
+            ("Show S01E01 - E03 1080p", eps(1, &[1, 2, 3])),
+            ("Show S01E04 - 06 1080p", eps(1, &[4, 5, 6])),
+            ("Show S01E04 - 06 - Title.mkv", eps(1, &[4, 5, 6])),
+            ("Show S01E09 - 10 1080p WEB", eps(1, &[9, 10])),
+            (
+                "Show S01E01 - 10 1080p WEB",
+                eps(1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            ),
+            (
+                "Show S01E01 - 10 of 10 1080p",
+                eps(1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            ),
+            ("Show 1x01 - 1x03 1080p", eps(1, &[1, 2, 3])),
+            // Could be either: refused rather than guessed.
+            ("Show - S01E03 - 24 WEBDL-1080p.mkv", Ambiguous),
+            ("Show - S01E03 - 24.mkv", Ambiguous),
+            ("Show - S01E09 - 10 Things.mkv", Ambiguous),
+        ] {
+            assert_eq!(n(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_range_over_two_seasons_is_unreadable() {
+        assert_eq!(n("Show 1x02-2x04 HDTV"), Ambiguous);
+        assert_eq!(n("Show 1x02-2x01 HDTV"), Ambiguous);
+        assert_eq!(n("Show 1x02-1x04 HDTV"), eps(1, &[2, 3, 4]));
+        assert_eq!(n("Show 1x02-04 HDTV"), eps(1, &[2, 3, 4]));
+    }
+
+    #[test]
+    fn audio_channels_joined_to_the_codec_are_not_an_episode() {
+        for t in ["DD5.1x264", "DDP5.1x265", "AAC2.0x264", "DTS.5.1x264"] {
+            let name = format!("Movie.2020.1080p.BluRay.{t}-GRP");
+            assert_eq!(n(&name), None, "{name}");
+            let name = format!("Show.S02E03.1080p.WEB-DL.{t}-GRP");
+            assert_eq!(n(&name), eps(2, &[3]), "{name}");
+        }
+        assert_eq!(n("Show.1x26.HDTV.DD5.1.x264"), eps(1, &[26]));
+        assert_eq!(
+            n("Show 1x264 HDTV"),
+            eps(1, &[264]),
+            "a real episode number"
+        );
+    }
+
+    #[test]
+    fn a_stated_resolution_beats_uhd() {
+        use Quality::*;
+        for (name, want) in [
+            ("Movie.2020.UHD.BluRay.1080p.x265", Bluray1080),
+            ("Movie.2020.4K.Remastered.1080p.BluRay", Bluray1080),
+            ("Movie.2020.UHD.BluRay.720p", Bluray720),
+            ("Movie.2020.UHD.BluRay.2160p.REMUX", Remux2160),
+            ("Movie.2020.UHD.BluRay.REMUX.HEVC", Remux2160),
+            ("Movie.2020.4K.WEB-DL", Webdl2160),
+        ] {
+            assert_eq!(parse(name).quality, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_pack_ending_or_a_marker_after_a_range_is_not_an_episode_title() {
+        let twelve: Vec<u16> = (1..=12).collect();
+        for after in [
+            "END 1080p",
+            "END",
+            "FiN 1080p WEB",
+            "Final 1080p",
+            "Complete 1080p",
+            "of 12 1080p",
+            "MULTILANG 1080p",
+            "MULTiLANGUAGE 1080p",
+            "NORDiC 1080p",
+            "DUAL AUDIO 1080p",
+            "VOSTFR 1080p",
+            "KORSUB 1080p",
+            "HC 1080p",
+            "MultiSubs 1080p",
+            "3D HSBS 1080p",
+            "HDRip x264",
+            "SATRip",
+            "DVDR",
+            "WEBSCR",
+            "Blu-ray 1080p",
+            "MP3 x264",
+            "VP9 1080p",
+            "REPACK2 1080p WEB-DL",
+            "v2 1080p",
+            "REAL PROPER 1080p WEB-DL",
+            "DoVi 2160p WEB-DL",
+            "HDR10Plus 2160p WEB-DL",
+            "Hybrid 1080p WEB-DL",
+            "HBO 1080p WEB-DL",
+            "BBC 1080p WEB-DL",
+            "iTunes 1080p WEB-DL",
+            "Complete Season 1080p WEB-DL",
+            "DVD R",
+            "-GRP",
+        ] {
+            let name = format!("Show S01E01 - 12 {after}");
+            assert_eq!(n(&name), eps(1, &twelve), "{name}");
+        }
+        // The same words can start a title: refused rather than guessed.
+        for after in [
+            "End Street",
+            "French Hens 1080p",
+            "Final Girls",
+            "Real Things",
+            "Season Ticket",
+        ] {
+            let name = format!("Show - S01E01 - 12 {after}.mkv");
+            assert_eq!(n(&name), Ambiguous, "{name}");
+        }
+        assert_eq!(n("Show - S01E01 - 12-Minute Workout.mkv"), Ambiguous);
+        assert_eq!(n("Show - S01E01 - 12-GRP.mkv"), eps(1, &twelve));
+        assert_eq!(n("Show - S01E01 - 12 Hens.mkv"), eps(1, &[1]));
+    }
+
+    #[test]
+    fn an_episode_title_that_is_only_a_marker_stays_a_marker() {
+        let p = parse_episode("Show.S01E02.3D.1080p.BluRay.x264", &["3D"]);
+        assert!(p.three_d);
+        let p = parse_episode("Show.S01E02.HC.1080p.WEB-DL.x264", &["HC"]);
+        assert!(p.hardcoded_subs);
+        let p = parse_episode("Show.S01E02.KORSUB.1080p.WEB-DL.x264", &["Korsub"]);
+        assert!(p.hardcoded_subs);
+        let p = parse_episode("Show.S01E02.MULTiLANG.1080p.WEB-DL.x264", &["Multilang"]);
+        assert!(p.multi_language);
+        let p = parse_episode("Show.S01E02.SCREENER.720p.x264", &["Screener"]);
+        assert_eq!(p.quality, Quality::Dvdscr);
+        let p = parse_episode("Show.S01E02.Blu-Ray.1080p.x264", &["Blu Ray"]);
+        assert_eq!(p.quality, Quality::Bluray1080);
+        // With any other word it is the title.
+        let p = parse_episode("Show.S01E02.Life.in.3D.1080p.WEB-DL.x264", &["Life in 3D"]);
+        assert!(!p.three_d);
     }
 }

@@ -545,8 +545,8 @@ async fn a_new_series_added_for_one_episode_is_matched_by_rss_for_that_episode_o
     // later season stay out of scope: each covers an episode that is not monitored.
     for t in others {
         let (s, d) = status(&v, t);
-        assert_eq!(s, "rejected", "{t}: {d}");
-        assert!(d.contains("not_monitored"), "{t}: {d}");
+        assert_eq!(s, "ignored", "{t}: {d}");
+        assert!(d.contains("is not monitored"), "{t}: {d}");
     }
     e.tick().await;
     {
@@ -590,8 +590,8 @@ async fn a_new_series_added_for_one_episode_is_matched_by_rss_for_that_episode_o
     let (_, v, _) = e.json(e.get("/api/v1/rss")).await;
     for t in later.iter().chain(&others) {
         let (s, d) = status(&v, t);
-        assert_eq!(s, "rejected", "{t}: {d}");
-        assert!(d.contains("not_monitored"), "{t}: {d}");
+        assert_eq!(s, "ignored", "{t}: {d}");
+        assert!(d.contains("is not monitored"), "{t}: {d}");
     }
     e.tick().await;
     assert_eq!(
@@ -692,8 +692,8 @@ async fn an_episode_added_to_an_unmonitored_season_is_matched_alone_by_rss() {
     assert_eq!(status(&v, wanted).0, "grabbed");
     for t in others {
         let (s, d) = status(&v, t);
-        assert_eq!(s, "rejected", "{t}: {d}");
-        assert!(d.contains("not_monitored"), "{t}: {d}");
+        assert_eq!(s, "ignored", "{t}: {d}");
+        assert!(d.contains("is not monitored"), "{t}: {d}");
     }
     e.tick().await;
     {
@@ -745,8 +745,8 @@ async fn an_episode_added_to_an_unmonitored_season_is_matched_alone_by_rss() {
     let r = rss_sync(&e).await;
     assert_eq!(r["grabbed"], 0, "{r}");
     let (_, v, _) = e.json(e.get("/api/v1/rss")).await;
-    assert_eq!(status(&v, late).0, "rejected");
-    assert!(status(&v, late).1.contains("not_monitored"));
+    assert_eq!(status(&v, late).0, "ignored");
+    assert!(status(&v, late).1.contains("is not monitored"));
     e.tick().await;
     assert_eq!(
         e.fake.lock().unwrap().add_fields.len(),

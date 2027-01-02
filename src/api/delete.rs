@@ -325,9 +325,7 @@ pub(super) async fn preview(State(st): St, ApiJson(body): ApiJson<PreviewBody>) 
 /// waits for it.
 pub(super) async fn delete(State(st): St, ApiJson(body): ApiJson<DeleteBody>) -> ApiResult {
     st.loaded()?;
-    tokio::spawn(delete_unit(st, body))
-        .await
-        .map_err(|e| ApiError::internal("delete", e))?
+    to_the_end(&st.clone(), "delete", delete_unit(st, body)).await
 }
 
 async fn delete_unit(st: Arc<AppState>, body: DeleteBody) -> ApiResult {
@@ -580,9 +578,14 @@ fn root_of(st: &AppState, e: &Entry) -> Result<PathBuf, ApiError> {
 }
 
 /// `POST /bin/{delete_id}/restore`: puts the files back where they were. A file whose place
-/// is taken stays in the bin and is reported. Nothing is wanted again.
+/// is taken stays in the bin and is reported. Nothing is wanted again. Like a delete, it runs
+/// as its own task, so that the files never go back without their record.
 pub(super) async fn restore(State(st): St, Path(delete_id): Path<String>) -> ApiResult {
     st.loaded()?;
+    to_the_end(&st.clone(), "restore", restore_unit(st, delete_id)).await
+}
+
+async fn restore_unit(st: Arc<AppState>, delete_id: String) -> ApiResult {
     let _guard = trash::LOCK.lock().await;
     let now = OffsetDateTime::now_utc();
     let e = find(&st, &delete_id).await?;
@@ -670,9 +673,14 @@ pub(super) async fn restore(State(st): St, Path(delete_id): Path<String>) -> Api
     }))
 }
 
-/// `DELETE /bin/{delete_id}`: empties one entry now. Its space comes back.
+/// `DELETE /bin/{delete_id}`: empties one entry now. Its space comes back. It runs as its own
+/// task too, so that the files never go without their record.
 pub(super) async fn purge(State(st): St, Path(delete_id): Path<String>) -> ApiResult {
     st.loaded()?;
+    to_the_end(&st.clone(), "bin", purge_unit(st, delete_id)).await
+}
+
+async fn purge_unit(st: Arc<AppState>, delete_id: String) -> ApiResult {
     let _guard = trash::LOCK.lock().await;
     let e = find(&st, &delete_id).await?;
     trash::purge(&st, &e).await.map_err(internal("bin"))?;

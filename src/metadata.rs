@@ -484,7 +484,7 @@ impl Tvmaze {
                     show.weight.unwrap_or(0.0),
                     WebShow {
                         id: show.id,
-                        tvdb: show.externals.thetvdb,
+                        tvdb: show.externals.thetvdb.filter(|t| *t > 0),
                         imdb: show.externals.imdb.clone(),
                         name: show.name.trim().to_string(),
                         year: premiered_year(show.premiered.as_deref()),

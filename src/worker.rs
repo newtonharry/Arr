@@ -13,7 +13,7 @@
 //! until they succeed or expire.
 
 use crate::api::AppState;
-use crate::catalog::Episode;
+use crate::catalog::{CatalogIndex, Episode};
 use crate::ids::{MediaId, SeriesKey};
 use crate::import::rfc3339;
 use crate::library;
@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -50,6 +50,11 @@ pub const TASKS: &[&str] = &[
 ];
 const COMMAND_LEASE: Duration = Duration::from_secs(15 * 60);
 const MAX_COMMAND_ATTEMPTS: i64 = 3;
+/// First wait of a search command that met an outage (doubles with each try that meets one).
+const OUTAGE_RETRY: Duration = Duration::from_secs(60);
+const OUTAGE_RETRY_MAX: Duration = Duration::from_secs(3_600);
+/// Longest wait of an explicit request between tries that met an outage.
+const REQUEST_OUTAGE_MAX: Duration = Duration::from_secs(6 * 3_600);
 const COMMANDS_PER_PASS: usize = 4;
 const METADATA_PER_RUN: usize = 25;
 
@@ -234,6 +239,49 @@ pub fn queue_command(
     Ok(id)
 }
 
+/// As `queue_command`, for a person who asks: a command that is waiting out an outage is tried
+/// again at the next pass, as if for the first time, and a search also covers what was held
+/// after a cancel.
+pub fn ask_command(
+    c: &Connection,
+    name: &str,
+    media_id: Option<MediaId>,
+    now: &str,
+) -> Result<String> {
+    if let ("search", Some(scope)) = (name, media_id) {
+        library::end_hold(c, scope)?;
+    }
+    hurry_command(c, name, media_id, now)
+}
+
+/// Queues a search of `scope` because a person wants another download of `units`: only their
+/// holds end, not those of whatever else `scope` covers.
+pub fn ask_for_another(
+    c: &Connection,
+    scope: MediaId,
+    units: &[MediaId],
+    now: &str,
+) -> Result<String> {
+    for unit in units {
+        library::end_hold(c, *unit)?;
+    }
+    hurry_command(c, "search", Some(scope), now)
+}
+
+fn hurry_command(
+    c: &Connection,
+    name: &str,
+    media_id: Option<MediaId>,
+    now: &str,
+) -> Result<String> {
+    let id = queue_command(c, name, media_id, now)?;
+    c.execute(
+        "UPDATE commands SET next_attempt_at = NULL, outages = 0 WHERE id = ?1 AND state = 'queued'",
+        [&id],
+    )?;
+    Ok(id)
+}
+
 /// A command as stored. It has no `Serialize`: a client only ever gets `PublicCommand`, which
 /// `public()` makes (so a route cannot return a stored row by accident).
 #[derive(Debug, Clone)]
@@ -247,6 +295,8 @@ pub struct Command {
     pub finished_at: Option<String>,
     pub result: Option<Value>,
     pub attempts: i64,
+    /// Tries in a row that met an outage.
+    outages: i64,
 }
 
 impl Command {
@@ -318,11 +368,12 @@ fn command_row(r: &rusqlite::Row) -> rusqlite::Result<Command> {
             .get::<_, Option<String>>(7)?
             .and_then(|s| serde_json::from_str(&s).ok()),
         attempts: r.get(8)?,
+        outages: r.get(9)?,
     })
 }
 
 const COMMAND_COLUMNS: &str =
-    "id, name, media_id, state, created_at, started_at, finished_at, result, attempts";
+    "id, name, media_id, state, created_at, started_at, finished_at, result, attempts, outages";
 
 pub fn get_command(c: &Connection, id: &str) -> Result<Option<Command>> {
     Ok(c.query_row(
@@ -728,8 +779,8 @@ async fn prune(st: &AppState, now: OffsetDateTime) -> Result<Value> {
         .await
 }
 
-/// Claims the oldest queued command not already run in this pass (batched commands
-/// continue in later passes, so other work is never starved).
+/// Claims the oldest queued command that is due and not already run in this pass (batched
+/// commands continue in later passes, so other work is never starved).
 async fn claim(
     st: &AppState,
     now: OffsetDateTime,
@@ -740,8 +791,8 @@ async fn claim(
         .with(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let id: Option<String> = {
-                let mut stmt = tx.prepare("SELECT id FROM commands WHERE state = 'queued' ORDER BY created_at, id")?;
-                let ids = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut stmt = tx.prepare("SELECT id FROM commands WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) ORDER BY created_at, id")?;
+                let ids = stmt.query_map([&now_s], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 ids.into_iter().find(|i| !exclude.contains(i))
             };
             let Some(id) = id else { return Ok(None) };
@@ -761,7 +812,20 @@ pub(crate) enum CommandOutcome {
     /// More work remains (batched commands): back to the queue.
     Continue(Value),
     Retry(String),
+    /// A search met an outage: tried again after a growing wait, until an explicit request
+    /// would expire too. `progressed`: something was searched first, so the waits start over.
+    /// `keep`: what the next try needs to know (an object, part of the stored result).
+    Wait {
+        error: String,
+        progressed: bool,
+        keep: Value,
+    },
     Failed(String),
+}
+
+/// Whether an explicit request made when `cmd` was would have expired by now.
+fn expired(st: &AppState, cmd: &Command, now: OffsetDateTime) -> bool {
+    parse_ts(&cmd.created_at).is_some_and(|t| now >= t + st.cfg.automation.request_expiry)
 }
 
 async fn finish(
@@ -773,21 +837,48 @@ async fn finish(
     let id = cmd.id.clone();
     let now_s = ts(now);
     let attempts = cmd.attempts;
+    let expired = expired(st, cmd, now);
+    let before = cmd.outages;
     st.store
         .with(move |c| {
             match outcome {
+                CommandOutcome::Wait { error, progressed, keep } if !expired => {
+                    let outages = if progressed { 1 } else { before + 1 };
+                    let next = ts(now + doubled(OUTAGE_RETRY, outages - 1, OUTAGE_RETRY_MAX));
+                    let mut result = keep;
+                    result["error"] = json!(error);
+                    result["retrying"] = json!(true);
+                    result["next_attempt_at"] = json!(next);
+                    c.execute(
+                        "UPDATE commands SET state = 'queued', outages = ?2, next_attempt_at = ?3, result = ?4, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
+                        params![id, outages, next, result.to_string()],
+                    )?
+                }
                 CommandOutcome::Done(v) => c.execute(
                     "UPDATE commands SET state = 'completed', finished_at = ?2, result = ?3, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
                     params![id, now_s, v.to_string()],
                 )?,
                 CommandOutcome::Continue(v) => c.execute(
-                    "UPDATE commands SET state = 'queued', result = ?2, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
+                    "UPDATE commands SET state = 'queued', attempts = 0, outages = 0, next_attempt_at = NULL, result = ?2, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
                     params![id, v.to_string()],
                 )?,
                 CommandOutcome::Retry(e) if attempts + 1 < MAX_COMMAND_ATTEMPTS => c.execute(
                     "UPDATE commands SET state = 'queued', attempts = attempts + 1, result = ?2, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
                     params![id, json!({ "error": e, "retrying": true }).to_string()],
                 )?,
+                CommandOutcome::Wait { error, mut keep, .. } => {
+                    // What was searched so far stays; what only a next try needed goes.
+                    if let Some(result) = keep.as_object_mut() {
+                        for k in ["retrying", "next_attempt_at", "put_off"] {
+                            result.remove(k);
+                        }
+                    }
+                    keep["error"] = json!(error);
+                    c.execute(
+                        "UPDATE commands SET state = 'failed', finished_at = ?2, result = ?3, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
+                        params![id, now_s, keep.to_string()],
+                    )?
+                }
                 CommandOutcome::Retry(e) | CommandOutcome::Failed(e) => c.execute(
                     "UPDATE commands SET state = 'failed', finished_at = ?2, result = ?3, lease_owner = NULL, lease_until = NULL WHERE id = ?1",
                     params![id, now_s, json!({ "error": e }).to_string()],
@@ -798,25 +889,77 @@ async fn finish(
         .await
 }
 
+/// `base` doubled `times` times, at most `max`.
+fn doubled(base: Duration, times: i64, max: Duration) -> Duration {
+    (base * (1u32 << times.clamp(0, 10) as u32)).min(max)
+}
+
+/// The units whose search met an outage in this command's earlier tries, the latest last. They
+/// go after the others, so one that can never be searched does not keep the rest waiting.
+fn put_off(cmd: &Command) -> Vec<MediaId> {
+    cmd.result
+        .as_ref()
+        .and_then(|r| r["put_off"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str()?.parse().ok())
+        .collect()
+}
+
 async fn run_command(st: &AppState, cmd: &Command, now: OffsetDateTime) -> CommandOutcome {
+    // A search waiting out an outage whose time is over ends as it stands, without another try.
+    if cmd.outages > 0 && expired(st, cmd, now) {
+        let keep = cmd.result.clone().unwrap_or_default();
+        return CommandOutcome::Wait {
+            error: keep["error"].as_str().unwrap_or("expired").to_string(),
+            progressed: false,
+            keep,
+        };
+    }
     let media: Option<MediaId> = cmd.media_id.as_deref().and_then(|m| m.parse().ok());
     let r: Result<CommandOutcome> = async {
         Ok(match cmd.name.as_str() {
             "search" => {
                 let Some(id) = media else { return Ok(CommandOutcome::Failed("search needs a media_id".into())) };
-                let targets = search_targets(st, id, now);
-                if targets.is_empty() {
+                // What an earlier try searched before it met an outage is not searched again.
+                let mut results: Vec<Value> = cmd
+                    .result
+                    .as_ref()
+                    .and_then(|r| r["results"].as_array().cloned())
+                    .unwrap_or_default();
+                let earlier = results.len();
+                let mut targets = search_targets(st, id, now);
+                let new = |t: &MediaId| results.iter().all(|r| r["target"] != json!(t));
+                targets.retain(new);
+                // What was cancelled is left alone for its day (a person who asks ends that first).
+                let holds = st.store.with(move |c| library::holds(c, now)).await?;
+                let (mut targets, held) = without_held(&st.index(), &holds, targets, now);
+                targets.retain(new);
+                if targets.is_empty() && results.is_empty() && held.is_empty() {
                     return Ok(CommandOutcome::Done(json!({ "searched": 0, "note": "nothing wanted for this item" })));
                 }
-                let mut results = vec![];
+                let mut put_off = put_off(cmd);
+                targets.sort_by_key(|t| put_off.iter().position(|p| p == t));
                 for t in targets {
                     match st.acquire(t, false, true, "automatic", now).await {
                         Ok(a) => results.push(json!({ "target": t, "plan_id": a.plan.id, "state": a.plan.state, "grabs": a.plan.execution.grabs })),
-                        Err(e) if is_outage(&e) => return Ok(CommandOutcome::Retry(e.message)),
+                        Err(e) if is_outage(&e) => {
+                            put_off.retain(|p| *p != t);
+                            put_off.push(t);
+                            return Ok(CommandOutcome::Wait {
+                                error: e.message,
+                                progressed: results.len() > earlier,
+                                keep: json!({ "results": results, "put_off": put_off }),
+                            });
+                        }
                         Err(e) => results.push(json!({ "target": t, "error": { "code": e.code, "message": e.message } })),
                     }
                 }
-                CommandOutcome::Done(json!({ "results": results }))
+                let mut done = json!({ "results": results });
+                if !held.is_empty() {
+                    done["held"] = json!(held);
+                }
+                CommandOutcome::Done(done)
             }
             "search_missing" => search_missing(st, cmd, media, now).await?,
             "rss_sync" => CommandOutcome::Done(json!(crate::rss::sync(st, now, true).await?)),
@@ -935,13 +1078,68 @@ fn search_targets(st: &AppState, id: MediaId, now: OffsetDateTime) -> Vec<MediaI
     }
 }
 
+/// What a search of `target` would look for, each by itself: a season's missing episodes, or
+/// the target.
+fn units_of(index: &CatalogIndex, target: MediaId, now: OffsetDateTime) -> Vec<MediaId> {
+    match target {
+        MediaId::Season(k, n) => index
+            .series(k)
+            .into_iter()
+            .flat_map(|s| {
+                s.episodes
+                    .iter()
+                    .flatten()
+                    .filter(|e| {
+                        e.season == n
+                            && e.monitored
+                            && !e.has_file
+                            && !e.queued
+                            && aired(e.air_date_utc.as_deref(), now)
+                    })
+                    .map(|e| library::episode_id(s.id, n, e.number))
+            })
+            .collect(),
+        MediaId::Episode(k, s, n) => vec![
+            index
+                .series(k)
+                .map_or(target, |x| library::episode_id(x.id, s, n)),
+        ],
+        MediaId::Movie { .. } | MediaId::Series(_) | MediaId::Event(_) => vec![target],
+    }
+}
+
+/// `targets` without the units on hold, and those units. A season with one on hold becomes its
+/// other missing episodes, so the held one is not searched with its season.
+fn without_held(
+    index: &CatalogIndex,
+    holds: &HashMap<MediaId, String>,
+    targets: Vec<MediaId>,
+    now: OffsetDateTime,
+) -> (Vec<MediaId>, Vec<Value>) {
+    let (mut free, mut held) = (vec![], vec![]);
+    for t in targets {
+        let units = units_of(index, t, now);
+        if !units.iter().any(|u| holds.contains_key(u)) {
+            free.push(t);
+            continue;
+        }
+        for u in units {
+            match holds.get(&u) {
+                Some(until) => held.push(json!({ "target": u, "until": until })),
+                None => free.push(u),
+            }
+        }
+    }
+    (free, held)
+}
+
 pub(crate) fn aired(date: Option<&str>, now: OffsetDateTime) -> bool {
     date.and_then(parse_ts).is_some_and(|t| t <= now)
 }
 
 /// Explicit backlog search: wanted units grouped by season, searched in batches of
-/// `searches_per_run` per pass (oldest-searched first), until every unit has been searched
-/// once since the command was created.
+/// `searches_per_run` per pass (oldest-searched first, those that met an outage last), until
+/// every unit has been searched once since the command was created.
 async fn search_missing(
     st: &AppState,
     cmd: &Command,
@@ -949,6 +1147,7 @@ async fn search_missing(
     now: OffsetDateTime,
 ) -> Result<CommandOutcome> {
     let index = st.index();
+    let scope = scope.map(|s| index.canonical(s));
     let wanted = st
         .store
         .with({
@@ -976,10 +1175,7 @@ async fn search_missing(
         .collect();
     let mut groups: BTreeMap<String, (MediaId, Option<String>)> = BTreeMap::new();
     for w in wanted {
-        if let Some(s) = scope
-            && w.media_id != s
-            && w.target != s
-        {
+        if scope.is_some_and(|s| !w.is_in(s)) {
             continue;
         }
         if w.last_search_at
@@ -993,7 +1189,9 @@ async fn search_missing(
         }
         let unit = match w.target {
             MediaId::Episode(k, s, _)
-                if !held_seasons.contains(&(w.media_id, s))
+                // (asked for by itself, an episode is not searched with its season)
+                if scope != Some(w.target)
+                    && !held_seasons.contains(&(w.media_id, s))
                     // Coexistence: a season is searched as a whole only when all of it is
                     // adopted here; otherwise its adopted episodes are searched one by one.
                     && crate::downloads::not_adopted(st, &[MediaId::Season(k, s)]).is_none() =>
@@ -1011,6 +1209,8 @@ async fn search_missing(
     }
     let mut order: Vec<(MediaId, Option<String>)> = groups.into_values().collect();
     order.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    let mut put_off = put_off(cmd);
+    order.sort_by_key(|(t, _)| put_off.iter().position(|p| p == t));
     let total = order.len();
     let batch: Vec<MediaId> = order
         .into_iter()
@@ -1025,7 +1225,18 @@ async fn search_missing(
                 searched += 1;
                 grabbed += a.plan.execution.grabs.len();
             }
-            Err(e) if is_outage(&e) => return Ok(CommandOutcome::Retry(e.message)),
+            Err(e) if is_outage(&e) => {
+                put_off.retain(|p| p != t);
+                put_off.push(*t);
+                return Ok(CommandOutcome::Wait {
+                    error: e.message,
+                    progressed: searched > 0,
+                    keep: json!({
+                        "searched_this_pass": searched, "grabbed_this_pass": grabbed,
+                        "remaining_units": total - searched, "put_off": put_off,
+                    }),
+                });
+            }
             Err(_) => searched += 1,
         }
         // Mark every wanted unit of the group as searched by this command.
@@ -1049,7 +1260,11 @@ async fn search_missing(
             .await?;
     }
     let left = total.saturating_sub(batch.len());
-    let v = json!({ "searched_this_pass": searched, "grabbed_this_pass": grabbed, "remaining_units": left });
+    let mut v = json!({ "searched_this_pass": searched, "grabbed_this_pass": grabbed, "remaining_units": left });
+    put_off.retain(|p| !batch.contains(p));
+    if !put_off.is_empty() {
+        v["put_off"] = json!(put_off);
+    }
     Ok(if left > 0 {
         CommandOutcome::Continue(v)
     } else {
@@ -1078,7 +1293,7 @@ pub fn remember_request(
         )
         .optional()?
         .unwrap_or(0);
-    let delay = (retry * (1u32 << attempts.clamp(0, 5) as u32)).min(Duration::from_secs(86_400));
+    let delay = request_delay(attempts, retry);
     c.execute(
         "INSERT INTO requests (target, media_id, state, created_at, updated_at, attempts, next_attempt_at, last_result, expires_at)
          VALUES (?1, ?2, 'active', ?3, ?3, 1, ?4, ?5, ?6)
@@ -1087,6 +1302,53 @@ pub fn remember_request(
         params![target.to_string(), media.to_string(), n, ts(now + delay), result, ts(now + expiry)],
     )?;
     Ok(())
+}
+
+/// The wait before the next try of a request that was tried `attempts` times before this one.
+fn request_delay(attempts: i64, retry: Duration) -> Duration {
+    doubled(retry, attempts, Duration::from_secs(86_400))
+}
+
+/// Counts a try of an active request that ended in an error (not an outage), to be retried
+/// with the same growing wait as one that found nothing.
+pub fn request_failed(
+    c: &Connection,
+    target: MediaId,
+    error: &str,
+    now: OffsetDateTime,
+    retry: Duration,
+) -> Result<()> {
+    let target = target.to_string();
+    let attempts: Option<i64> = c
+        .query_row(
+            "SELECT attempts FROM requests WHERE target = ?1 AND state = 'active'",
+            [&target],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(attempts) = attempts {
+        c.execute(
+            "UPDATE requests SET attempts = attempts + 1, updated_at = ?2, next_attempt_at = ?3, last_result = ?4 WHERE target = ?1 AND state = 'active'",
+            params![target, ts(now), ts(now + request_delay(attempts, retry)), error],
+        )?;
+    }
+    Ok(())
+}
+
+/// The wait after a request's try met an outage: as long again as the request has been due
+/// (its last counted try was at `last_try`, its `attempts`th), so it doubles while the outage
+/// lasts.
+fn outage_delay(
+    last_try: Option<OffsetDateTime>,
+    attempts: i64,
+    now: OffsetDateTime,
+    retry: Duration,
+) -> Duration {
+    let overdue = last_try
+        .map(|t| t + request_delay(attempts - 1, retry))
+        .and_then(|due| Duration::try_from(now - due).ok())
+        .unwrap_or_default();
+    overdue.max(retry).min(REQUEST_OUTAGE_MAX)
 }
 
 pub fn settle_request(
@@ -1100,6 +1362,25 @@ pub fn settle_request(
         "UPDATE requests SET state = ?2, last_result = ?3, updated_at = ?4 WHERE target = ?1 AND state = 'active'",
         params![target.to_string(), state, result, ts(now)],
     )?;
+    Ok(())
+}
+
+/// Ends every active request for something `ended` accepts.
+pub fn cancel_requests(
+    c: &Connection,
+    ended: impl Fn(MediaId) -> bool,
+    why: &str,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let mut stmt = c.prepare("SELECT target FROM requests WHERE state = 'active'")?;
+    let targets: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for t in targets.iter().filter_map(|t| t.parse().ok()) {
+        if ended(t) {
+            settle_request(c, t, "cancelled", why, now)?;
+        }
+    }
     Ok(())
 }
 
@@ -1121,26 +1402,44 @@ pub fn list_requests(c: &Connection, active_only: bool) -> Result<Vec<Value>> {
 
 async fn requests_pass(st: &AppState, now: OffsetDateTime) -> Result<Value> {
     let (now_s, limit) = (ts(now), st.cfg.automation.searches_per_run);
-    let due: Vec<(String, String)> = st
+    let due: Vec<(String, String, i64)> = st
         .store
         .with(move |c| {
             let expired = c.execute("UPDATE requests SET state = 'expired', updated_at = ?1 WHERE state = 'active' AND expires_at <= ?1", [&now_s])?;
             let _ = expired;
-            let mut stmt = c.prepare("SELECT target, expires_at FROM requests WHERE state = 'active' AND next_attempt_at <= ?1 ORDER BY next_attempt_at, target LIMIT ?2")?;
-            let rows = stmt.query_map(params![now_s, limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut stmt = c.prepare("SELECT target, updated_at, attempts FROM requests WHERE state = 'active' AND next_attempt_at <= ?1 ORDER BY next_attempt_at, target LIMIT ?2")?;
+            let rows = stmt.query_map(params![now_s, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
         .await?;
     let mut done = vec![];
-    for (t, _) in due {
+    let retry = st.cfg.automation.request_retry;
+    for (t, last_try, attempts) in due {
         let Ok(target) = t.parse::<MediaId>() else {
             continue;
         };
+        // Nothing of the request is searched while something of it is on hold after a cancel.
+        let holds = st.store.with(move |c| library::holds(c, now)).await?;
+        let units = units_of(&st.index(), target, now);
+        if let Some(until) = units.iter().filter_map(|u| holds.get(u)).max() {
+            done.push(json!({ "target": target, "held_until": until }));
+            let until = until.clone();
+            st.store
+                .with(move |c| {
+                    Ok(c.execute(
+                        "UPDATE requests SET next_attempt_at = ?2 WHERE target = ?1",
+                        params![t, until],
+                    )
+                    .map(|_| ())?)
+                })
+                .await?;
+            continue;
+        }
         match st.acquire(target, false, true, "automatic", now).await {
             Ok(a) => done.push(json!({ "target": target, "state": a.plan.state, "grabs": a.plan.execution.grabs.len() })),
             Err(e) if is_outage(&e) => {
                 // Outage: retry later without counting an attempt.
-                let next = ts(now + st.cfg.automation.request_retry);
+                let next = ts(now + outage_delay(parse_ts(&last_try), attempts, now, retry));
                 st.store
                     .with(move |c| Ok(c.execute("UPDATE requests SET next_attempt_at = ?2 WHERE target = ?1", params![t, next]).map(|_| ())?))
                     .await?;
@@ -1155,7 +1454,13 @@ async fn requests_pass(st: &AppState, now: OffsetDateTime) -> Result<Value> {
                     .await?;
                 done.push(json!({ "target": target, "cancelled": e.message }));
             }
-            Err(e) => done.push(json!({ "target": target, "error": e.message })),
+            Err(e) => {
+                let msg = e.message.clone();
+                st.store
+                    .with(move |c| request_failed(c, target, &msg, now, retry))
+                    .await?;
+                done.push(json!({ "target": target, "error": e.message }));
+            }
         }
     }
     Ok(json!({ "retried": done }))
@@ -1188,6 +1493,21 @@ pub async fn refresh_metadata(
     Ok(json!({ "series": series, "movies": movies }))
 }
 
+/// Gives a title its turn in the refresh order before its provider is asked, so one that cannot
+/// be refreshed goes to the back like the others instead of staying first for ever.
+async fn take_turn(st: &AppState, id: &str, now: OffsetDateTime) -> Result<()> {
+    let (id, now) = (id.to_string(), ts(now));
+    st.store
+        .with(move |c| {
+            c.execute(
+                "UPDATE media SET refreshed_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+            Ok(())
+        })
+        .await
+}
+
 /// Movie release evidence, status and runtime from Plex or TMDB (fresh), when configured.
 /// Without either, availability still advances with the clock from the recorded release dates.
 async fn refresh_movies(
@@ -1201,16 +1521,17 @@ async fn refresh_movies(
         );
     };
     let only_s = only.map(|m| m.to_string());
-    let rows: Vec<(String, String)> = st
+    let ids: Vec<String> = st
         .store
         .with(move |c| {
-            let mut stmt = c.prepare("SELECT id, data FROM media WHERE kind = 'movie' AND managed = 1 AND (?1 IS NULL OR id = ?1) ORDER BY COALESCE(refreshed_at, ''), id LIMIT ?2")?;
-            let rows = stmt.query_map(params![only_s, METADATA_PER_RUN as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut stmt = c.prepare("SELECT id FROM media WHERE kind = 'movie' AND managed = 1 AND (?1 IS NULL OR id = ?1) ORDER BY COALESCE(refreshed_at, ''), id LIMIT ?2")?;
+            let rows = stmt.query_map(params![only_s, METADATA_PER_RUN as i64], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
         .await?;
     let mut results = vec![];
-    for (id, data) in rows {
+    for id in ids {
+        take_turn(st, &id, now).await?;
         let Ok(MediaId::Movie { tmdb: tmdb_id }) = id.parse::<MediaId>() else {
             continue;
         };
@@ -1235,30 +1556,45 @@ async fn refresh_movies(
                 continue;
             }
         };
-        let Ok(mut movie) = serde_json::from_str::<crate::catalog::Movie>(&data) else {
-            continue;
-        };
-        let release = fetched.release();
-        // Only evidence the provider actually states replaces what is recorded. "On sale today"
-        // (Plex) is an observation, so it never moves an earlier recorded date forward.
-        movie.in_cinemas = release.in_cinemas.or(movie.in_cinemas);
-        movie.physical_release = release.physical_release.or(movie.physical_release);
-        movie.digital_release = match (release.digital_release, movie.digital_release) {
-            (Some(new), Some(old)) if fetched.observed_digital => Some(new.min(old)),
-            (new, old) => new.or(old),
-        };
-        movie.status = fetched.status.clone().or(movie.status);
-        movie.runtime_minutes = fetched.runtime.filter(|r| *r > 0).or(movie.runtime_minutes);
-        let (id2, now_s, json_s) = (id.clone(), ts(now), serde_json::to_string(&movie)?);
-        st.store
+        let (id2, now_s) = (id.clone(), ts(now));
+        let stored = st
+            .store
             .with(move |c| {
-                c.execute(
-                    "UPDATE media SET data = ?2, refreshed_at = ?3, updated_at = ?3 WHERE id = ?1",
-                    params![id2, json_s, now_s],
+                // The row as it is now, not as it was before the provider was asked: what was
+                // changed meanwhile (the quality level, say) stays.
+                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let data: Option<String> = tx
+                    .query_row("SELECT data FROM media WHERE id = ?1", [&id2], |r| r.get(0))
+                    .optional()?;
+                let Some(mut movie) =
+                    data.and_then(|d| serde_json::from_str::<crate::catalog::Movie>(&d).ok())
+                else {
+                    return Ok(None);
+                };
+                let release = fetched.release();
+                // Only evidence the provider actually states replaces what is recorded. "On sale
+                // today" (Plex) is an observation, so it never moves an earlier recorded date
+                // forward.
+                movie.in_cinemas = release.in_cinemas.or(movie.in_cinemas);
+                movie.physical_release = release.physical_release.or(movie.physical_release);
+                movie.digital_release = match (release.digital_release, movie.digital_release) {
+                    (Some(new), Some(old)) if fetched.observed_digital => Some(new.min(old)),
+                    (new, old) => new.or(old),
+                };
+                movie.status = fetched.status.clone().or(movie.status);
+                movie.runtime_minutes =
+                    fetched.runtime.filter(|r| *r > 0).or(movie.runtime_minutes);
+                tx.execute(
+                    "UPDATE media SET data = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id2, serde_json::to_string(&movie)?, now_s],
                 )?;
-                Ok(())
+                tx.commit()?;
+                Ok(Some(movie))
             })
             .await?;
+        let Some(movie) = stored else {
+            continue;
+        };
         results.push(json!({ "movie": id, "digital_release": movie.digital_release, "physical_release": movie.physical_release, "in_cinemas": movie.in_cinemas }));
     }
     st.reload_index().await?;
@@ -1292,6 +1628,7 @@ async fn refresh_series(
     let index = st.index();
     let mut results = vec![];
     for id in ids {
+        take_turn(st, &id, now).await?;
         let Ok(mid) = id.parse::<MediaId>() else {
             continue;
         };
@@ -1351,17 +1688,9 @@ async fn refresh_series(
                 })
             })
             .collect();
-        let (id2, now_s) = (id.clone(), ts(now));
         let r = st
             .store
-            .with(move |c| {
-                let r = library::upsert_episodes(c, mid, &list, now)?;
-                c.execute(
-                    "UPDATE media SET refreshed_at = ?2 WHERE id = ?1",
-                    params![id2, now_s],
-                )?;
-                Ok(r)
-            })
+            .with(move |c| library::upsert_episodes(c, mid, &list, now))
             .await
             .context("episode upsert")?;
         results.push(json!({ "series": id, "added": r.added, "updated": r.updated, "skipped": r.skipped, "held_back": r.held_back, "hold": r.hold, "divergence": r.divergence }));

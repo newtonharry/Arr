@@ -20,7 +20,7 @@ use crate::ids::MediaId;
 use crate::import::rfc3339;
 use crate::library;
 use crate::paths;
-use crate::probe::{self, Probe};
+use crate::probe::{self, Probe, ProbeError};
 use crate::quality::Quality;
 use crate::release::{self, Numbering, Revision};
 use crate::settings::{MediaKind, MediaManagement};
@@ -129,10 +129,31 @@ fn ext_of(name: &str) -> Option<String> {
     Some(ext.to_ascii_lowercase())
 }
 
-fn sample_name(name: &str) -> bool {
-    let stem = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    stem.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| w == "sample")
+/// A file's own name without its video extension (".ts" would read as a telesync).
+pub(crate) fn video_stem(name: &str) -> &str {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.rsplit_once('.')
+        .filter(|(_, e)| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .map_or(base, |(stem, _)| stem)
+}
+
+/// Whether a file's own name says it is a sample. The word doesn't count in the title of the
+/// episode the file is named for (`titles`), right after the numbering; anywhere else it does.
+pub fn sample_name(name: &str, titles: &Titles) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let named = base
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| *w == "sample")
+        .count();
+    if named == 0 {
+        return false;
+    }
+    let read =
+        |p: release::ParsedRelease| p.extra_markers.iter().filter(|m| *m == "sample").count();
+    let in_title = read(release::parse(base))
+        .saturating_sub(read(release::parse_titled(base, title_in(titles))));
+    named > in_title
 }
 
 /// A file name that says it isn't an episode (an extra, a trailer, a special...). Only used
@@ -231,6 +252,15 @@ fn confined(root: &Path, file: Option<&Path>, apart: &[PathBuf]) -> Result<(), R
 pub struct Replacement {
     pub file_id: i64,
     pub path: String,
+    /// The owned file's size and time when it was judged: another one put there since is not
+    /// the one being replaced.
+    pub seen: Option<(u64, i64)>,
+}
+
+/// The size and time by which a changed file is noticed; `None` when it cannot be looked at.
+fn size_and_time(p: &Path) -> Option<(u64, i64)> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    Some((m.len(), crate::fsutil::mtime(&m)))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -258,12 +288,29 @@ pub type EpisodeMap = std::collections::BTreeMap<
     std::collections::BTreeMap<u16, (Option<u32>, Option<FileEvidence>)>,
 >;
 
+/// The titles of a series' episodes by (season, episode), for reading the names of its files.
+pub type Titles = std::collections::BTreeMap<(u16, u16), String>;
+
+pub fn titles_of(s: &crate::catalog::Series) -> Titles {
+    s.episodes
+        .iter()
+        .flatten()
+        .filter_map(|e| Some(((e.season, e.number), e.title.clone()?)))
+        .collect()
+}
+
+pub(crate) fn title_in<'a>(titles: &'a Titles) -> impl Fn(u16, u16) -> Option<&'a str> {
+    move |season, n| titles.get(&(season, n)).map(String::as_str)
+}
+
 pub struct ItemInfo {
     /// Folder relative to the root (`Title (Year)` or `Series Title`).
     pub folder: String,
     pub runtime: Option<u32>,
     /// Season number -> (episode number -> (runtime, existing evidence, file id)).
     pub episodes: EpisodeMap,
+    /// A series' episode titles.
+    pub titles: Titles,
     pub existing: Option<FileEvidence>,
     pub series: Option<MediaId>,
     /// Title/alias/year identity the payload's names must not contradict.
@@ -291,11 +338,11 @@ fn scene_name(client_name: &str, ext: &str) -> String {
 
 /// An importable video of a pack: its safe relative path, or `None` for anything else
 /// (not a video, a sample or extra, an unsafe name).
-fn candidate(name: &str) -> Option<String> {
+fn candidate(name: &str, titles: &Titles) -> Option<String> {
     let rel = paths::safe_rel(name)?;
     let rel = paths::rel_string(&rel).unwrap_or_else(|| rel.to_string_lossy().into_owned());
     let ext = ext_of(&rel)?;
-    (VIDEO_EXTENSIONS.contains(&ext.as_str()) && !excluded(&rel) && !sample_name(&rel))
+    (VIDEO_EXTENSIONS.contains(&ext.as_str()) && !excluded(&rel) && !sample_name(&rel, titles))
         .then_some(rel)
 }
 
@@ -404,17 +451,18 @@ pub struct PackPlan {
 /// wanted when it is an importable video (not a sample or extra) whose episodes (see
 /// `held_episodes`) are all in `targets`, which is exactly the test `select` applies at
 /// import. Subtitles, nfo files and the like are not fetched when a selection is made.
-/// `known` is the series' episodes in the catalog. `Err`: no file maps to a wanted episode.
+/// `known` is the series' episodes in the catalog and `titles` their titles. `Err`: no file maps to a wanted episode.
 pub fn pack_plan(
     files: &[(String, u64)],
     series: MediaId,
     targets: &[MediaId],
     known: &[MediaId],
+    titles: &Titles,
 ) -> Result<PackPlan, String> {
     let (at, cands): (Vec<usize>, Vec<(String, u64)>) = files
         .iter()
         .enumerate()
-        .filter_map(|(i, (name, size))| candidate(name).map(|rel| (i, (rel, *size))))
+        .filter_map(|(i, (name, size))| candidate(name, titles).map(|rel| (i, (rel, *size))))
         .unzip();
     let held = held_episodes(&cands, series, known, true);
     let mut wanted = vec![];
@@ -496,7 +544,7 @@ pub fn select(
             });
             continue;
         }
-        if excluded(&rel) || sample_name(&rel) {
+        if excluded(&rel) || sample_name(&rel, &item.titles) {
             skipped.push(Skipped {
                 file: rel,
                 reason: "sample or extra".into(),
@@ -538,7 +586,7 @@ pub fn select(
     {
         let cands: Vec<(String, u64)> = files
             .iter()
-            .filter_map(|f| candidate(&f.name).map(|rel| (rel, f.size)))
+            .filter_map(|f| candidate(&f.name, &item.titles).map(|rel| (rel, f.size)))
             .collect();
         let held = held_episodes(&cands, series, &known_episodes(item), true);
         elim = held
@@ -573,7 +621,11 @@ pub fn select(
                     .existing
                     .as_ref()
                     .and_then(|ev| ev.path.clone())
-                    .map(|path| Replacement { file_id: 0, path });
+                    .map(|path| Replacement {
+                        file_id: 0,
+                        path,
+                        seen: None,
+                    });
                 planned.push(Planned {
                     source: local_save.join(rel),
                     rel: rel.clone(),
@@ -661,10 +713,11 @@ pub fn select(
                         existing.iter().map(|ev| ev.path.as_ref()).collect();
                     match (all_replace, paths.len(), existing.len() == eps.len()) {
                         (true, 1, true) => {
-                            replace = existing[0]
-                                .path
-                                .clone()
-                                .map(|path| Replacement { file_id: 0, path });
+                            replace = existing[0].path.clone().map(|path| Replacement {
+                                file_id: 0,
+                                path,
+                                seen: None,
+                            });
                         }
                         _ => {
                             skipped.push(Skipped {
@@ -737,7 +790,6 @@ pub enum Outcome {
     NotReady,
 }
 
-/// Imports every due completed grab (bounded per pass).
 /// What an error from the download client says at import time: for a sport grab the typed
 /// reason (sign-in failed, unreachable, ...; the client's text goes to the log), for any other
 /// the label and the error as before.
@@ -755,9 +807,11 @@ fn client_blocked(g: &Grab, label: &str, e: &crate::upstream::UpstreamError) -> 
 
 /// A place the import can be made to stop dead, for tests of crash recovery: `(grab id, point)`.
 /// The points are `after_stage`, `after_backup` (a replaced file moved aside, before the journal
-/// says so), `after_link` (published but the staged copy not yet removed), `after_published`,
-/// `after_commit` and `before_apply`. Stopping there leaves exactly what a
-/// crash at that line leaves: the import's own writes so far, and the grab `importing`.
+/// says so), `after_claim` (the name taken, before the rename onto it), `after_link` (published
+/// but the staged copy not yet removed), `after_published`, `after_commit` and `before_apply`.
+/// Stopping there leaves exactly what a crash at that line leaves: the import's own writes so
+/// far, and the grab `importing`. Two stop nothing: with `no_hard_links` the library behaves like
+/// a drive that has none, and with `no_restore` a moved-aside original cannot be put back.
 #[doc(hidden)]
 pub static CRASH_AT: std::sync::Mutex<Vec<(String, &'static str)>> =
     std::sync::Mutex::new(Vec::new());
@@ -812,15 +866,17 @@ async fn still_ours(st: &AppState, id: &str) -> Result<bool> {
         .await
 }
 
+/// Imports every due completed grab, and tries blocked ones whose backoff has passed again
+/// (bounded per pass).
 pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
     let now_s = rfc3339(now);
     // A grab whose import lease ran out is not being imported (imports run one at a time, in
-    // the worker): it goes back to `completed` and is tried again now, not only after a restart.
+    // the worker): it goes back to what it was and is tried again now, not only after a restart.
     let n2 = now_s.clone();
     st.store
         .with(move |c| {
             c.execute(
-                "UPDATE grabs SET state = 'completed', lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE active = 1 AND state = 'importing' AND lease_until <= ?1",
+                "UPDATE grabs SET state = CASE WHEN last_error IS NULL THEN 'completed' ELSE 'import_blocked' END, lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE active = 1 AND state = 'importing' AND lease_until <= ?1",
                 [n2],
             )?;
             Ok(())
@@ -831,7 +887,9 @@ pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
         .with(move |c| {
             downloads::select(
                 c,
-                "active = 1 AND state = 'completed' AND next_attempt_at <= ?1 ORDER BY completed_at LIMIT 5",
+                // (finished downloads first: blocked imports being tried again, however many,
+                // never hold them up)
+                "active = 1 AND state IN ('completed', 'import_blocked') AND next_attempt_at <= ?1 ORDER BY state = 'import_blocked', CASE state WHEN 'completed' THEN completed_at ELSE next_attempt_at END LIMIT 5",
                 &[&now_s],
             )
         })
@@ -843,14 +901,14 @@ pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
             Ok(false) => {}
             Err(e) => {
                 // An error part way (the database refusing a write) leaves the grab
-                // `importing`: it goes back to `completed`, tried again after a while.
+                // `importing`: it goes back to what it was, tried again after a while.
                 let (id, owner) = (g.id.clone(), st.worker.instance.clone());
                 let (n, retry) = (rfc3339(now), rfc3339(now + Duration::from_secs(300)));
                 let _ = st
                     .store
                     .with(move |c| {
                         c.execute(
-                            "UPDATE grabs SET state = 'completed', lease_owner = NULL, lease_until = NULL, next_attempt_at = ?3, updated_at = ?4 WHERE id = ?1 AND state = 'importing' AND lease_owner = ?2",
+                            "UPDATE grabs SET state = CASE WHEN last_error IS NULL THEN 'completed' ELSE 'import_blocked' END, lease_owner = NULL, lease_until = NULL, next_attempt_at = ?3, updated_at = ?4 WHERE id = ?1 AND state = 'importing' AND lease_owner = ?2",
                             params![id, owner, retry, n],
                         )?;
                         Ok(())
@@ -877,7 +935,7 @@ async fn import_one(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<bool
         st.store
             .with(move |c| {
                 Ok(c.execute(
-                    "UPDATE grabs SET state = 'importing', lease_owner = ?2, lease_until = ?3 WHERE id = ?1 AND state = 'completed'",
+                    "UPDATE grabs SET state = 'importing', lease_owner = ?2, lease_until = ?3 WHERE id = ?1 AND state IN ('completed', 'import_blocked')",
                     params![id, owner, until],
                 )?)
             })
@@ -898,6 +956,15 @@ async fn import_one(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<bool
             Outcome::Blocked(R::Internal.encode())
         }
         Err(e) => Outcome::Blocked(format!("{e:#}")),
+    };
+    // A blocked import had its whole download: a torrent that is not ready now (its drive is
+    // away, or it is being checked) is waited for. Back among the downloads, it would be failed
+    // and blocklisted for the time it has already been in trouble.
+    let outcome = match outcome {
+        Outcome::NotReady if g.state == "import_blocked" => {
+            Outcome::Blocked(g.last_error.clone().unwrap_or_default())
+        }
+        o => o,
     };
     if matches!(outcome, Outcome::Imported { .. }) && failpoint(&g.id, "before_apply").is_err() {
         return Ok(false);
@@ -998,7 +1065,9 @@ async fn apply(st: &AppState, g: &Grab, outcome: Outcome, now: OffsetDateTime) -
                     Ok(())
                 })
                 .await?;
-            if g.last_error.as_deref() != Some(reason.as_str()) {
+            // (the same reason at every retry is one event, whatever numbers it names now)
+            let plain = |s: &str| s.replace(|c: char| c.is_ascii_digit(), "");
+            if g.last_error.as_deref().map(plain) != Some(plain(&reason)) {
                 let (media_s, target_s, gid) =
                     (g.media_id.to_string(), g.target.to_string(), g.id.clone());
                 let at = rfc3339(now);
@@ -1084,6 +1153,7 @@ fn item_info(st: &AppState, g: &Grab, mm: &MediaManagement) -> Result<ItemInfo, 
                 folder,
                 runtime: m.runtime_minutes,
                 episodes: Default::default(),
+                titles: Default::default(),
                 existing: m.file.clone(),
                 series: None,
                 identity: Some(crate::identity::Identity::movie(m)),
@@ -1132,6 +1202,7 @@ fn item_info(st: &AppState, g: &Grab, mm: &MediaManagement) -> Result<ItemInfo, 
                 folder,
                 runtime: s.runtime_minutes,
                 episodes,
+                titles: titles_of(s),
                 existing: None,
                 series: Some(s.id),
                 identity: Some(crate::identity::Identity::series(s)),
@@ -1289,9 +1360,17 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
     // example the native app) put into the item's folder since the last scan is recognised
     // now, so this download never adds a second copy. Covered targets are then skipped, or
     // the grab waits as import_blocked; revision replacements still see the owned file.
-    if let Err(e) = crate::scan::scan_item(st, g.media_id, now).await {
+    let unseen = match crate::scan::scan_item(st, g.media_id, now).await {
+        // (the folder, or part of it, could not be looked at: what it holds is not known)
+        Ok(v) if v["status"] == "incomplete" || v["status"] == "unavailable" => {
+            Some(v["detail"].as_str().unwrap_or("incomplete").to_string())
+        }
+        Ok(_) => None,
+        Err(e) => Some(format!("{e:#}")),
+    };
+    if let Some(why) = unseen {
         return Ok(Outcome::Blocked(format!(
-            "the destination folder could not be reconciled before importing: {e:#}"
+            "the destination folder could not be reconciled before importing: {why}"
         )));
     }
     let item = match item_info(st, g, &mm) {
@@ -1366,7 +1445,9 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
             let file = p.rel.rsplit('/').next().unwrap_or(&p.rel);
             let file = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
             for name in [file, torrent_name.as_str()] {
-                match crate::decision::explicit_language(&allowed, &release::parse(name)) {
+                // (a word of the titles of the episodes a name holds is not a language marker)
+                let parsed = release::parse_titled(name, title_in(&item.titles));
+                match crate::decision::explicit_language(&allowed, &parsed) {
                     crate::decision::Explicit::Allowed => break,
                     crate::decision::Explicit::Rejected(_, why) => {
                         return Ok(Outcome::Failed(
@@ -1411,30 +1492,40 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
                 .and_then(|q| crate::decision::revision_rule(ev.as_ref(), q, grab_revision))
         };
         let (path, ms) = (r.path.clone(), media_s.clone());
-        let row: Option<(i64, Vec<String>)> = st
+        type Row = (i64, Option<i64>, Option<i64>, Vec<String>);
+        let row: Option<Row> = st
             .store
             .with(move |c| {
-                let id: Option<i64> = c
+                let file: Option<(i64, Option<i64>, Option<i64>)> = c
                     .query_row(
-                        "SELECT id FROM files WHERE media_id = ?1 AND path = ?2 AND present = 1",
+                        "SELECT id, size, mtime FROM files WHERE media_id = ?1 AND path = ?2 AND present = 1",
                         params![ms, path],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                let Some(id) = id else { return Ok(None) };
+                let Some((id, size, mtime)) = file else {
+                    return Ok(None);
+                };
                 let mut stmt = c.prepare("SELECT target FROM file_targets WHERE file_id = ?1")?;
                 let targets = stmt
                     .query_map([id], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(Some((id, targets)))
+                Ok(Some((id, size, mtime, targets)))
             })
             .await?;
-        let covered = row.as_ref().is_some_and(|(_, t)| {
+        let covered = row.as_ref().is_some_and(|(.., t)| {
             t.iter()
                 .all(|x| p.targets.iter().any(|y| y.to_string() == *x))
         });
         match (check, row) {
-            (Ok(()), Some((id, _))) if covered => r.file_id = id,
+            (Ok(()), Some((id, size, mtime, _))) if covered => {
+                r.file_id = id;
+                // What was judged is the file as recorded: one swapped in since the scan looked
+                // is not it. (What the record does not say is taken from the disk.)
+                r.seen = size_and_time(&root.join(&r.path)).filter(|(s, t)| {
+                    size.is_none_or(|x| x as u64 == *s) && mtime.is_none_or(|x| x == *t)
+                });
+            }
             (Err(e), _) => {
                 return Ok(Outcome::Blocked(format!(
                     "revision replacement of {} refused at import: {e}",
@@ -1518,7 +1609,14 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
                 probes.push(pr);
                 ok_planned.push(p);
             }
-            Err(e) => media_failures.push(format!("{}: {e}", p.rel)),
+            // ffprobe itself in trouble says nothing about the download: never blocklist for it.
+            Err(ProbeError::Tool(e)) => {
+                return Ok(Outcome::Blocked(format!(
+                    "{}: the file could not be checked: {e}",
+                    p.rel
+                )));
+            }
+            Err(ProbeError::Media(e)) => media_failures.push(format!("{}: {e}", p.rel)),
         }
     }
     if ok_planned.is_empty() {
@@ -1542,13 +1640,7 @@ async fn import_grab(st: &AppState, g: &Grab, now: OffsetDateTime) -> Result<Out
         .and_then(|id| l.settings.profile(id));
     let mut qualities = vec![];
     let named_quality = |name: &str| {
-        let base = name.rsplit('/').next().unwrap_or(name);
-        let stem = base
-            .rsplit_once('.')
-            .filter(|(_, e)| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
-            .map(|(s, _)| s)
-            .unwrap_or(base);
-        let parsed = release::parse(stem);
+        let parsed = release::parse_titled(video_stem(name), title_in(&item.titles));
         (parsed.quality_basis == release::QualityBasis::Parsed).then_some(parsed.quality)
     };
     let client_name = g.client_name.clone().unwrap_or_default();
@@ -1742,7 +1834,7 @@ async fn import_event(
     let videos: Vec<(&FileEntry, String)> = wanted
         .iter()
         .filter(|f| f.complete)
-        .filter_map(|f| candidate(&f.name).map(|rel| (*f, rel)))
+        .filter_map(|f| candidate(&f.name, &Titles::new()).map(|rel| (*f, rel)))
         .collect();
     let (file, rel) = match videos.as_slice() {
         [one] => (one.0, one.1.clone()),
@@ -1799,7 +1891,11 @@ async fn import_event(
     }
     let pr = match probe::run(&lib.ffprobe, &canonical, lib.probe_timeout).await {
         Ok(pr) => pr,
-        Err(err) => {
+        Err(ProbeError::Tool(err)) => {
+            tracing::warn!(grab = %g.id, "sport download could not be checked: {err}");
+            return Ok(Outcome::Blocked(R::ProbeFailed.encode()));
+        }
+        Err(ProbeError::Media(err)) => {
             tracing::warn!(grab = %g.id, "sport download failed the media probe: {err}");
             return Ok(Outcome::Failed("invalid_media", R::NotPlayable.encode()));
         }
@@ -2255,6 +2351,52 @@ fn rollback_staged(
     Ok(())
 }
 
+/// Puts the staged file in place on a drive without hard links (exFAT, some network and FUSE
+/// drives). The name is claimed with a new empty file, which fails when anything is there, and
+/// the rename replaces only that. Once the name is ours, and not before, what tells the file from
+/// anyone else's after a crash is journaled: its time, as such a drive can number its files anew
+/// each time it is mounted. (A stop in between leaves an empty file, which recovery keeps.)
+fn place_by_rename(
+    store: &crate::store::Store,
+    g: &Grab,
+    s: &Staged,
+) -> Result<std::io::Result<()>, FileError> {
+    let mtime = match std::fs::symlink_metadata(&s.staged) {
+        Ok(m) => crate::fsutil::mtime(&m),
+        Err(e) => return Ok(Err(e)),
+    };
+    store.blocking(|c| {
+        c.execute(
+            "UPDATE import_journal SET staged_ino = NULL WHERE id = ?1",
+            [s.journal],
+        )?;
+        Ok(())
+    })?;
+    if let Err(e) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&s.dest)
+    {
+        return Ok(Err(e));
+    }
+    let unclaim = || {
+        if std::fs::symlink_metadata(&s.dest).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(&s.dest);
+        }
+    };
+    store
+        .blocking(|c| {
+            c.execute(
+                "UPDATE import_journal SET placed_mtime = ?2 WHERE id = ?1",
+                params![s.journal, mtime],
+            )?;
+            Ok(())
+        })
+        .inspect_err(|_| unclaim())?;
+    failpoint(&g.id, "after_claim")?;
+    Ok(std::fs::rename(&s.staged, &s.dest).inspect_err(|_| unclaim()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish(
     store: &crate::store::Store,
@@ -2273,6 +2415,11 @@ fn publish(
         paths::check_no_symlinks(root, &old).map_err(FileError::Blocked)?;
         match std::fs::symlink_metadata(&old) {
             Ok(m) if m.file_type().is_file() => {
+                if r.seen != Some((m.len(), crate::fsutil::mtime(&m))) {
+                    let why = format!("{} changed during the import; not replaced", r.path);
+                    rollback_staged(store, s.journal, &s.staged, &why)?;
+                    return Err(FileError::Blocked(why));
+                }
                 // Where the original goes and which file it is are journaled before it moves,
                 // so a crash (or a database error) right after the move still restores it. A
                 // rename keeps the file's identity. (A random token: never another's name.)
@@ -2293,6 +2440,19 @@ fn publish(
                 })?;
                 failpoint(&g.id, "after_backup")?;
                 store.blocking(|c| journal_set(c, s.journal, "backed_up", None))?;
+                // What was moved is looked at again: another file can have taken the name between
+                // the look above and the move.
+                if size_and_time(&b) != r.seen {
+                    let why = format!("{} changed during the import; not replaced", r.path);
+                    if let Err(e) = put_back(&b, &old) {
+                        let _ = std::fs::remove_file(&s.staged);
+                        let why = format!("{why}; then it could not be put back: {e:#}");
+                        store.blocking(|c| journal_set(c, s.journal, "backed_up", Some(&why)))?;
+                        return Err(FileError::Blocked(why));
+                    }
+                    rollback_staged(store, s.journal, &s.staged, &why)?;
+                    return Err(FileError::Blocked(why));
+                }
                 backup = Some(b);
             }
             Ok(_) => {
@@ -2315,12 +2475,31 @@ fn publish(
         store.blocking(|c| journal_set(c, s.journal, "rolled_back", Some(&why)))?;
         return Err(FileError::Blocked(why));
     }
-    if let Err(e) = std::fs::hard_link(&s.staged, &s.dest) {
-        // Restore the original before reporting.
-        if let (Some(b), Some(r)) = (&backup, &p.replace) {
-            let _ = std::fs::rename(b, root.join(&r.path));
-        }
+    let linked = match failpoint(&g.id, "no_hard_links") {
+        Ok(()) => std::fs::hard_link(&s.staged, &s.dest),
+        Err(_) => Err(std::io::ErrorKind::Unsupported.into()),
+    };
+    let placed = match linked {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => place_by_rename(store, g, s)?,
+        r => r,
+    };
+    if let Err(e) = placed {
         let _ = std::fs::remove_file(&s.staged);
+        // Restore the original before reporting. While it cannot go back, the row stays
+        // unfinished: the next attempt, or a restart, tries again.
+        if let (Some(b), Some(r)) = (&backup, &p.replace)
+            && let Err(why) = failpoint(&g.id, "no_restore")
+                .map_err(|_| anyhow::anyhow!("stopped for a test"))
+                .and_then(|()| put_back(b, &root.join(&r.path)))
+        {
+            let why = format!(
+                "cannot publish {}: {}; then the original could not be put back: {why:#}",
+                s.dest.display(),
+                e.kind()
+            );
+            store.blocking(|c| journal_set(c, s.journal, "backed_up", Some(&why)))?;
+            return Err(FileError::Blocked(why));
+        }
         store.blocking(|c| {
             journal_set(
                 c,
@@ -2433,14 +2612,44 @@ fn publish(
     })?;
     failpoint(&g.id, "after_commit")?;
     if let Some(b) = backup {
-        let _ = std::fs::remove_file(&b);
-        store.blocking(|c| journal_set(c, s.journal, "backup_removed", None))?;
+        match std::fs::remove_file(&b) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                // The row stays `committed`: the next start tries again.
+                tracing::warn!("cannot remove the replaced file {}: {e}", b.display());
+            }
+            _ => store.blocking(|c| journal_set(c, s.journal, "backup_removed", None))?,
+        }
     }
     Ok(())
 }
 
+/// Moves a moved-aside original back to its place, never over a file that has taken it since.
+/// (A stop part way on a drive without hard links leaves an empty file at its place. That may be
+/// someone's, so it is reported like any other and the original stays kept.)
+fn put_back(backup: &Path, original: &Path) -> Result<()> {
+    let kept = || format!("the original is kept as {}", backup.display());
+    let moved = match crate::trash::move_no_clobber(backup, original) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let id = |p: &Path| {
+                crate::fsutil::file_id(p)
+                    .with_context(|| format!("cannot look at {}", p.display()))
+                    .with_context(kept)
+            };
+            if id(backup)? != id(original)? {
+                anyhow::bail!("{}: another file is at {}", kept(), original.display());
+            }
+            // Linked back by an attempt that stopped before the backup name was removed.
+            std::fs::remove_file(backup)
+        }
+        r => r,
+    };
+    moved
+        .with_context(|| format!("cannot restore {}", original.display()))
+        .with_context(kept)
+}
+
 /// Startup recovery of interrupted imports. Uncommitted rows are rolled back: our staged or
-/// published inode is removed (only if it is still ours) and a moved-aside original is
+/// published file is removed (only if it is still ours) and a moved-aside original is
 /// restored. Committed rows with a leftover backup have it removed.
 pub fn recover(c: &Connection) -> Result<Vec<String>> {
     recover_rows(c, None)
@@ -2457,7 +2666,7 @@ const GRAB_ROWS: &str =
 fn recover_rows(c: &Connection, grab: Option<(&str, &str)>) -> Result<Vec<String>> {
     let mut notes = vec![];
     let mut stmt = c.prepare(&format!(
-        "SELECT id, root, dest, state, staged, staged_ino, replaced_path, backup, backup_ino FROM import_journal WHERE state IN ('planned', 'staged', 'backed_up', 'published', 'committed') AND (state != 'committed' OR backup IS NOT NULL) AND (?1 IS NULL OR {GRAB_ROWS})"
+        "SELECT id, root, dest, state, staged, staged_ino, replaced_path, backup, backup_ino, size, placed_mtime FROM import_journal WHERE state IN ('planned', 'staged', 'backed_up', 'published', 'committed') AND (state != 'committed' OR backup IS NOT NULL) AND (?1 IS NULL OR {GRAB_ROWS})"
     ))?;
     let (gid, hash) = (grab.map(|g| g.0), grab.map(|g| g.1));
     let rows: Vec<JournalRow> = stmt
@@ -2472,6 +2681,8 @@ fn recover_rows(c: &Connection, grab: Option<(&str, &str)>) -> Result<Vec<String
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -2517,11 +2728,36 @@ type JournalRow = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    i64,
+    Option<i64>,
 );
+
+/// Whether this is a staging or backup name only journal row `id` can have given: it carries the
+/// row's number and a random token.
+fn own_name(p: &Path, id: i64) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.starts_with(".um-"))
+        .and_then(|n| n.split_once(&format!("-{id}-")))
+        .and_then(|(_, rest)| rest.split_once('.'))
+        .is_some_and(|(token, _)| token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 fn recover_row(
     c: &Connection,
-    (id, root, dest, state, staged, staged_ino, replaced, backup, backup_ino): JournalRow,
+    (
+        id,
+        root,
+        dest,
+        state,
+        staged,
+        staged_ino,
+        replaced,
+        backup,
+        backup_ino,
+        size,
+        placed_mtime,
+    ): JournalRow,
     ino_of: &dyn Fn(&Path) -> Result<Option<i64>>,
     notes: &mut Vec<String>,
 ) -> Result<()> {
@@ -2535,11 +2771,12 @@ fn recover_row(
         }
     };
     let root = PathBuf::from(root);
+    crate::trash::mounted(&root)?;
     let dest_abs = root.join(&dest);
     if state == "committed" {
         if let Some(b) = backup.as_deref().map(PathBuf::from)
             && let Some(ino) = ino_of(&b)?
-            && Some(ino) == backup_ino
+            && (Some(ino) == backup_ino || own_name(&b, id))
         {
             remove(&b)?;
         }
@@ -2551,33 +2788,32 @@ fn recover_row(
     }
     if let Some(sp) = staged.as_deref().map(PathBuf::from)
         && let Some(ino) = ino_of(&sp)?
-        && (staged_ino.is_none() || Some(ino) == staged_ino)
+        && (staged_ino.is_none() || Some(ino) == staged_ino || own_name(&sp, id))
     {
         remove(&sp)?;
     }
-    // Our published (or linked-before-recorded) inode is removed; anything else is kept.
-    if staged_ino.is_some() && ino_of(&dest_abs)? == staged_ino {
+    // Our published (or linked-before-recorded) file is removed; anything else is kept. One put
+    // in place by a rename is known by its size and time, or is still the empty file that
+    // claimed the name: the inode of such a drive says nothing later.
+    let ours = match placed_mtime {
+        None => staged_ino.is_some() && ino_of(&dest_abs)? == staged_ino,
+        Some(at) => {
+            ino_of(&dest_abs)?.is_some()
+                && std::fs::symlink_metadata(&dest_abs).is_ok_and(|m| {
+                    m.len() == 0
+                        || (m.len() as i64 == size && (crate::fsutil::mtime(&m) - at).abs() <= 2)
+                })
+        }
+    };
+    if ours {
         remove(&dest_abs)?;
     }
-    if let (Some(b), Some(r)) = (backup.as_deref().map(PathBuf::from), replaced.as_deref()) {
-        let original = root.join(r);
-        let free = match std::fs::symlink_metadata(&original) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(e) => {
-                return Err(
-                    anyhow::Error::new(e).context(format!("cannot look at {}", original.display()))
-                );
-            }
-            Ok(_) => false,
-        };
-        if let Some(ino) = ino_of(&b)?
-            && Some(ino) == backup_ino
-            && free
-        {
-            std::fs::rename(&b, &original)
-                .with_context(|| format!("journal {id}: cannot restore {}", original.display()))?;
-            notes.push(format!("journal {id}: restored the original {r}"));
-        }
+    if let (Some(b), Some(r)) = (backup.as_deref().map(PathBuf::from), replaced.as_deref())
+        && let Some(ino) = ino_of(&b)?
+        && (Some(ino) == backup_ino || own_name(&b, id))
+    {
+        put_back(&b, &root.join(r))?;
+        notes.push(format!("journal {id}: restored the original {r}"));
     }
     journal_set(
         c,
@@ -2689,6 +2925,7 @@ mod tests {
             folder: "Show".into(),
             runtime: Some(45),
             episodes: Default::default(),
+            titles: Default::default(),
             existing: None,
             series: Some(series),
             identity: None,
@@ -2729,7 +2966,7 @@ mod tests {
         targets: &[MediaId],
     ) -> Result<Option<Vec<usize>>, String> {
         let files: Vec<(String, u64)> = names.iter().map(|n| (n.clone(), 10)).collect();
-        pack_plan(&files, series, targets, &[]).map(|p| p.only)
+        pack_plan(&files, series, targets, &[], &Titles::new()).map(|p| p.only)
     }
 
     /// A full season of six episodes whose E02 file is named only after the pack.
@@ -2752,7 +2989,7 @@ mod tests {
     fn the_last_episode_of_a_full_season_is_found_by_elimination() {
         let (series, files, known) = season_pack(&[("Show.S01.1080p.WEB.mkv", 230)], None);
         let targets = [1, 2, 4, 5, 6].map(|n| library::episode_id(series, 1, n));
-        let plan = pack_plan(&files, series, &targets, &known).unwrap();
+        let plan = pack_plan(&files, series, &targets, &known, &Titles::new()).unwrap();
         let (i, ep) = plan.matched.unwrap();
         assert_eq!(files[i].0, "Pack/Show.S01.1080p.WEB.mkv");
         assert_eq!(ep, library::episode_id(series, 1, 2));
@@ -2772,6 +3009,7 @@ mod tests {
                     m.entry(1).or_default().insert(n, v);
                     m
                 }),
+            titles: Default::default(),
             existing: None,
             series: Some(series),
             identity: None,
@@ -2841,7 +3079,7 @@ mod tests {
                 "{name}"
             );
             let targets = [1, 2, 4, 5, 6].map(|n| library::episode_id(series, 1, n));
-            let plan = pack_plan(&files, series, &targets, &known).unwrap();
+            let plan = pack_plan(&files, series, &targets, &known, &Titles::new()).unwrap();
             assert_eq!(plan.missing, [library::episode_id(series, 1, 2)], "{name}");
         }
         // A sample by name is not a candidate at all.
@@ -2886,12 +3124,12 @@ mod tests {
         let (series, files, known) = season_pack(&[], None);
         // E02 has no file and nothing can stand in for it.
         let targets = [2, 4].map(|n| library::episode_id(series, 1, n));
-        let plan = pack_plan(&files, series, &targets, &known).unwrap();
+        let plan = pack_plan(&files, series, &targets, &known, &Titles::new()).unwrap();
         assert_eq!(plan.missing, vec![library::episode_id(series, 1, 2)]);
         assert!(plan.matched.is_none());
         assert_eq!(plan.only.unwrap().len(), 1);
         let none = [library::episode_id(series, 1, 2)];
-        assert!(pack_plan(&files, series, &none, &known).is_err());
+        assert!(pack_plan(&files, series, &none, &known, &Titles::new()).is_err());
 
         // A pack downloaded before this check: the import imports what is there and says which
         // target no file holds (E02), apart from one that has a file (E03, owned).
@@ -2899,6 +3137,7 @@ mod tests {
             folder: "Show".into(),
             runtime: Some(45),
             episodes: Default::default(),
+            titles: Default::default(),
             existing: None,
             series: Some(series),
             identity: None,
@@ -2927,7 +3166,7 @@ mod tests {
     fn cands(files: &[(String, u64)]) -> Vec<(String, u64)> {
         files
             .iter()
-            .filter_map(|(n, s)| candidate(n).map(|r| (r, *s)))
+            .filter_map(|(n, s)| candidate(n, &Titles::new()).map(|r| (r, *s)))
             .collect()
     }
 
@@ -2945,6 +3184,7 @@ mod tests {
             folder: "Show".into(),
             runtime: Some(45),
             episodes: Default::default(),
+            titles: Default::default(),
             existing: None,
             series: Some(series),
             identity: None,
@@ -3015,6 +3255,7 @@ mod tests {
             folder: "The Matrix (1999)".into(),
             runtime: Some(136),
             episodes: Default::default(),
+            titles: Default::default(),
             existing: None,
             series: None,
             identity: None,
@@ -3064,5 +3305,45 @@ mod tests {
         assert_eq!(s.planned.len(), 1);
         assert_eq!(s.planned[0].rel, "a/matrix.mkv");
         assert_eq!(s.skipped[0].file, "a/GROUP.mkv");
+    }
+
+    #[test]
+    fn sample_in_the_episodes_own_title_is_not_a_sample() {
+        let titles: Titles = [
+            ((1, 2), "The Sample".to_string()),
+            ((1, 3), "Sample".into()),
+        ]
+        .into();
+        for n in [
+            "Show.S01E02.The.Sample.1080p.mkv",
+            "Pack/Show - 1x02 - The Sample.mkv",
+            "Show.S01E01-E02.The.Sample.1080p.mkv",
+        ] {
+            assert!(!sample_name(n, &titles), "{n}");
+        }
+        for n in [
+            "Show.S01E02.The.Sample.1080p.sample.mkv",
+            "Show.S01E02.1080p.The.Sample.mkv",
+            "sample-Show.S01E02.The.Sample.1080p.mkv",
+            "[sample] Show.S01E02.The.Sample.1080p.mkv",
+            "Show.S01E02.Sample.mkv",
+            "Show.S01E01.The.Sample.mkv",
+            "Show.S02E02.The.Sample.mkv",
+            "Show.The.Sample.mkv",
+            // A title that is nothing but the marker.
+            "Show.S01E03.Sample.mkv",
+        ] {
+            assert!(sample_name(n, &titles), "{n}");
+        }
+        // A pack downloads the file the import takes.
+        let series: MediaId = "series:tvdb:1".parse().unwrap();
+        let files = [
+            ("Pack/Show.S01E02.The.Sample.1080p.mkv".to_string(), 250),
+            ("Pack/Sample/Show.S01E02.The.Sample.1080p.mkv".into(), 5),
+        ];
+        let targets = [library::episode_id(series, 1, 2)];
+        let plan = pack_plan(&files, series, &targets, &targets, &titles).unwrap();
+        assert!(plan.only.is_none_or(|o| o == [0]) && plan.missing.is_empty());
+        assert!(pack_plan(&files, series, &targets, &targets, &Titles::new()).is_err());
     }
 }

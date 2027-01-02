@@ -24,6 +24,8 @@ use axum::{Form, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use reqwest::Url;
+use ring::hmac;
+use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -95,19 +97,17 @@ impl<V> Pending<V> {
         let ttl = self.ttl;
         self.items.retain(|_, (t, _)| t.elapsed() < ttl);
     }
-    /// Stores `v`; false when the map is full of live entries.
-    fn insert(&mut self, k: String, v: V) -> bool {
-        self.purge();
-        if self.items.len() >= MAX_PENDING {
-            return false;
-        }
-        self.items.insert(k, (Instant::now(), v));
-        true
+    /// Stores `v`. Anyone can start a sign-in, so a full map drops its oldest entry rather than
+    /// refuse the newest: starts nobody finishes must not keep everyone else out.
+    fn insert(&mut self, k: String, v: V) {
+        self.put(k, v, MAX_PENDING);
     }
-    /// Cache insert: evicts the oldest entry when full.
     fn cache(&mut self, k: String, v: V) {
+        self.put(k, v, MAX_CACHE);
+    }
+    fn put(&mut self, k: String, v: V, max: usize) {
         self.purge();
-        if self.items.len() >= MAX_CACHE
+        if self.items.len() >= max
             && let Some(old) = self
                 .items
                 .iter()
@@ -153,10 +153,9 @@ struct Txn {
     state: String,
 }
 
-/// An approved request waiting for Google's callback.
+/// An approved connector request waiting for Google's callback.
 struct Upstream {
-    /// The connector's request; none when the web app started this sign-in.
-    txn: Option<Txn>,
+    txn: Txn,
     verifier: String,
     /// SHA-256 of the `arr_signin` cookie set on the browser that approved; the callback
     /// must come from that browser, so a forwarded Google link cannot complete it.
@@ -164,6 +163,8 @@ struct Upstream {
 }
 
 const SIGNIN_COOKIE: &str = "arr_signin";
+/// Starts the `state` of a web app sign-in (`web.<expiry>.<proof>`); a connector's has no dot.
+const WEB_STATE: &str = "web.";
 
 /// An authorization code.
 struct Code {
@@ -183,6 +184,10 @@ pub struct OAuth {
     slots: tokio::sync::Semaphore,
     txns: Mutex<Pending<Txn>>,
     upstream: Mutex<Pending<Upstream>>,
+    /// Makes the web app's sign-in states; new at each start.
+    web_key: hmac::Key,
+    /// Web sign-in states that came back from the browser they belong to: each works once.
+    web_used: Mutex<Pending<()>>,
     codes: Mutex<Pending<Code>>,
     docs: Mutex<Pending<Arc<ClientDoc>>>,
     jwks: Mutex<Pending<Arc<Vec<Jwk>>>>,
@@ -226,6 +231,9 @@ impl OAuth {
             slots: tokio::sync::Semaphore::new(16),
             txns: Pending::new(TXN_TTL),
             upstream: Pending::new(TXN_TTL),
+            web_key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
+                .map_err(|_| anyhow::anyhow!("cannot generate the sign-in key"))?,
+            web_used: Pending::new(TXN_TTL),
             codes: Pending::new(CODE_TTL),
             docs: Pending::new(DOC_TTL),
             jwks: Pending::new(JWKS_TTL),
@@ -266,6 +274,23 @@ impl OAuth {
         })
         .await
         .unwrap_or(false)
+    }
+
+    /// The `state` and PKCE verifier of a web app sign-in, made from the secret in the
+    /// browser's `arr_signin` cookie. Nothing is stored when one starts, and anyone can start
+    /// one, so no number of them takes memory or anybody's place.
+    fn web_signin_parts(&self, exp: i64, browser: &str) -> (String, String) {
+        let make = |what: &str| {
+            let tag = hmac::sign(
+                &self.web_key,
+                format!("{what}\n{exp}\n{browser}").as_bytes(),
+            );
+            B64.encode(tag)
+        };
+        (
+            format!("{WEB_STATE}{exp}.{}", make("state")),
+            make("verifier"),
+        )
     }
 
     fn resource(&self) -> String {
@@ -696,17 +721,10 @@ async fn authorize(State(o): Oa, Query(q): Query<HashMap<String, String>>) -> Re
         challenge: challenge.into(),
         state: state.into(),
     };
-    if !o
-        .txns
+    o.txns
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(id.clone(), txn)
-    {
-        return error_page(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many sign-ins in progress.",
-        );
-    }
+        .insert(id.clone(), txn);
     let host = Url::parse(redirect_uri)
         .ok()
         .map(|u| match (u.host_str(), u.port()) {
@@ -767,8 +785,27 @@ async fn web_signin(State(o): Oa) -> Response {
 /// Sends the browser to Google; the callback finishes the connector request `txn`, or signs
 /// the web app in when there is none.
 fn start_google(o: &OAuth, txn: Option<Txn>) -> Response {
-    let is_web = txn.is_none();
-    let (state, verifier, browser) = (random_b64(32), random_b64(32), random_b64(32));
+    let browser = random_b64(32);
+    let (state, verifier, outcome) = match txn {
+        None => {
+            let exp = now() + TXN_TTL.as_secs() as i64;
+            let (state, verifier) = o.web_signin_parts(exp, &browser);
+            (state, verifier, "web_signin_started")
+        }
+        Some(txn) => {
+            let (state, verifier) = (random_b64(32), random_b64(32));
+            let pending = Upstream {
+                txn,
+                verifier: verifier.clone(),
+                browser: sha256_hex(&browser),
+            };
+            o.upstream
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(state.clone(), pending);
+            (state, verifier, "consent_approved")
+        }
+    };
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
     let mut url = o.cfg.google_authorization_endpoint.clone();
     url.query_pairs_mut().extend_pairs([
@@ -784,32 +821,7 @@ fn start_google(o: &OAuth, txn: Option<Txn>) -> Response {
         ("code_challenge_method", "S256"),
         ("prompt", "select_account"),
     ]);
-    if !o
-        .upstream
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(
-            state,
-            Upstream {
-                txn,
-                verifier,
-                browser: sha256_hex(&browser),
-            },
-        )
-    {
-        return error_page(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many sign-ins in progress.",
-        );
-    }
-    tracing::info!(
-        outcome = if is_web {
-            "web_signin_started"
-        } else {
-            "consent_approved"
-        },
-        "oauth"
-    );
+    tracing::info!(outcome, "oauth");
     let mut r = redirect(url.as_str(), &[]);
     if let Ok(v) = HeaderValue::from_str(&format!(
         "{SIGNIN_COOKIE}={browser}; Path=/auth/callback; Max-Age=600; HttpOnly; Secure; SameSite=Lax"
@@ -836,16 +848,48 @@ async fn callback(
     headers: axum::http::HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(up) = q.get("state").and_then(|s| {
-        o.upstream
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take(s)
-    }) else {
-        return error_page(
+    let expired = || {
+        error_page(
             StatusCode::BAD_REQUEST,
             "This sign-in expired. Start again.",
-        );
+        )
+    };
+    let Some(state) = q.get("state") else {
+        return expired();
+    };
+    if let Some(rest) = state.strip_prefix(WEB_STATE) {
+        let exp = rest.split('.').next().and_then(|e| e.parse::<i64>().ok());
+        let Some(exp) = exp.filter(|e| *e > now()) else {
+            return expired();
+        };
+        // Only the browser that started has the cookie this state is made from.
+        let verifier = signin_cookie(&headers).and_then(|browser| {
+            let (made, verifier) = o.web_signin_parts(exp, browser);
+            bool::from(made.as_bytes().ct_eq(state.as_bytes())).then_some(verifier)
+        });
+        let Some(verifier) = verifier else {
+            tracing::info!(outcome = "callback_other_browser", "oauth");
+            return error_page(
+                StatusCode::BAD_REQUEST,
+                "This sign-in was started in another browser. Start again.",
+            );
+        };
+        {
+            let mut used = o.web_used.lock().unwrap_or_else(PoisonError::into_inner);
+            if used.get(state).is_some() {
+                return expired();
+            }
+            used.insert(state.clone(), ());
+        }
+        return web_callback(&o, &q, &verifier).await;
+    }
+    let taken = o
+        .upstream
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take(state);
+    let Some(up) = taken else {
+        return expired();
     };
     let same_browser = signin_cookie(&headers)
         .is_some_and(|c| bool::from(sha256_hex(c).as_bytes().ct_eq(up.browser.as_bytes())));
@@ -856,9 +900,7 @@ async fn callback(
             "This sign-in was started in another browser. Start again from your assistant.",
         );
     }
-    let Some(txn) = &up.txn else {
-        return web_callback(&o, &q, &up.verifier).await;
-    };
+    let txn = &up.txn;
     let deny = |outcome: &str, code: &str| {
         tracing::info!(outcome, "oauth");
         client_error(&o, &txn.redirect_uri, code, Some(&txn.state))
@@ -884,14 +926,10 @@ async fn callback(
         sub,
         email,
     };
-    if !o
-        .codes
+    o.codes
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(code.clone(), entry)
-    {
-        return deny("callback_codes_full", "server_error");
-    }
+        .insert(code.clone(), entry);
     tracing::info!(outcome = "code_issued", "oauth");
     redirect(
         &txn.redirect_uri,

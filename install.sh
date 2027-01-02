@@ -141,7 +141,9 @@ while [ $# -gt 0 ]; do
 	--google-client-secret) GOOGLE_SECRET="$2"; REMOTE=1; shift ;;
 	--allow-email) ALLOW_EMAILS="$ALLOW_EMAILS${ALLOW_EMAILS:+,}$2"; REMOTE=1; shift ;;
 	-h | --help) usage; exit 0 ;;
-	*) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
+	# Without what follows "=", and nothing that isn't an option: it may be a token.
+	--[a-z]*) echo "Unknown option: ${1%%=*} (see --help)" >&2; exit 2 ;;
+	*) echo "Unexpected argument; is the value of an option missing? (see --help)" >&2; exit 2 ;;
 	esac
 	shift
 done
@@ -302,6 +304,7 @@ reject() {
 # conf SECTION KEY: a value from config.toml, strings unquoted (wherever the key sits in it).
 conf() {
 	awk -v sec="[$1]" -v key="$2" '
+		{ sub(/\r$/, "") } # saved with Windows line endings
 		/^[ \t]*\[/ { h = $0; sub(/#.*/, "", h); gsub(/[ \t]/, "", h); cur = h; next }
 		cur == sec {
 			line = $0; sub(/^[ \t]+/, "", line)
@@ -322,6 +325,12 @@ conf() {
 		}' "$CONFIG" 2>/dev/null || true
 }
 conf_port() { p=$(conf server listen); p=${p##*:}; printf '%s' "${p:-8787}"; }
+# The address to ask Arr on: the one it listens on, or loopback when that is every address.
+conf_host() {
+	h=$(conf server listen); h=${h%:*}
+	case "$h" in "" | 0.0.0.0) h=127.0.0.1 ;; "[::]") h="[::1]" ;; esac
+	printf '%s' "$h"
+}
 # Runs a command as the user Arr runs as (under sudo, not as root).
 as_run() {
 	if [ "$(id -u)" = 0 ] && [ "$RUN_AS" != root ]; then sudo -u "$RUN_AS" "$@"; else "$@"; fi
@@ -362,6 +371,12 @@ install_ngrok() {
 	NGROK="$BIN_DIR/ngrok"
 }
 have tar || die "tar is required"
+# Only Plex's address: one copied from Plex Web can hold the Plex token (X-Plex-Token=...), which
+# must not be printed, or sent anywhere but to Plex. What is refused is not shown.
+plex_address() {
+	case "$1" in *[@?\#]*) die "give only Plex's address, like http://127.0.0.1:32400, without a user name, ?query or #fragment (an address copied from Plex Web can hold your Plex token)" ;; esac
+}
+plex_address "$PLEX_URL"
 
 # ---------------------------------------------------------------- install the binary
 
@@ -669,6 +684,7 @@ configure() {
 step "Finding Plex"
 fetch -o /dev/null "$PLEX_URL/identity" 2>/dev/null ||
 	PLEX_URL=$(ask "Plex didn't answer at $PLEX_URL. Plex server address?" "$PLEX_URL")
+plex_address "$PLEX_URL"
 fetch -o /dev/null "$PLEX_URL/identity" || die "can't reach Plex at $PLEX_URL (use --plex-url)"
 say "Plex is at $PLEX_URL"
 
@@ -714,8 +730,12 @@ fi
 [ -n "$PLEX_TOKEN" ] || die "a Plex token is required (use --plex-token)"
 # Tokens go to curl through private header files, never on its command line (visible in ps).
 printf 'X-Plex-Token: %s\n' "$PLEX_TOKEN" >"$tmp/plex.header"
-fetch -H @"$tmp/plex.header" -o "$tmp/sections.xml" "$PLEX_URL/library/sections" ||
+# The token goes to this address only: a redirect is refused, not followed (curl would send the
+# header on to the other address), also when the person's .curlrc says to follow them. Nor is the
+# header shown when it says to be verbose.
+code=$(curl -fsS --no-location --no-verbose --retry 3 -H @"$tmp/plex.header" -o "$tmp/sections.xml" -w '%{http_code}' "$PLEX_URL/library/sections") ||
 	die "Plex refused the token"
+case "$code" in 3*) die "Plex at $PLEX_URL sent the request on to another address; give Plex's own address (use --plex-url)" ;; esac
 
 # One line per library location: <type> <section number> <path as Plex sees it>
 awk '
@@ -1572,6 +1592,8 @@ Wants=network-online.target
 ExecStart=$(sd_exe "$ARR") serve --config $(sd "$CONFIG")
 Restart=on-failure
 RestartSec=5
+# Stopping, Arr finishes what it is doing first (up to two minutes); systemd's own limit is 90 s.
+TimeoutStopSec=150
 UMask=0002
 "
 	tunnel="[Unit]
@@ -1656,10 +1678,12 @@ fi
 UNDO_BIN=0 SNAP=""
 rm -rf "$tmp/snap"
 }
-API="http://127.0.0.1:$PORT"
+API="http://$(conf_host):$PORT"
+# Arr's own API: -g for an IPv6 address, and never through a proxy.
+api_fetch() { fetch -g --noproxy '*' "$@"; }
 healthy() {
 	i=0
-	until fetch --max-time 3 -o /dev/null "$API/api/v1/health" 2>/dev/null; do
+	until api_fetch --max-time 3 -o /dev/null "$API/api/v1/health" 2>/dev/null; do
 		i=$((i + 1))
 		[ $i -lt 30 ] || return 1
 		sleep 1
@@ -1780,10 +1804,16 @@ STATUS_FILE="$STATE_DIR/update-status.json"
 # The request goes by its one fixed name: no globbing, no walking a folder, a link is unlinked and
 # never followed (left in place it would start this again and again).
 if [ "$KIND" = launchd ]; then TRIGGER="$STATE_DIR/update-queue/requested"; else TRIGGER="$STATE_DIR/update-requested"; fi
-owner_sh 'if [ -f "$1" ] || [ -L "$1" ]; then rm -f "$1"; fi' "$TRIGGER" 2>/dev/null || true
-# status STATE FROM TO: a new file renamed over the old one, so Arr never reads half of it.
+# A release this went back from is left alone by the hourly job until a newer one is out (trying it
+# again would only stop and start Arr every hour). A person asking, with that request, at a
+# terminal or with --retry, gets it tried again. Its version is kept next to arr.
+FAILED_FILE="$ARR.update-failed"
+BY_HAND=0
+if [ -t 0 ] || [ "${1:-}" = --retry ]; then BY_HAND=1; fi
+if owner_sh '{ [ -f "$1" ] || [ -L "$1" ]; } && rm -f "$1"' "$TRIGGER" 2>/dev/null; then BY_HAND=1; fi
+# status STATE FROM TO: a new file renamed over the old one, so Arr never reads half of it. (With
+# OWNER root, Arr itself runs as root and writes that folder as root all the time.)
 status() {
-	[ "$(id -u)" != 0 ] || { [ -n "$OWNER" ] && [ "$OWNER" != root ]; } || return 0
 	json=$(printf '{"state":"%s","from":"%s","to":"%s","at":"%s"}' "$1" "${2#v}" "${3#v}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
 	printf '%s\n' "$json" | owner_sh 'd=$(dirname "$1"); f=$(mktemp "$d/.update-status.XXXXXX") || exit 0; cat >"$f" && chmod 644 "$f" && mv -f "$f" "$1" || rm -f "$f"' "$STATUS_FILE" 2>/dev/null || true
 	return 0
@@ -1840,11 +1870,27 @@ restart() {
 		fi ;;
 	esac
 }
+# Where Arr answers: the address and port it listens on, as its config says now (it may have been
+# edited since this was written), or loopback when it listens on every address. Only numbers are
+# taken from that file; without a usable answer it is loopback and the port baked in above.
+API="127.0.0.1:$PORT"
+listen=$(owner_sh 'cat "$1"' "$CONFIG" 2>/dev/null | awk '
+	{ sub(/\r$/, "") } # saved with Windows line endings
+	/^[ \t]*\[/ { h = $0; sub(/#.*/, "", h); gsub(/[ \t]/, "", h); cur = h; next }
+	cur == "[server]" && /^[ \t]*listen[ \t]*=/ {
+		sub(/^[^=]*=[ \t]*/, ""); q = substr($0, 1, 1); v = substr($0, 2)
+		print substr(v, 1, index(v, q) - 1); exit }') || listen=
+case "$listen" in
+*[!]0-9A-Fa-f.:[]*) ;;
+0.0.0.0:[0-9]*) API="127.0.0.1:${listen##*:}" ;;
+"[::]:"[0-9]*) API="[::1]:${listen##*:}" ;;
+?*:[0-9]*) API=$listen ;;
+esac
 # Waits up to 30 seconds for Arr to answer its health check as version $1. Each request
 # has its own short timeout, so a server that accepts but never answers can't stall this.
 healthy() {
 	start=$(date +%s)
-	until curl -fsS --max-time 3 "http://127.0.0.1:$PORT/api/v1/health" 2>/dev/null |
+	until curl -fsS -g --noproxy '*' --max-time 3 "http://$API/api/v1/health" 2>/dev/null |
 		grep -q "\"version\": *\"${1#v}\""; do
 		[ $(($(date +%s) - start)) -lt 30 ] || return 1
 		sleep 1
@@ -1894,6 +1940,12 @@ if ! newer "$latest" "$current"; then
 	FINAL=1
 	exit 0
 fi
+if [ "$BY_HAND" = 0 ] && [ "$(cat "$FAILED_FILE" 2>/dev/null)" = "$latest" ]; then
+	log "$latest didn't start here before, so it is skipped until a newer one is out (to try it again: sh \"$0\" --retry)"
+	status failed "$current" "$latest"
+	FINAL=1
+	exit 0
+fi
 log "updating $current to $latest"
 status updating "$current" "$latest"
 tmp=$(mktemp -d)
@@ -1928,11 +1980,13 @@ mv -f "$ARR.new" "$ARR"
 restart
 if healthy "$latest"; then
 	log "now running $latest"
+	rm -f "$FAILED_FILE"
 	status done "$current" "$latest"
 	FINAL=1
 	exit 0
 fi
 log "$latest didn't start; going back to $current"
+printf '%s\n' "$latest" >"$FAILED_FILE" || true
 mv -f "$ARR.previous" "$ARR"
 restart
 healthy "$current" || log "$current didn't start either; check Arr's logs"
@@ -1975,14 +2029,20 @@ EOF
 		# there is one.
 		mkdir -p "$STATE_DIR/update-queue"
 		# At boot the hourly job is a daemon too: it runs as you, so it needs no password to
-		# run, and it still runs when nobody is logged in. Otherwise it is a login item.
+		# run, and it still runs when nobody is logged in. Otherwise it is a login item. One
+		# from an older version is brought up to date like Arr's own (that takes an administrator).
+		# If launchd stops the old one but won't start the new one, its file goes too: the login
+		# item takes over, and a later run sees that the daemon is missing.
 		upd_d=$(mac_plist "$L_UPD" 1 "$upd_args" "$upd_keys")
 		mac_plist "$L_UPD" 0 "$upd_args" "$upd_keys" >"$tmp/upd.a.plist"
-		if [ "$BOOT_NOW" = 1 ] && [ -f "$udplist" ]; then
-			# Already a daemon; it stays (changing it would take an administrator).
+		if [ "$BOOT_NOW" = 1 ] && printf '%s\n' "$upd_d" | cmp -s - "$udplist" 2>/dev/null; then
 			agent_remove "$L_UPD"
-		elif [ "$BOOT_NOW" = 1 ] && [ "$ELEV_OK" = 1 ] && mac_sudo && { el_start; el_add "$L_UPD" "$upd_d"; elevate; }; then
+		elif [ "$BOOT_NOW" = 1 ] && [ "$ELEV_OK" = 1 ] && mac_sudo && { el_start; el_add "$L_UPD" "$upd_d"; EL="$EL || { rm -f $(sq "$udplist"); exit 1; }"; elevate; }; then
 			agent_remove "$L_UPD"
+		elif [ "$BOOT_NOW" = 1 ] && [ -f "$udplist" ]; then
+			# The older daemon stays: it still runs the updater every hour.
+			agent_remove "$L_UPD"
+			say "Note: the hourly update job was set up by an older version, so the web app may not offer \"Update now\"; run this again at a terminal to bring it up to date (it needs an administrator)."
 		else
 			[ "$BOOT_NOW" != 1 ] ||
 				say "Note: automatic updates run while you're logged in; to run them at boot too, run this again at a terminal (it needs an administrator)."
@@ -2011,7 +2071,7 @@ elif [ -f "$UPDATER" ] || [ -f "$udir/arr-update.timer" ] || [ -f "$uplist" ] ||
 		fi
 		;;
 	esac
-	rm -f "$UPDATER"
+	rm -f "$UPDATER" "$ARR.update-failed"
 fi
 # The setup page's answer has been acted on (setup_choices).
 rm -f "$STATE_DIR/setup-choices"
@@ -2026,7 +2086,7 @@ if grep -q '^\[plex\]' "$CONFIG"; then
 	grep -q '^tv = ' "$CONFIG" || media=movies
 	i=0
 	while :; do
-		fetch -X POST -H @"$tmp/api.header" -H "Content-Type: application/json" -d "{\"media\":\"$media\"}" \
+		api_fetch -X POST -H @"$tmp/api.header" -H "Content-Type: application/json" -d "{\"media\":\"$media\"}" \
 			-o "$tmp/boot.json" "$API/api/v1/setup/plex/bootstrap" || die "Plex import failed; see: $logs"
 		grep -q '"done": *true' "$tmp/boot.json" && break
 		i=$((i + 1))

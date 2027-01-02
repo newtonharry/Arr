@@ -188,6 +188,7 @@ Wants=network-online.target
 User=arr
 ExecStart=/usr/local/bin/arr serve --config /srv/arr/state/config.toml
 Restart=on-failure
+TimeoutStopSec=150
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/srv/arr /srv/media
@@ -197,8 +198,8 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-The process stops gracefully on SIGTERM (the worker finishes its pass, the engine records its
-counters). `RUST_LOG` controls logging (stderr). Keep the API on loopback; for anything else
+The process stops gracefully on SIGTERM (the worker finishes its pass, which may take up to two
+minutes, and the engine records its counters). `RUST_LOG` controls logging (stderr). Keep the API on loopback; for anything else
 set `allow_non_loopback = true` deliberately and put TLS in front.
 
 `install.sh` and `install.ps1` write the equivalent for you, in one of two modes, and choosing

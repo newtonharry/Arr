@@ -364,9 +364,10 @@ async fn plans_still_downloading_are_the_ones_the_list_gives() {
 
 #[tokio::test]
 async fn an_existing_database_gets_the_indexes_and_keeps_its_rows() {
-    const INDEXES: [&str; 4] = [
+    const INDEXES: [&str; 5] = [
         "plans_executing",
         "grabs_leased",
+        "grabs_torrent",
         "grabs_imported",
         "grabs_failed",
     ];
@@ -402,7 +403,7 @@ async fn an_existing_database_gets_the_indexes_and_keeps_its_rows() {
             .unwrap();
         assert_eq!(
             (n, version.as_str()),
-            (4, "3"),
+            (5, "3"),
             "an older version still opens it"
         );
     }

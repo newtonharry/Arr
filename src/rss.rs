@@ -425,6 +425,8 @@ pub async fn sync(st: &AppState, now: OffsetDateTime, force: bool) -> Result<Syn
             })
             .await?;
         let (next, newest, failures) = state.unwrap_or((None, None, 0));
+        // (earlier builds stored "nothing dated yet" as an empty text)
+        let newest = newest.filter(|n| !n.is_empty());
         if !force
             && let Some(n) = next
                 .as_deref()
@@ -492,16 +494,21 @@ pub async fn sync(st: &AppState, now: OffsetDateTime, force: bool) -> Result<Syn
         };
     }
     // Evaluate everything fetched, best first, then record state per indexer.
-    let mut seen_keys = BTreeSet::new();
+    // (A torrent that several indexers list is judged once for each: their rules differ.)
+    let mut seen_copies = BTreeSet::new();
     let mut items: Vec<ProwlarrRelease> = vec![];
     for (_, list, _) in &fetched {
         for r in list {
-            if seen_keys.insert(r.dedupe_key()) {
+            if seen_copies.insert(r.copy_key()) {
                 items.push(r.clone());
             }
         }
     }
-    report.items = items.len();
+    report.items = items
+        .iter()
+        .map(ProwlarrRelease::dedupe_key)
+        .collect::<BTreeSet<_>>()
+        .len();
     let mut marks = Marks::default();
     let done = process(st, settings, items, now, &mut report, &mut marks).await;
     // (also after an error: what was decided before it is kept)
@@ -520,7 +527,7 @@ pub async fn sync(st: &AppState, now: OffsetDateTime, force: bool) -> Result<Syn
                 c.execute(
                     "INSERT INTO rss_state (indexer_id, last_attempt_at, last_success_at, newest_pub, last_status, last_error, items, gap_possible, failures, next_attempt_at)
                      VALUES (?1, ?2, ?2, ?3, 'ok', NULL, ?4, ?5, 0, ?6)
-                     ON CONFLICT (indexer_id) DO UPDATE SET last_attempt_at = ?2, last_success_at = ?2, newest_pub = MAX(COALESCE(newest_pub, ''), COALESCE(?3, '')),
+                     ON CONFLICT (indexer_id) DO UPDATE SET last_attempt_at = ?2, last_success_at = ?2, newest_pub = NULLIF(MAX(COALESCE(newest_pub, ''), COALESCE(?3, '')), ''),
                        last_status = 'ok', last_error = NULL, items = ?4, gap_possible = ?5, failures = 0, next_attempt_at = ?6",
                     params![indexer, now_s, newest, n, gap, next],
                 )?;
@@ -588,7 +595,9 @@ impl Marks {
                 {
                     let mut stmt = tx.prepare(
                         "INSERT INTO rss_seen (key, indexer_id, title, published_at, first_seen, last_seen, status, detail, grab_id) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)
-                         ON CONFLICT (key) DO UPDATE SET last_seen = ?5, status = CASE WHEN status = 'grabbed' THEN status ELSE ?6 END, detail = CASE WHEN status = 'grabbed' THEN detail ELSE ?7 END, grab_id = COALESCE(grab_id, ?8)",
+                         ON CONFLICT (key) DO UPDATE SET last_seen = ?5,
+                           indexer_id = CASE WHEN status = 'grabbed' THEN indexer_id ELSE ?2 END, title = CASE WHEN status = 'grabbed' THEN title ELSE ?3 END, published_at = CASE WHEN status = 'grabbed' THEN published_at ELSE ?4 END,
+                           status = CASE WHEN status = 'grabbed' THEN status ELSE ?6 END, detail = CASE WHEN status = 'grabbed' THEN detail ELSE ?7 END, grab_id = COALESCE(grab_id, ?8)",
                     )?;
                     for m in marks {
                         stmt.execute(params![m.key, m.indexer, m.title, m.published, now_s, m.status, m.detail, m.grab])?;
@@ -604,6 +613,15 @@ impl Marks {
 struct Evaluated {
     candidate: Candidate,
     target: Target,
+}
+
+/// Why a feed item is not grabbed. Of several copies' reasons the latest here is the one kept.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Refusal {
+    Ignored,
+    Rejected,
+    Deferred,
+    Grabbed,
 }
 
 async fn process(
@@ -644,22 +662,29 @@ async fn process(
         .await?;
     let mut targets: HashMap<String, Target> = HashMap::new();
     let mut evaluated: Vec<Evaluated> = vec![];
+    // Why a copy is not grabbed, kept until every copy of its release is judged.
+    let mut refused: BTreeMap<String, (Refusal, ProwlarrRelease, String)> = BTreeMap::new();
+    let mut matched = BTreeSet::new();
+    let mut refuse = |r: &ProwlarrRelease, why: Refusal, detail: String| {
+        let e = refused.entry(r.dedupe_key());
+        let first = e.or_insert_with(|| (why, r.clone(), detail.clone()));
+        if why > first.0 {
+            *first = (why, r.clone(), detail);
+        }
+    };
     for r in items {
         if grabbed.contains(&crate::import::sha256_hex(r.dedupe_key().as_bytes())) {
-            report.already_grabbed += 1;
-            marks.add(
+            refuse(
                 &r,
-                "grabbed",
+                Refusal::Grabbed,
                 "already grabbed from an earlier sync".into(),
-                None,
             );
             continue;
         }
         let parsed = release::parse(r.title.as_deref().unwrap_or(""));
         let id = match match_item(&index, &r, &parsed) {
             Match::Ignored(why) => {
-                report.ignored += 1;
-                marks.add(&r, "ignored", why, None);
+                refuse(&r, Refusal::Ignored, why);
                 continue;
             }
             Match::Movie(id) => id,
@@ -670,18 +695,16 @@ async fn process(
             .indexer_id
             .and_then(|i| u32::try_from(i).ok())
             .and_then(|i| settings.indexer(media, i))
-            .is_some_and(|ix| ix.enable_rss)
+            .is_some_and(|ix| ix.enable_rss && rss_enabled(settings, media))
         {
-            report.ignored += 1;
-            marks.add(
+            refuse(
                 &r,
-                "ignored",
+                Refusal::Ignored,
                 format!("the indexer is not RSS-enabled for {}", media.label()),
-                None,
             );
             continue;
         }
-        report.matched += 1;
+        matched.insert(r.dedupe_key());
         let key = id.to_string();
         if !targets.contains_key(&key) {
             match resolver.target(id).await {
@@ -689,13 +712,13 @@ async fn process(
                     targets.insert(key.clone(), t);
                 }
                 Err(e) => {
-                    report.deferred += 1;
-                    marks.add(&r, "deferred", e.message, None);
+                    refuse(&r, Refusal::Deferred, e.message);
                     continue;
                 }
             }
         }
         let target = targets[&key].clone();
+        let parsed = search::parse_for(&target, r.title.as_deref().unwrap_or(""));
         let media_id = match &target {
             Target::Movie(m) => m.id,
             Target::Season(s) | Target::Episode { season: s, .. } => s.series.id,
@@ -707,8 +730,7 @@ async fn process(
         let profile = match search::profile_for(settings, &target, None) {
             Ok(p) => p,
             Err(e) => {
-                report.rejected += 1;
-                marks.add(&r, "rejected", e.message, None);
+                refuse(&r, Refusal::Rejected, e.message);
                 continue;
             }
         };
@@ -766,13 +788,12 @@ async fn process(
                 .iter()
                 .map(|x| x.code.as_str())
                 .collect();
-            if transient {
-                report.deferred += 1;
-                marks.add(&r, "deferred", codes.join(", "), None);
+            let why = if transient {
+                Refusal::Deferred
             } else {
-                report.rejected += 1;
-                marks.add(&r, "rejected", codes.join(", "), None);
-            }
+                Refusal::Rejected
+            };
+            refuse(&r, why, codes.join(", "));
             continue;
         }
         let indexer_priority = r
@@ -792,6 +813,24 @@ async fn process(
             },
             target,
         });
+    }
+    report.matched += matched.len();
+    let approved: BTreeSet<String> = evaluated
+        .iter()
+        .map(|e| e.candidate.release.dedupe_key())
+        .collect();
+    for (key, (why, r, detail)) in refused {
+        if approved.contains(&key) {
+            continue;
+        }
+        let (count, status) = match why {
+            Refusal::Ignored => (&mut report.ignored, "ignored"),
+            Refusal::Rejected => (&mut report.rejected, "rejected"),
+            Refusal::Deferred => (&mut report.deferred, "deferred"),
+            Refusal::Grabbed => (&mut report.already_grabbed, "grabbed"),
+        };
+        *count += 1;
+        marks.add(&r, status, detail, None);
     }
     // Everything above is saved before the grabs, which can take minutes (payload fetches).
     marks.save(st, now).await?;
@@ -817,6 +856,9 @@ async fn process(
             MediaKind::Series
         });
         list.sort_by(|a, b| search::compare(&a.candidate, &b.candidate, prefer_revision));
+        // (of a release's copies, the best-ranked one)
+        let mut refs = BTreeSet::new();
+        list.retain(|e| refs.insert(e.candidate.release_ref.clone()));
         for e in &list {
             let (c, target) = (&e.candidate, &e.target);
             let Some(link) = downloads::link_for(c, target, false) else {

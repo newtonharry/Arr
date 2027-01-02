@@ -18,6 +18,7 @@ use crate::ids::MediaId;
 use crate::import::rfc3339;
 use crate::ingest::{self, VIDEO_EXTENSIONS};
 use crate::library;
+use crate::quality::Quality;
 use crate::release::{self, Numbering, QualityBasis};
 use crate::settings::MediaKind;
 use anyhow::Result;
@@ -53,13 +54,18 @@ struct Found {
     size: u64,
     mtime: i64,
     targets: Vec<MediaId>,
+    named: Named,
 }
+
+/// The quality and revision a file's own name states, if it does.
+type Named = Option<(Quality, release::Revision)>;
 
 struct Item {
     media_id: MediaId,
     folder: String,
     /// Known episodes (series only): (season, episode).
     episodes: BTreeSet<(u16, u16)>,
+    titles: ingest::Titles,
     /// A file whose own name contradicts this identity is not the item's, whatever folder
     /// it sits in.
     identity: crate::identity::Identity,
@@ -104,6 +110,7 @@ fn skip_dir(name: &str) -> bool {
 fn list_videos(
     dir: &Path,
     root: &Path,
+    titles: &ingest::Titles,
     depth: usize,
     out: &mut Vec<(String, u64, i64)>,
     budget: &mut usize,
@@ -153,18 +160,14 @@ fn list_videos(
         }
         if meta.is_dir() {
             if !skip_dir(&name) {
-                list_videos(&entry.path(), root, depth + 1, out, budget, errors);
+                list_videos(&entry.path(), root, titles, depth + 1, out, budget, errors);
             }
         } else if meta.is_file()
             && video(&name)
             && !name.starts_with("._")
             && !name.starts_with(".um-")
         {
-            let lower = name.to_ascii_lowercase();
-            if lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|w| w == "sample")
-            {
+            if ingest::sample_name(&name, titles) {
                 continue;
             }
             if let Some(rel) = entry
@@ -233,7 +236,15 @@ fn walk(root: &Path, items: &[Item], recorded_files: usize) -> Walk {
         }
         let mut vids = vec![];
         match std::fs::symlink_metadata(&dir) {
-            Ok(m) if m.is_dir() => list_videos(&dir, root, 1, &mut vids, &mut budget, &mut errors),
+            Ok(m) if m.is_dir() => list_videos(
+                &dir,
+                root,
+                &item.titles,
+                1,
+                &mut vids,
+                &mut budget,
+                &mut errors,
+            ),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             // (cannot be looked at: unknown, not empty)
@@ -278,6 +289,7 @@ fn walk(root: &Path, items: &[Item], recorded_files: usize) -> Walk {
                 }
             };
             found.push(Found {
+                named: named(&rel, &item.titles),
                 rel,
                 size,
                 mtime,
@@ -304,17 +316,23 @@ fn walk(root: &Path, items: &[Item], recorded_files: usize) -> Walk {
     w
 }
 
+fn named(rel: &str, titles: &ingest::Titles) -> Named {
+    let p = release::parse_titled(ingest::video_stem(rel), ingest::title_in(titles));
+    (p.quality_basis == QualityBasis::Parsed).then_some((p.quality, p.revision))
+}
+
 /// File evidence from a path relative to its root (quality and revision only when the
 /// file name states them explicitly).
 pub fn file_evidence(rel: &str, size: u64, now: &str) -> FileEvidence {
-    let base = rel.rsplit('/').next().unwrap_or(rel);
-    let p = release::parse(base);
-    let explicit = p.quality_basis == QualityBasis::Parsed;
+    evidence(rel, size, now, named(rel, &Default::default()))
+}
+
+fn evidence(rel: &str, size: u64, now: &str, named: Named) -> FileEvidence {
     FileEvidence {
         path: Some(rel.to_string()),
         size: Some(size),
-        quality: explicit.then_some(p.quality),
-        revision: explicit.then_some(p.revision),
+        quality: named.map(|n| n.0),
+        revision: named.map(|n| n.1),
         source: "scan".into(),
         observed_at: now.to_string(),
         probe: None,
@@ -374,6 +392,7 @@ pub async fn scan(st: &AppState, now: OffsetDateTime, explicit: bool) -> Result<
                             media_id: m.id,
                             folder,
                             episodes: BTreeSet::new(),
+                            titles: Default::default(),
                             identity: crate::identity::Identity::movie(m),
                         });
                     }
@@ -415,6 +434,7 @@ pub async fn scan(st: &AppState, now: OffsetDateTime, explicit: bool) -> Result<
                             media_id: s.id,
                             folder,
                             episodes,
+                            titles: ingest::titles_of(s),
                             identity: crate::identity::Identity::series(s),
                         });
                     }
@@ -582,9 +602,10 @@ fn apply(
                     if let Some((id, ..)) = other {
                         tx.execute("UPDATE files SET present = 0 WHERE id = ?1", [id])?;
                         retired += 1;
-                        kept.insert(*id); // (dealt with: not retired again below)
+                        // (retired here, so not once more below)
+                        kept.insert(*id);
                     }
-                    let ev = file_evidence(&f.rel, f.size, now_s);
+                    let ev = evidence(&f.rel, f.size, now_s, f.named);
                     let id = library::insert_file(&tx, &mid, &ev, &f.targets, None, Some(f.mtime))?;
                     kept.insert(id);
                     added += 1;
@@ -632,6 +653,7 @@ fn item_for(
                 media_id: m.id,
                 folder,
                 episodes: BTreeSet::new(),
+                titles: Default::default(),
                 identity: crate::identity::Identity::movie(m),
             })
         }
@@ -654,6 +676,7 @@ fn item_for(
                 media_id: s.id,
                 folder,
                 episodes,
+                titles: ingest::titles_of(s),
                 identity: crate::identity::Identity::series(s),
             })
         }
@@ -775,7 +798,9 @@ pub(crate) async fn probe_pending(
     for (id, rel, quality) in todo {
         let abs = root.join(&rel);
         let result = match crate::probe::validate(&abs, &[root]) {
-            Ok(p) => crate::probe::run(&lib.ffprobe, &p, lib.probe_timeout).await,
+            Ok(p) => crate::probe::run(&lib.ffprobe, &p, lib.probe_timeout)
+                .await
+                .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
         probed += 1;
@@ -837,6 +862,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
+    #[test]
+    fn a_ts_files_extension_is_not_its_source() {
+        let ev = file_evidence("Show/Season 01/Show.S01E01.1080p.HDTV.ts", 1, "");
+        assert_eq!(ev.quality, Some(Quality::Hdtv1080));
+        let ev = file_evidence("Film (2001)/Film.2001.TS.x264.mkv", 1, "");
+        assert_eq!(ev.quality, Some(Quality::Telesync));
+    }
+
     /// A folder that can be listed but not searched (read without execute), holding a video.
     /// None when this process can look inside it anyway (running as root).
     fn unsearchable(t: &Path) -> Option<PathBuf> {
@@ -858,7 +891,15 @@ mod tests {
             return;
         };
         let (mut out, mut budget, mut errors) = (vec![], MAX_ENTRIES, vec![]);
-        list_videos(&dir, t.path(), 1, &mut out, &mut budget, &mut errors);
+        list_videos(
+            &dir,
+            t.path(),
+            &Default::default(),
+            1,
+            &mut out,
+            &mut budget,
+            &mut errors,
+        );
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(out.is_empty());
         assert_eq!(errors.len(), 1, "{errors:?}");

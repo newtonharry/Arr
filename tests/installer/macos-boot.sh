@@ -12,6 +12,8 @@
 #   - the daily updater: its restart and its rollback (the "new release" reports the old version,
 #     so the health check fails and the updater must put the old binary back), with Arr never
 #     left stopped;
+#   - an older update daemon is renewed; if launchd won't start the new one, updates go on as a login
+#     item, and the next run with an administrator puts that right;
 #   - uninstall.sh removes the daemons.
 # A pty (python3) stands in for the terminal where the installer asks questions.
 #
@@ -94,6 +96,8 @@ need_root() { [ "${FAKE_ROOT:-0}" = 1 ] || { echo "Operation not permitted" >&2;
 start_job() { # domain plist
 	key="$1.$(label_of "$2")"
 	[ ! -e "$L/job.$key" ] || { echo "$key already loaded" >&2; exit 1; }
+	# With $L/refuse present, launchd won't start the jobs (domain.label) named in it.
+	! grep -qxF "$key" "$L/refuse" 2>/dev/null || { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }
 	: >"$L/job.$key"
 	case "$key" in *.io.github.newtonharry.arr) ;; *) return 0 ;; esac
 	bin=$(strings_of "$2" | sed -n 2p) cfg=$(strings_of "$2" | sed -n 5p)
@@ -306,6 +310,32 @@ retry 30 healthy || fail "Arr was left stopped by the rollback"
 new=$(arr_pid)
 [ -n "$new" ] && [ "$new" != "$old" ] || fail "the updater never restarted Arr"
 
+echo "== an update daemon from before \"Update now\": kept without an administrator, renewed with one"
+upd="$daemons/io.github.newtonharry.arr-update.plist"
+sed -i '/QueueDirectories/d' "$upd"
+cksum "$upd" >"$w/sum"
+: >"$calls"
+install_sh --yes --auto-update >"$w/out" 2>&1 || { cat "$w/out"; fail "an unattended re-run with an older update daemon failed"; }
+[ "$(sudo_calls)" = 0 ] || { cat "$calls"; fail "an unattended re-run called sudo"; }
+cksum "$upd" | cmp -s - "$w/sum" || fail "an unattended re-run changed the update daemon"
+no_agents "with an older update daemon"
+grep -q 'the hourly update job was set up by an older version' "$w/out" || { cat "$w/out"; fail "the older update daemon isn't mentioned"; }
+# launchd stops the old one and then won't start the new one: something must still run the updater.
+echo system.io.github.newtonharry.arr-update >"$w/fake/state/refuse"
+install_sh --yes --at-boot --auto-update >"$w/out" 2>&1 || { cat "$w/out"; fail "a run where the update daemon doesn't start failed"; }
+rm -f "$w/fake/state/refuse"
+[ ! -e "$upd" ] || { cat "$w/out"; fail "an update daemon that didn't start was left, so later runs would think it works"; }
+[ -e "$w/fake/state/job.gui.io.github.newtonharry.arr-update" ] || { cat "$w/out"; fail "nothing runs the updater after the update daemon didn't start"; }
+grep -q "automatic updates run while you're logged in" "$w/out" || { cat "$w/out"; fail "the login item isn't mentioned"; }
+install_sh --yes --at-boot --auto-update >"$w/out" 2>&1 || { cat "$w/out"; fail "renewing the update daemon failed"; }
+grep -q '<key>QueueDirectories</key>' "$upd" || { cat "$w/out"; fail "an older update daemon wasn't renewed"; }
+[ -e "$w/fake/state/job.system.io.github.newtonharry.arr-update" ] || fail "the renewed update daemon isn't loaded"
+no_agents "after renewing the update daemon"
+retry 30 healthy || fail "Arr doesn't answer after renewing the update daemon"
+: >"$calls"
+install_sh --yes --at-boot --auto-update >"$w/out" 2>&1 || { cat "$w/out"; fail "a re-run failed"; }
+! grep -q '^sudo /bin/sh -s' "$calls" || { cat "$calls"; fail "an up to date update daemon was installed again"; }
+
 echo "== a busy Arr: SIGTERM returns long before it exits; the restarts must wait for it"
 # The stand-in answers as the old version, then stops answering on SIGTERM and exits 33 s later
 # (longer than the 30 s health check). Without the wait, the health check would end before
@@ -317,7 +347,8 @@ retry 60 healthy || fail "the stand-in Arr didn't start"
 # The updater: the "new" release reports itself as v99.0.0 (the stand-in reads its version at start).
 echo 99.0.0 >"$w/fake/state/version"
 old=$(arr_pid)
-sh "$bin/arr-update" >"$w/upd" 2>&1 || { cat "$w/upd"; fail "an update of a busy Arr was rolled back"; }
+# (--retry: the run above went back from v99.0.0, so an hourly run would leave it alone.)
+sh "$bin/arr-update" --retry >"$w/upd" 2>&1 || { cat "$w/upd"; fail "an update of a busy Arr was rolled back"; }
 grep -q 'now running v99.0.0' "$w/upd" || { cat "$w/upd"; fail "the updater didn't report the new version"; }
 new=$(arr_pid)
 [ -n "$new" ] && [ "$new" != "$old" ] || fail "the updater didn't restart the busy Arr"

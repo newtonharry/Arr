@@ -263,7 +263,8 @@ added) gets `409 not_adopted`. It is `not_applied`, with a `routing` note: add i
 `add_media` first. There is no hand-over from Sonarr/Radarr any more, and no
 `native_handoff_required` or `unsupported_scope` error.
 
-Library mutations (add, `PATCH`, `DELETE`) share one lock. Every grab re-reads adoption from
+Library mutations (add, `PATCH`, `DELETE`) share one lock, which an add lets go before its
+search. Every grab re-reads adoption from
 the stored rows in the transaction that records it, so a release committed while the torrent
 was fetched leaves nothing recorded or submitted.
 
@@ -356,11 +357,11 @@ to anything but `--api-url` would be seen.
   with inspect-first guidance, and says there is no fallback.
 
 **Core ordering regression.**
-`a_release_sent_during_an_add_is_ordered_after_it_and_refused_by_its_download` and
+`a_release_sent_during_the_search_of_an_add_is_not_held_up_and_wins` and
 `a_release_committed_while_a_torrent_is_fetched_records_and_submits_nothing`
-(`tests/failures.rs`): a release sent while an add is held in its search runs after it and is
-refused as an active download; a release committed while a torrent is fetched makes the
-grab fail with `409 not_adopted` from the transaction check, leaving no grab, outbox entry or
+(`tests/failures.rs`): a release sent while an add is held in its search goes through at once,
+and the add then fails with `409 not_adopted`, queueing nothing; a release committed while a
+torrent is fetched makes the grab fail with `409 not_adopted` from the transaction check, leaving no grab, outbox entry or
 client add.
 
 **Negative controls.** Each guard was disabled in turn, and at least one test failed:
@@ -373,8 +374,6 @@ client add.
 - the 256 KiB line limit;
 - every add error treated as `not_applied`;
 - every failure treated as `not_sent`;
-- the library lock removed from `DELETE`: the release lands mid-add, and the add then fails
-  with `409`;
 - the grab transaction's adoption re-check disabled: the grab is recorded (`201`) after the
   release;
 - the add-result reshaping bypassed: the raw `mode: "shadow"` and the "execute it with POST …" note reappear.
@@ -499,7 +498,9 @@ signs in with an allowed Google account.
 - Access tokens (`arr_at_...`) and refresh tokens (`arr_rt_...`) are random; only their
   SHA-256 is stored, in `oauth.sqlite` in the state directory (mode 0600), so they survive a
   restart but cannot be read from disk. Authorization codes, consent transactions and used
-  assertion ids are in memory only and are lost on restart.
+  assertion ids are in memory only and are lost on restart. At most 1000 sign-ins are kept in
+  progress; past that the oldest one has to start again. (The web app's own sign-in keeps
+  nothing until Google sends the browser back.)
 - OAuth access tokens reach `/mcp` only. The REST API refuses them, as it refuses the MCP
   token; `/mcp` still accepts the static MCP token. A refused `/mcp` request answers `401` with
   `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp"`.

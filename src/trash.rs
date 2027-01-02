@@ -26,8 +26,9 @@ pub const KEEP_DAYS: i64 = 7;
 pub static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Places a delete can be made to wait or stop dead, for tests: `(library root, point)`. The
-/// points are `hold_after_move` (the move waits three seconds once its files are in the bin)
-/// and `crash_after_move` (the delete stops there, leaving what a crash there leaves).
+/// points are `hold_after_move` (the move waits three seconds once its files are in the bin),
+/// `hold_after_restore` (the same once a restore has put its files back) and
+/// `crash_after_move` (the delete stops there, leaving what a crash there leaves).
 #[doc(hidden)]
 pub static TEST_AT: std::sync::Mutex<Vec<(PathBuf, &'static str)>> =
     std::sync::Mutex::new(Vec::new());
@@ -335,13 +336,20 @@ pub fn put_back(root: &Path, delete_id: &str, files: &[BinFile]) -> Restored {
         prune_empty(&bin, &src);
         out.restored.push(f.clone());
     }
+    // (until the test takes the point away again)
+    for _ in 0..3000 {
+        if !test_point(root, "hold_after_restore") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     out
 }
 
 /// Puts `src` at `dest` unless something is there, never replacing it: a hard link (which
 /// fails when the name is taken), then the old name goes. Where a hard link is not possible
 /// the name is claimed with a new empty file and the rename replaces only that.
-fn move_no_clobber(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn move_no_clobber(src: &Path, dest: &Path) -> std::io::Result<()> {
     match fs::hard_link(src, dest) {
         Ok(()) => fs::remove_file(src).inspect_err(|_| {
             let _ = fs::remove_file(dest);
@@ -361,6 +369,15 @@ fn claim_and_rename(src: &Path, dest: &Path) -> std::io::Result<()> {
     })
 }
 
+/// An error when the library folder shows nothing at all, as an unmounted drive does: a file
+/// missing from it then says nothing.
+pub(crate) fn mounted(root: &Path) -> Result<()> {
+    if fs::read_dir(root).is_ok_and(|mut rd| rd.next().is_some_and(|e| e.is_ok())) {
+        return Ok(());
+    }
+    anyhow::bail!("the library folder is empty or cannot be reached (not mounted?)")
+}
+
 /// Deletes one bin entry's folder, and only that. A folder that is not there is gone only
 /// when the library is: an unmounted drive shows an empty folder (or none), and then the
 /// entry waits for it.
@@ -372,10 +389,7 @@ pub fn purge_dir(root: &Path, delete_id: &str) -> Result<()> {
             Ok(m) if m.is_dir() => {}
             Ok(_) => anyhow::bail!("the bin is not a plain folder"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if fs::read_dir(root).is_ok_and(|mut rd| rd.next().is_some_and(|e| e.is_ok())) {
-                    return Ok(());
-                }
-                anyhow::bail!("the library folder is empty or cannot be reached (not mounted?)");
+                return mounted(root);
             }
             Err(e) => return Err(e.into()),
         }
