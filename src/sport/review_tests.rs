@@ -9,7 +9,7 @@ use super::data::EventRow;
 use super::find::{self, Found, Searched, Surroundings};
 use super::gate::{CopiesGate, MAX_SLOTS, Served};
 use super::match_tests::{
-    Want, all_events, at, candidate, event, judge_known, judge_with, known_spans, published_for,
+    Want, all_events, at, candidate, context_among, event, judge_known, judge_with, published_for,
     table, teams_of,
 };
 use super::matcher::{Confidence, Context, Match, RefusalCode, Verdict, judge, settle_unlabelled};
@@ -28,17 +28,7 @@ fn judge_among(
 ) -> Verdict {
     let parsed = release::parse(title, published_for(published, ev));
     let teams = teams_of(&ev.league);
-    let cx = Context::new(
-        catalog::find(&ev.league).unwrap(),
-        ev,
-        &teams,
-        events,
-        false,
-        true,
-        known_spans(true),
-        true,
-    );
-    judge(&parsed, ev, &cx)
+    judge(&parsed, ev, &context_among(ev, &teams, events))
 }
 
 // ------------------------------------------------------------------------------------------ C1
@@ -54,6 +44,7 @@ fn back_to_back_fixtures_are_never_both_sure() {
     for base_id in ["event:nba:62", "event:premier-league:33", "event:nrl:100"] {
         let base = event(base_id);
         let league = catalog::find(&base.league).unwrap();
+        let teams = teams_of(&base.league);
         for hour in [0i64, 1, 8, 15, 23] {
             for gap in [24i64, 26, 47, 48, 72] {
                 for reversed in [false, true] {
@@ -70,6 +61,7 @@ fn back_to_back_fixtures_are_never_both_sure() {
                         std::mem::swap(&mut b.home_name, &mut b.away_name);
                     }
                     let both = [a.clone(), b.clone()];
+                    let around = both.each_ref().map(|e| context_among(e, &teams, &both));
                     for offset in -3i64..=4 {
                         let d = (start + TDuration::days(offset)).date();
                         let title = format!(
@@ -83,7 +75,10 @@ fn back_to_back_fixtures_are_never_both_sure() {
                         );
                         let verdicts: Vec<Verdict> = both
                             .iter()
-                            .map(|e| judge_among(&title, None, e, &both))
+                            .zip(&around)
+                            .map(|(e, cx)| {
+                                judge(&release::parse(&title, published_for(None, e)), e, cx)
+                            })
                             .collect();
                         let matched: Vec<&Match> =
                             verdicts.iter().filter_map(Verdict::matched).collect();
@@ -970,24 +965,39 @@ fn no_release_is_sure_of_two_events_whatever_date_it_carries() {
             titles.push((title, Some(e.starts_at.clone())));
         }
     }
-    for (title, published) in &titles {
-        for league in catalog::LEAGUES {
-            let here: Vec<EventRow> = events
-                .iter()
-                .filter(|e| e.league == league.slug)
-                .cloned()
-                .collect();
-            let sure: Vec<&str> = here
-                .iter()
-                .filter(|e| {
-                    matches!(
-                        judge_among(title, published.as_deref(), e, &here),
-                        Verdict::Match(ref m) if m.confidence == Confidence::Sure
-                    )
-                })
-                .map(|e| e.id.as_str())
-                .collect();
-            assert!(sure.len() <= 1, "{title} is sure of {sure:?}");
+    // A title is read once and an event's surroundings are worked out once: neither depends on
+    // the other (a release's publish time is only carried along).
+    let titles: Vec<(release::SportRelease, Option<String>)> = titles
+        .into_iter()
+        .map(|(title, published)| (release::parse(&title, None), published))
+        .collect();
+    let mut tried = 0;
+    for league in catalog::LEAGUES {
+        let here: Vec<EventRow> = events
+            .iter()
+            .filter(|e| e.league == league.slug)
+            .cloned()
+            .collect();
+        let teams = teams_of(league.slug);
+        let judges: Vec<(&EventRow, Context)> = here
+            .iter()
+            .map(|e| (e, context_among(e, &teams, &here)))
+            .collect();
+        for (parsed, published) in &titles {
+            let mut parsed = parsed.clone();
+            let mut sure: Vec<&str> = vec![];
+            for (e, cx) in &judges {
+                parsed.published = published_for(published.as_deref(), e);
+                tried += 1;
+                if matches!(
+                    judge(&parsed, e, cx),
+                    Verdict::Match(ref m) if m.confidence == Confidence::Sure
+                ) {
+                    sure.push(e.id.as_str());
+                }
+            }
+            assert!(sure.len() <= 1, "{} is sure of {sure:?}", parsed.raw);
         }
     }
+    assert_eq!(tried, titles.len() * events.len());
 }

@@ -9,11 +9,13 @@ use super::espn;
 use super::find::{self, Searched, Surroundings};
 use super::gate::{CopiesGate, Served};
 use super::match_tests::{
-    all_events, at, candidate, event, judge_with, known_spans, published_for, sure_table, teams_of,
+    all_events, at, candidate, event, judge_with, known_spans, one_spaced, published_for,
+    sure_table, table, teams_of,
 };
 use super::matcher::{Confidence, Context, Verdict, judge};
 use super::release;
 use crate::import::rfc3339;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -112,6 +114,45 @@ fn insertions(title: &str, word: &str) -> Vec<String> {
     out
 }
 
+/// What lets the insertion tests skip a title that differs from another only in its spaces: the
+/// parser reads the two the same, in every reading of the names.
+#[test]
+fn extra_spaces_change_nothing_a_title_says() {
+    let readings = |title: &str| -> Vec<String> {
+        let read = |r: release::SportRelease| {
+            let raw = String::new();
+            format!("{:?}", release::SportRelease { raw, ..r })
+        };
+        let first = release::parse(title, None);
+        let splits = first.splits;
+        std::iter::once(read(first))
+            .chain((0..splits).map(|i| read(release::parse_split(title, None, i))))
+            .collect()
+    };
+    let mut compared = 0;
+    let words = ["recap", "2-1", "Semi Final", "-", "[NBA]"];
+    for (row, (title, ..)) in table().into_iter().enumerate() {
+        let mut variants = vec![
+            format!("  {title} "),
+            title.replace(' ', "  "),
+            title.replace('[', " [ ").replace(']', "  ] "),
+        ];
+        // (a sample: one word a title, in every seventh of its places)
+        let inserted = insertions(title, words[row % words.len()]);
+        variants.extend(inserted.into_iter().skip(row % 7).step_by(7));
+        let phrases = phrase_attacks(title, 9).into_iter();
+        variants.extend(phrases.skip(row % 97).step_by(97));
+        for v in variants {
+            let plain = one_spaced(&v);
+            if plain != v {
+                compared += 1;
+                assert_eq!(readings(&v), readings(&plain), "{v}");
+            }
+        }
+    }
+    assert!(compared > 1_000, "{compared}");
+}
+
 /// Inserting a hostile word anywhere in a title that is `sure` never leaves it `sure`: the word
 /// is refused, or is unverified text, or changes which event it is. (A random word may stand
 /// in the uploader's own slot, where any word is a tag.)
@@ -143,8 +184,13 @@ fn nothing_inserted_into_a_sure_title_leaves_it_sure() {
         // The unmodified title is sure.
         assert!(sure(&judge_it(title)), "{title}");
         rows += 1;
+        // (a variant that differs from an earlier one only in its spaces is the same title)
+        let mut seen: HashSet<String> = HashSet::new();
         for word in HOSTILE.iter().chain(RANDOM) {
             for variant in insertions(title, word) {
+                if !seen.insert(one_spaced(&variant)) {
+                    continue;
+                }
                 tried += 1;
                 if sure(&judge_it(&variant)) {
                     leaks.push((word.to_string(), variant));
@@ -154,6 +200,9 @@ fn nothing_inserted_into_a_sure_title_leaves_it_sure() {
         // Phrases split by brackets and separators.
         if rows % 5 == 0 {
             for variant in phrase_attacks(title, 4) {
+                if !seen.insert(one_spaced(&variant)) {
+                    continue;
+                }
                 tried += 1;
                 if sure(&judge_it(&variant)) {
                     leaks.push(("phrase".to_string(), variant));
@@ -162,6 +211,9 @@ fn nothing_inserted_into_a_sure_title_leaves_it_sure() {
         }
         // The uploader's tag and the channel codes, attacked on their own.
         for (what, variant) in tag_and_channel_attacks(title, rows % 4 == 0) {
+            if !seen.insert(one_spaced(&variant)) {
+                continue;
+            }
             tried += 1;
             if sure(&judge_it(&variant)) {
                 leaks.push((what, variant));
@@ -169,7 +221,7 @@ fn nothing_inserted_into_a_sure_title_leaves_it_sure() {
         }
     }
     assert!(rows >= 40, "{rows} sure rows");
-    assert!(tried > 10_000, "{tried}");
+    assert!(tried > 100_000, "{tried}");
     leaks.sort();
     leaks.dedup();
     let mut by_word: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
