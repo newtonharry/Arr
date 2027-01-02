@@ -696,6 +696,11 @@ fn noise(x: &str) -> bool {
 /// words, round words and technical words. A round word takes its letter with it ("Group H", in
 /// front of the name or behind it). At most three words are kept, those nearest the separator.
 fn clean_side(side: &[String], left_side: bool) -> Vec<String> {
+    clean_side_of(side, left_side, &noise)
+}
+
+/// `clean_side`, with what counts as no name.
+fn clean_side_of(side: &[String], left_side: bool, noise: &dyn Fn(&str) -> bool) -> Vec<String> {
     let round = |x: &str| {
         matches!(
             x,
@@ -852,15 +857,12 @@ fn own_teams_code(word: &str, w: &[&str], ev: &EventRow, known: &Known) -> bool 
         Nothing,
         Else,
     }
-    // (a channel or a format word beside a team is no part of its name: "Chelsea 50fps")
-    let clean_side = |side: &[String], left: bool| {
-        let mut v = clean_side(side, left);
-        while v.last().is_some_and(|x| release::not_a_name(x)) {
-            v.pop();
-        }
-        let from = v.iter().take_while(|x| release::not_a_name(x)).count();
-        v.split_off(from)
-    };
+    // (a channel or a format word beside a team is no part of its name, "Chelsea 50fps", unless it
+    // is the other team's code: "NFO")
+    let other_code = code(other);
+    let no_name =
+        |x: &str| other_code.as_deref() != Some(x) && (noise(x) || release::not_a_name(x));
+    let clean_side = |side: &[String], left: bool| clean_side_of(side, left, &no_name);
     // (the word is a league's, which `clean_side` takes off: it is looked for first)
     let side_of = |side: &[String], left: bool| {
         let (beside, rest) = if left {
@@ -871,9 +873,9 @@ fn own_teams_code(word: &str, w: &[&str], ev: &EventRow, known: &Known) -> bool 
         let clean = clean_side(side, left);
         if beside.is_some_and(|x| x == word) && clean_side(rest, left).is_empty() {
             Side::Word
-        } else if clean.is_empty() {
+        } else if clean.is_empty() && !side.iter().any(|x| x == word) {
             Side::Nothing
-        } else if clean.len() == 1 && code(other).as_ref() == clean.first()
+        } else if clean.len() == 1 && other_code.as_ref() == clean.first()
             || names::resolve_side(&clean, &keys, false) == names::Resolved::Team(other.clone())
         {
             Side::Other

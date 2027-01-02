@@ -1054,6 +1054,7 @@ fn liv_is_liverpool_only_beside_the_other_team_of_its_game() {
         coded("2", "Everton", "EVE"),
         coded("3", "Liverpool", "LIV"),
         coded("4", "Arsenal", "ARS"),
+        coded("5", "Nottingham Forest", "NFO"),
     ];
     let of = |home: (&str, &str), away: (&str, &str)| {
         let (mut e, _) = game();
@@ -1080,6 +1081,12 @@ fn liv_is_liverpool_only_beside_the_other_team_of_its_game() {
         ("Sky.Sports.LIV.vs.Chelsea.1080p", false),
         ("EPL.2026.11.07.DAZN.LIV.vs.CHE.1080p", false),
         ("DAZN.LIV.vs.EVE.1080p", true),
+        ("Sky.Sports.EPL.Chelsea.vs.LIV.1080p", false),
+        ("EPL.LIV.vs.Chelsea.Final.50fps.1080p", false),
+        ("LIV.vs.CHE.Sky.Sports.U21", true),
+        ("CHE.vs.LIV.Sky.Sports.EN.Adelaide", true),
+        ("CHE.vs.LIV.50fps - ARS", true),
+        ("EVE - DAZN LIV vs CHE", true),
         // the team's own feed of this game
         (
             "EPL 2026 11 07 Liverpool vs Chelsea 50fps 1080p WEB-DL H264-DARKSPORT [EN, DAZN LIV]",
@@ -1115,6 +1122,11 @@ fn liv_is_liverpool_only_beside_the_other_team_of_its_game() {
             "{name}: {:?}",
             check(&liv, &k, name, Part::Whole)
         );
+    }
+    // The other team's code is a file type too.
+    let forest = of(("3", "Liverpool"), ("5", "Nottingham Forest"));
+    for name in ["EPL.2026.11.07.LIV.vs.NFO.1080p", "NFO.v.LIV.1080p"] {
+        assert!(check(&forest, &k, name, Part::Whole).is_none(), "{name}");
     }
     // A game Liverpool is not in.
     for name in ["LIV.vs.CHE.1080p", "Chelsea.vs.Everton.LIV"] {
