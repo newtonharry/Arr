@@ -486,7 +486,7 @@ function Install-Arr {
 		elseif (Confirm 'Install new versions of Arr automatically (checked every hour)?' 'n') { $AutoUpdate = '1' }
 		else { $AutoUpdate = '0' }
 	}
-	$api = "http://127.0.0.1:$Port"
+	$api = "http://$(Get-ApiAddress (Get-Conf $Config 'server' 'listen') $Port)"
 	$log = Join-Path $StateDir 'arr.log'
 
 	# The public address, when remote access is set up; ngrok comes back too after an uninstall
@@ -554,6 +554,7 @@ function Install-Arr {
 			try { Remove-Item $Updater -Force -ErrorAction Stop }
 			catch { $left += "$Updater ($($_.Exception.Message))" }
 		}
+		Remove-Item (Join-Path $BinDir 'arr-update.failed') -Force -ErrorAction SilentlyContinue
 		if ($left) {
 			Write-Warning "automatic updates couldn't be turned off completely: couldn't remove $($left -join ' or '); run this again to retry"
 			return $false
@@ -1447,7 +1448,8 @@ function Stop-Arr($background) {
 # Windows can rename a running program, just not overwrite it. The copy goes next to $dst
 # first, so a failed copy leaves $dst as it was. -Keep keeps the old file as $dst.previous.
 function Replace-File($src, $dst, [switch]$Keep) {
-	Get-ChildItem "$dst*.old-*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+	$hex = '[0-9a-f]' * 8 # the names made here and by the updater, not a copy you named yourself
+	Get-ChildItem "$dst*.old-$hex", "$dst.failed-$hex" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 	Copy-Item $src "$dst.new" -Force
 	if (Test-Path $dst) {
 		$old = if ($Keep) { Remove-Aside "$dst.previous"; "$dst.previous" } else { Old-Name $dst }
@@ -1626,6 +1628,16 @@ function Find-FFprobe {
 	return $null
 }
 
+# The address to ask Arr on, from its listen setting: the one it listens on, or loopback when that
+# is every address (or can't be told).
+function Get-ApiAddress($listen, $port) {
+	if ("$listen" -match '^(\[[0-9A-Fa-f:.]+\]|[0-9.]+):\d+$') {
+		if ($Matches[1] -eq '[::]') { return "[::1]:$port" }
+		if ($Matches[1] -ne '0.0.0.0') { return "$($Matches[1]):$port" }
+	}
+	return "127.0.0.1:$port"
+}
+
 # Waits up to $seconds for Arr to answer its health check (as $version, if given).
 function Wait-Healthy($api, $version, $seconds) {
 	$deadline = (Get-Date).AddSeconds($seconds)
@@ -1698,7 +1710,28 @@ function Get-ArrAsset($url, $out, $name, $repo, $release, $fallback) {
 	Invoke-WebRequest -UseBasicParsing $asset.url -Headers @{ Accept = 'application/octet-stream' } -OutFile $out
 }
 $arr = Join-Path $BinDir 'arr.exe'
+# Where Arr answers: the address and port it listens on, as its config says now (it may have been
+# edited since this was written), or loopback when that is every address or can't be told.
 $api = "http://127.0.0.1:$Port"
+try {
+	$section = ''
+	foreach ($line in [IO.File]::ReadAllLines((Join-Path $StateDir 'config.toml'))) {
+		if ($line -match '^\s*\[') { $section = $line -replace '#.*$', '' -replace '\s', '' }
+		elseif ($section -eq '[server]' -and $line -match '^\s*listen\s*=\s*["''](\[[0-9A-Fa-f:.]+\]|[0-9.]+):(\d+)["'']') {
+			$at = $Matches[1]
+			$api = "http://127.0.0.1:$($Matches[2])"
+			if ($at -eq '[::]') { $api = "http://[::1]:$($Matches[2])" }
+			elseif ($at -ne '0.0.0.0') { $api = "http://${at}:$($Matches[2])" }
+			break
+		}
+	}
+} catch {}
+# A release this went back from is left alone by the hourly task until a newer one is out (trying it
+# again would only stop and start Arr every hour). A person asking gets it tried again: the web
+# app leaves the file update-by-hand, and only the task runs this with -NonInteractive.
+$failedFile = Join-Path $BinDir 'arr-update.failed'
+$askedFile = Join-Path $StateDir 'update-by-hand'
+$byHand = [Environment]::GetCommandLineArgs() -notcontains '-NonInteractive'
 # An install that starts at boot has its tasks registered by an administrator, who let you start
 # and stop them. This needs no administrator rights: if Windows still refuses to start the
 # task, ending Arr (as you, it's your process) makes Windows start it again within a minute,
@@ -1725,6 +1758,7 @@ try { $lock = [IO.File]::Open((Join-Path $BinDir 'arr-update.lock'), 'OpenOrCrea
 catch { Log 'another update is running'; exit 0 }
 $tmp = $null
 try {
+	if (Test-Path $askedFile) { $byHand = $true; Remove-Item $askedFile -Force -ErrorAction SilentlyContinue }
 	Set-Status 'checking' '' ''
 	$releases = if ($env:ARR_RELEASES_URL) { $env:ARR_RELEASES_URL } else { "https://github.com/$Repo/releases" }
 	$ApiFallback = -not $env:ARR_RELEASES_URL # only GitHub's own address falls back to its API
@@ -1744,6 +1778,10 @@ try {
 	if ($latest -notmatch '^v\d+\.\d+\.\d+$') { Log "couldn't find the latest release"; exit 1 }
 	$current = 'v' + ((& $arr --version) -split ' ')[1]
 	if ([version]$latest.TrimStart('v') -le [version]$current.TrimStart('v')) { Log "up to date ($current)"; Set-Status 'up_to_date' $current $latest; $script:Final = $true; exit 0 }
+	if (-not $byHand -and (Test-Path $failedFile) -and "$(Get-Content $failedFile -Raw)".Trim() -eq $latest) {
+		Log "$latest didn't start here before, so it is skipped until a newer one is out (to try it again, run this script in PowerShell)"
+		Set-Status 'failed' $current $latest; $script:Final = $true; exit 0
+	}
 	Log "updating $current to $latest"
 	Set-Status 'updating' $current $latest
 	$tmp = Join-Path ([IO.Path]::GetTempPath()) ('arr-update-' + [guid]::NewGuid().ToString('N'))
@@ -1764,6 +1802,8 @@ try {
 		Stop-ScheduledTask -TaskName 'Arr' -ErrorAction SilentlyContinue
 		foreach ($e in $swapped) {
 			$p = Join-Path $BinDir $e
+			# One failed copy of each is enough (this one may still be stopping, so it can't be deleted yet).
+			Get-ChildItem "$p.failed-$('[0-9a-f]' * 8)" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 			if (Test-Path $p) { Move-Item $p "$p.failed-$([guid]::NewGuid().ToString('N').Substring(0, 8))" -Force }
 			Move-Item "$p.previous" $p -Force
 		}
@@ -1784,8 +1824,9 @@ try {
 		exit 1
 	}
 	Restart-Arr
-	if (Healthy $latest) { Log "now running $latest"; Set-Status 'done' $current $latest; $script:Final = $true; exit 0 }
+	if (Healthy $latest) { Log "now running $latest"; Remove-Item $failedFile -Force -ErrorAction SilentlyContinue; Set-Status 'done' $current $latest; $script:Final = $true; exit 0 }
 	Log "$latest didn't start; going back to $current"
+	try { Set-Content $failedFile $latest -Encoding ASCII } catch {}
 	Roll-Back
 	if (-not (Healthy $current)) { Log "$current didn't start either; check $(Join-Path $StateDir 'arr.log')" }
 	# Told to Arr's developer only if the config says so (docs/PRIVACY.md).

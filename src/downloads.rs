@@ -654,12 +654,8 @@ pub fn client_policy(
     settings: &Settings,
     media: MediaKind,
 ) -> Result<ClientPolicy, String> {
-    let (movie_category, tv_category, key) = match (&st.cfg.qbittorrent, &st.cfg.embedded) {
-        (Some(q), _) => (&q.movie_category, &q.tv_category, "qbittorrent"),
-        (None, Some(e)) => (&e.movie_category, &e.tv_category, "embedded"),
-        (None, None) => {
-            return Err("no download client ([qbittorrent] or [embedded]) is configured".into());
-        }
+    let Some(key) = st.cfg.download_backend() else {
+        return Err("no download client ([qbittorrent] or [embedded]) is configured".into());
     };
     let embedded = key == "embedded";
     let dc = settings.download_client(media).ok_or_else(|| {
@@ -677,11 +673,10 @@ pub fn client_policy(
             dc.implementation
         ));
     }
-    let override_cat = match media {
-        MediaKind::Movie => movie_category.clone(),
-        MediaKind::Series => tv_category.clone(),
-    };
-    let category = override_cat
+    let category = st
+        .cfg
+        .category_override(media)
+        .map(str::to_string)
         .or_else(|| dc.category.clone().filter(|c| !c.trim().is_empty()))
         .ok_or_else(|| {
             format!("the download client has no category; set {key}.movie_category / tv_category")

@@ -142,11 +142,13 @@ the question defaults to no, a new install with nobody to ask stays without upda
 re-run keeps automatic updates that are on). Say yes and Arr checks for a new release once a
 day, at a random time overnight. When one appears, it downloads it, checks
 its SHA-256, swaps the binary and restarts. If the new version doesn't start within 30
-seconds, it puts the old one back. It only installs release builds from this repository, and
+seconds, it puts the old one back and leaves that version alone until a newer one is out, or
+until you ask for the update yourself. It only installs release builds from this repository, and
 it never runs a script fetched from the internet.
 
 To update by hand, run `arr-update` (next to the `arr` binary) or the install command again;
-both keep your config. To stop automatic updates, run the installer with `--no-auto-update`.
+both keep your config. (Without a terminal, `arr-update --retry` also tries again a version that
+didn't start before.) To stop automatic updates, run the installer with `--no-auto-update`.
 Update logs go to `journalctl -u arr-update` (`--user` for a user install), or `update.log` in
 the state folder on macOS.
 
@@ -300,7 +302,8 @@ irm https://raw.githubusercontent.com/newtonharry/Arr/main/uninstall.ps1 | iex
 It shows what it found, asks what to remove and whether to delete each one's data (Arr's
 config, secrets and database; Plex's library database, watch history and settings), and asks
 once more before changing anything. It never deletes your movie and TV files or the download
-folder. Plex is removed however it was installed: the system package, snap, a Docker container
+folder, and on Windows it keeps a program or data folder that holds anything that isn't Arr's.
+Plex is removed however it was installed: the system package, snap, a Docker container
 or the macOS app. Add `--dry-run` to see what it would do, or `--yes --all --delete-data` to
 remove everything without questions (`--help` lists the options). On Windows the same choices
 are environment variables, listed at the top of [`uninstall.ps1`](uninstall.ps1).

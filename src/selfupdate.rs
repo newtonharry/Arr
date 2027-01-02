@@ -10,6 +10,9 @@
 //!   failed run can't loop.
 //! - Windows: Arr starts the "Arr update" scheduled task.
 //!
+//! The updater remembers a release it had to go back from, and the hourly job then skips it until
+//! a newer one is out; an update asked for here is tried anyway.
+//!
 //! The updater writes `update-status.json` (state, from, to, time) for Arr to show. Nothing the
 //! browser sends decides what runs: no version, no address.
 //!
@@ -28,6 +31,10 @@ pub const TRIGGER_FILE: &str = "update-requested";
 /// emptied it.
 pub const TRIGGER_QUEUE: &str = "update-queue/requested";
 pub const STATUS_FILE: &str = "update-status.json";
+/// Windows only: tells the updater that a person asked (there the hourly job and "Update now" run
+/// the same task), so it tries again a release it went back from. Arr never reads it, and an older
+/// updater ignores it.
+const BY_HAND_FILE: &str = "update-by-hand";
 const REPO: &str = "newtonharry/Arr";
 const LATEST_URL: &str = "https://api.github.com/repos/newtonharry/Arr/releases/latest";
 /// The updater scripts carry this word when they know the trigger and status files.
@@ -345,6 +352,7 @@ impl Updates {
             return Err(RequestError::Busy);
         }
         if cfg!(windows) {
+            let _ = std::fs::write(self.state_dir.join(BY_HAND_FILE), "");
             start_task().map_err(RequestError::Failed)?;
         } else {
             let path = self.trigger();
