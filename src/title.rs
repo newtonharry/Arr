@@ -13,6 +13,23 @@ const APOSTROPHES: [char; 5] = ['\'', '\u{2019}', '\u{2018}', '\u{02BC}', '`'];
 /// Folded characters, keeping non-alphanumeric characters as-is (callers decide how
 /// to treat separators).
 pub fn fold_chars(input: &str) -> String {
+    if !input.is_ascii() {
+        return fold_any(input);
+    }
+    // Plain ASCII (most titles) has nothing to decompose: only what `fold_any` does to it.
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str(" and "),
+            '\'' | '`' => {}
+            c => out.push(c.to_ascii_lowercase()),
+        }
+    }
+    out
+}
+
+/// [`fold_chars`] for text in any script.
+pub(crate) fn fold_any(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.nfkd() {
         if is_combining_mark(c) {
@@ -137,6 +154,15 @@ mod tests {
         assert_eq!(key("Слово пацана"), "словопацана");
         assert_ne!(key("Слово пацана"), "");
         assert_eq!(key("進撃の巨人"), "進撃の巨人");
+    }
+
+    #[test]
+    fn plain_ascii_folds_as_any_other_text() {
+        let every: String = (0..128u8).map(char::from).collect();
+        assert_eq!(fold_chars(&every), fold_any(&every));
+        for t in ["", "AT&T", "Ocean's `8`", "M*A*S*H\t(1972)"] {
+            assert_eq!(fold_chars(t), fold_any(t), "{t}");
+        }
     }
 
     #[test]
