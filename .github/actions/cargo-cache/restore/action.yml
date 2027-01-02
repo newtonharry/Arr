@@ -28,10 +28,11 @@ outputs:
 runs:
   using: composite
   steps:
-    # The key: a version word (change it to start afresh, such as when Cargo.toml's profiles
-    # change), the kind of job, the runner image, the target, the toolchain and the dependencies.
-    # Cargo.lock is hashed without Arr's own version, so a new version of Arr keeps the cache, and
-    # without carriage returns, so it doesn't matter how git checked the file out.
+    # The key: a version word (change it to start afresh), the kind of job, the runner image, the
+    # target, the toolchain and the dependencies. Those are Cargo.lock, and Cargo.toml for their
+    # features and the build profiles, which Cargo.lock doesn't show. Both are hashed without Arr's
+    # own version, so a new version of Arr keeps the cache, and without carriage returns, so it
+    # doesn't matter how git checked them out.
     - id: key
       shell: bash
       env:
@@ -42,9 +43,9 @@ runs:
         rust=$(rustc -vV | tr -d '\r')
         toolchain=$(printf '%s\n' "$rust" | sed -n 's/^release: //p')
         target=${TARGET:-$(printf '%s\n' "$rust" | sed -n 's/^host: //p')}
-        lock=$(tr -d '\r' < Cargo.lock | sed '/^name = "arr"$/{n;d;}' | git hash-object --stdin)
+        deps=$(cat Cargo.toml Cargo.lock | tr -d '\r' | sed '/^name = "arr"$/{n;d;}' | git hash-object --stdin)
         same="v1-$KIND-${ImageOS:-$RUNNER_OS}-$target-$toolchain-"
-        echo "key=$same$lock" >> "$GITHUB_OUTPUT"
+        echo "key=$same$deps" >> "$GITHUB_OUTPUT"
         # With other dependencies, a cache for the same toolchain and target still has most of
         # them built. Not on main: what is no longer used would be saved again, and pile up.
         if [ "$GITHUB_REF" = refs/heads/main ]; then
@@ -64,3 +65,8 @@ runs:
         key: ${{ steps.key.outputs.key }}
         restore-keys: ${{ steps.key.outputs.fallback }}
         lookup-only: ${{ inputs.lookup-only }}
+    # No output at all means no cache, or one that failed halfway: cargo trusts what it finds, so
+    # leave nothing of it behind. (A fallback says "false".)
+    - if: steps.restore.outputs.cache-hit == '' && inputs.lookup-only != 'true'
+      shell: bash
+      run: rm -rf target ~/.cargo/registry/index ~/.cargo/registry/cache ~/.cargo/registry/src
