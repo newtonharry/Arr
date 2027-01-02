@@ -83,6 +83,10 @@ response bodies or credentials.
 
 ### Managed catalog
 
+A request that adds, gets, follows or executes something is finished even when its caller goes
+away or the server deadline passes (`503 request_timeout`): only the answer is lost. Repeating
+it creates no duplicate.
+
 - **`POST /api/v1/library`** adds a movie, a series, or a single season or episode, in one call:
   `{"media_id", "search"?: true, "monitored"?, "monitor"?: "all"|"future"|"none", "quality_profile"?, "root_folder"?, "metadata"?}`. Older clients may still send `native_handoff_confirmed` and
   `preserve_monitoring`: both are accepted and ignored.
@@ -91,7 +95,9 @@ response bodies or credentials.
     other seasons stay unmonitored, and seasons that appear later are not monitored.
   - **Active series.** For a series that is already *active* here (managed, monitored and,
     adopted), only the requested scope is added and its other choices
-    are untouched. A series that is not active is re-activated with exactly the requested
+    are untouched. Adding the whole series again (unless `monitor` is `none`) also follows it:
+    episodes that have not aired and seasons that appear later are monitored. A series that is
+    not active is re-activated with exactly the requested
     scope. That covers a new series, a released one, or one that is unmonitored. Any dormant
     flags it carried are cleared first. `monitor` and `monitored: false` are refused for
     scoped adds (use PATCH).
@@ -117,7 +123,9 @@ response bodies or credentials.
     queues a `search` command. `search: false` only adds and monitors.
   - The profile and root folder are chosen automatically when exactly one exists for the
     media kind; otherwise pass them. Replays and concurrent calls are serialised with every other library
-    change (`PATCH`, `DELETE`), and grabs never duplicate.
+    change (`PATCH`, `DELETE`), and grabs never duplicate. The search runs after that, so it
+    holds nobody else up; a title stopped or removed during it is not downloaded (`409
+    not_adopted`).
   - Movies outside the catalog use Plex's metadata service (TMDB, when a key is configured,
     wins for language, aliases and release dates): title, runtime, aliases and release dates
     (primary release date as in-cinemas, plus the earliest digital and physical releases; from
@@ -183,7 +191,8 @@ response bodies or credentials.
   when both are on the same drive. Labels are `Movies`, `TV` or `Movies and TV`; paths are never
   returned. A folder that cannot be read is left out.
 - **`GET /api/v1/wanted?media_id=&limit=&offset=`** lists monitored, aired, missing items
-  that are not being downloaded, with their search schedule. These are searched only on
+  that are not being downloaded, with their search schedule. `media_id` is a movie, a series, a
+  season or an episode. These are searched only on
   request (`search_missing`); routine acquisition is RSS.
 - **`GET /api/v1/calendar?start=&end=`** lists episodes in a window (at most 92 days), each
   with `owned`, `queued`, `missing`, `unknown` or `upcoming`. The reply also has `sport`, the
@@ -794,7 +803,9 @@ Plan shape (abridged, from the synthetic Slow Horses test scenario: E01 and E03 
   - `GET /api/v1/plans?state=&target=&limit=&offset=` lists plans, newest first.
   - `GET /api/v1/plans/{plan_id}` returns one plan.
   - `POST /api/v1/plans/{plan_id}/cancel` changes local state only, and returns `409
-    plan_not_active` if the plan is already inactive.
+    plan_not_active` if the plan is already inactive, or is being executed and has queued a
+    download. Cancelled while it still fetches its first download, it queues nothing
+    (`execution.refused` says `plan_not_active`) and is not retried.
 
 Release decisions use the codes in the `RejectionCode` schema.
 
@@ -870,7 +881,7 @@ Queue actions:
   the pending command if an identical one is already queued. It needs execution enabled.
   Names:
   - `search` (movie, series, season or episode);
-  - `search_missing` (the backlog, optionally for one item, in batches of `searches_per_run`
+  - `search_missing` (the backlog, optionally for one movie, series, season or episode, in batches of `searches_per_run`
     per pass, skipping held units);
   - `rss_sync` (forced, ignoring backoff);
   - `refresh_metadata` (TVmaze episode lists);

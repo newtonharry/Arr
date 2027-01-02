@@ -359,6 +359,17 @@ fn bind(c: &Connection, key: &str, fingerprint: &str, plan_id: &str) -> Result<(
     Ok(())
 }
 
+/// The stored plan `id`, if someone cancelled it or another plan took its place.
+pub fn overtaken(c: &Connection, id: &str) -> Result<Option<Plan>> {
+    let json: Option<String> = c
+        .query_row("SELECT plan_json FROM plans WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let plan = json.map(decode).transpose()?;
+    Ok(plan.filter(|p| p.state == PlanState::Cancelled || p.superseded_by.is_some()))
+}
+
 fn active_plan(c: &Connection, target: &str) -> Result<Option<Plan>> {
     c.query_row(
         "SELECT plan_json FROM plans WHERE target = ?1 AND active = 1",
@@ -629,8 +640,34 @@ impl Store {
         idempotency: Option<(String, String)>,
         replace: bool,
     ) -> Result<CreateOutcome> {
+        self.insert(plan, idempotency, replace, None).await
+    }
+
+    /// Atomically inserts `plan`, superseding the active one. When it is to replace the plan
+    /// `failed` and that one was cancelled or superseded meanwhile, nothing is inserted and
+    /// `failed` is returned as `Existing`.
+    pub async fn create_replacement(
+        &self,
+        plan: Plan,
+        failed: Option<String>,
+    ) -> Result<CreateOutcome> {
+        self.insert(plan, None, true, failed).await
+    }
+
+    async fn insert(
+        &self,
+        plan: Plan,
+        idempotency: Option<(String, String)>,
+        replace: bool,
+        failed: Option<String>,
+    ) -> Result<CreateOutcome> {
         self.with(move |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(f) = &failed
+                && let Some(p) = overtaken(&tx, f)?
+            {
+                return Ok(CreateOutcome::Existing(p));
+            }
             if let Some((key, fp)) = &idempotency
                 && let Some(outcome) = check_key(&tx, key, fp)?
             {
@@ -711,7 +748,32 @@ impl Store {
         .await
     }
 
-    /// Cancels an active plan. `Ok(None)` = not found, `Err(state)` inside = not active.
+    /// Records what executing `plan` did, and returns it as stored. One that was cancelled
+    /// meanwhile stays cancelled; so does a superseded one, unless it queued something.
+    pub async fn record_execution(&self, mut plan: Plan) -> Result<Plan> {
+        self.with(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let json: String =
+                tx.query_row("SELECT plan_json FROM plans WHERE id = ?1", [&plan.id], |r| r.get(0))?;
+            let stored = decode(json)?;
+            if stored.state == PlanState::Cancelled
+                || stored.state == PlanState::Superseded && plan.execution.grabs.is_empty()
+            {
+                plan.state = stored.state;
+            }
+            plan.superseded_by = stored.superseded_by;
+            tx.execute(
+                "UPDATE plans SET state = ?2, active = ?3, updated_at = ?4, plan_json = ?5 WHERE id = ?1",
+                params![plan.id, plan.state.as_str(), i64::from(plan.state.is_active()), plan.updated_at, serde_json::to_string(&plan)?],
+            )?;
+            tx.commit()?;
+            Ok(plan)
+        })
+        .await
+    }
+
+    /// Cancels an active plan. `Ok(None)` = not found, `Err(state)` inside = not active. A plan
+    /// being executed that has a download queued already counts as `download_queued`.
     pub async fn cancel(
         &self,
         id: String,
@@ -726,6 +788,18 @@ impl Store {
             let mut plan = decode(json)?;
             if !plan.state.is_active() {
                 return Ok(Some(Err(plan.state)));
+            }
+            // (until an execution is recorded its plan is a shadow plan: then a download of it
+            // that is over already counts too)
+            let executing = matches!(
+                plan.state,
+                PlanState::ShadowPlanned | PlanState::ShadowPartial
+            );
+            let queued = tx
+                .prepare("SELECT 1 FROM grabs WHERE plan_id = ?1 AND (active = 1 OR ?2)")?
+                .exists(params![id, executing])?;
+            if queued {
+                return Ok(Some(Err(PlanState::DownloadQueued)));
             }
             plan.state = PlanState::Cancelled;
             plan.updated_at = now;

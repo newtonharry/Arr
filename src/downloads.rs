@@ -1159,6 +1159,20 @@ pub async fn enqueue(st: &AppState, req: EnqueueRequest) -> Result<Grab, Enqueue
         .store
         .with(move |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A plan cancelled or replaced while the payload was fetched gets nothing. This
+            // transaction and the cancel are ordered: either the plan is cancelled first and
+            // nothing is recorded, or this grab is first and the cancel is refused.
+            if let Some(p) = &plan_id {
+                let state: Option<String> = tx
+                    .query_row("SELECT state FROM plans WHERE id = ?1", [p], |r| r.get(0))
+                    .optional()?;
+                if let Some(s) = state.filter(|s| s != "shadow_planned" && s != "shadow_partial") {
+                    return Ok(Err((
+                        "plan_not_active",
+                        format!("the plan became {s} while the release was being fetched"),
+                    )));
+                }
+            }
             // The adoption check above ran before the payload fetch. Repeat it on the stored
             // rows in this transaction, which a release cannot interleave with: either the
             // release committed first and nothing is recorded, or this grab is recorded first

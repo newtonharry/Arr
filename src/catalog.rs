@@ -145,11 +145,11 @@ impl Movie {
             self.in_cinemas
                 .as_deref()
                 .and_then(parse_date)
-                .map(|d| d + time::Duration::days(90))
+                .map(|d| d.saturating_add(time::Duration::days(90)))
         });
         match release {
             Some(d) => {
-                let at = d + time::Duration::days(delay_days.max(0));
+                let at = d.saturating_add(time::Duration::days(delay_days.max(0)));
                 if now >= at {
                     Availability::Available
                 } else {
@@ -352,7 +352,10 @@ impl CatalogIndex {
             }
         }
         for (i, s) in idx.catalog.series.iter().enumerate() {
-            idx.series_by_tvdb.entry(s.tvdb_id).or_default().push(i);
+            // (0: the show has no TVDB id)
+            if s.tvdb_id > 0 {
+                idx.series_by_tvdb.entry(s.tvdb_id).or_default().push(i);
+            }
             if let Some(tvmaze) = s.tvmaze_id {
                 idx.series_by_tvmaze.entry(tvmaze).or_default().push(i);
             }
@@ -377,6 +380,17 @@ impl CatalogIndex {
         };
         hits.and_then(|v| v.first())
             .map(|&i| &self.catalog.series[i])
+    }
+
+    /// `id` with the series key the catalog knows the show by: the one stored ids use.
+    pub fn canonical(&self, id: MediaId) -> MediaId {
+        let key = |k| self.series(k).and_then(|s| s.id.series_key()).unwrap_or(k);
+        match id {
+            MediaId::Series(k) => MediaId::Series(key(k)),
+            MediaId::Season(k, n) => MediaId::Season(key(k), n),
+            MediaId::Episode(k, n, e) => MediaId::Episode(key(k), n, e),
+            other @ (MediaId::Movie { .. } | MediaId::Event(_)) => other,
+        }
     }
 
     /// Other catalog movies sharing a title key, excluding `except`.

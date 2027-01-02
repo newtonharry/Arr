@@ -171,9 +171,15 @@ scans the item's folder, then searches (the default).
 
 - **Scoped add.** A new series added for one season or episode monitors only that scope.
   Seasons that appear later are not monitored (`media.monitor_new = 0`). An existing
-  series keeps its other choices.
+  series keeps its other choices. Adding the whole series later turns following new episodes on.
 - **Concurrency.** Library mutations (add, `PATCH`, `DELETE`) are serialised by one lock,
-  so a release cannot fall between another request's check and its change.
+  so a release cannot fall between another request's check and its change. The lock is let go
+  before the search. Searches (`AppState::acquire`) run one at a time per title, so a second
+  request for the same thing sees what the first one queued. What was read before a search is
+  checked again after it: adoption by every grab (below), and by the code that registers a retry
+  (`library::still_wanted`). An add, a Get, a follow, a stop, a remove, a plan, a delete, a restore
+  from the bin and emptying it run as their own task, so a caller that goes away does not stop them halfway;
+  a server that stops waits for them (at most 120 s, with the worker).
 - **Grabs and releases.** Every grab re-reads adoption from the stored
   rows (`library::not_adopted_now`) inside the SQLite transaction that records it. That
   covers manual, plan, request, RSS and worker grabs. The release and the grab transaction
@@ -241,6 +247,11 @@ before confirmation) and `imported`. A movie that is not available is blocked
   imported. A plan that queued nothing keeps its shadow state, so it can be executed again.
   After a partial or total refusal, the explicit request stays active for retry while a
   refused planned unit is covered by no active grab.
+- **Cancelling during an execution.** The grab transaction re-reads the plan's state, and the
+  cancel looks for an active grab of the plan in its own transaction, so one of them is first:
+  a cancelled (or superseded) plan queues nothing more, and a plan with a queued download is no
+  longer cancellable. What the execution did is recorded over the stored state, never undoing
+  a cancel (`Store::record_execution`).
 - Plan executions and worker searches are **automatic** grabs. `POST /grabs` with a
   `release_ref` the user chose is **interactive**. This matters for the
   `autoRedownloadFailed` and `autoRedownloadFailedFromInteractiveSearch` policies.
