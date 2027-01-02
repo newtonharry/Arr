@@ -123,7 +123,7 @@ fn scoreboard_requests(e: &Exec) -> Vec<String> {
 
 #[tokio::test]
 async fn the_league_list_covers_the_sports_and_says_what_is_followed() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let (s, v) = get(&e, "/api/v1/sport/leagues").await;
     assert_eq!(s, 200, "{v}");
     let leagues = v["leagues"].as_array().unwrap();
@@ -182,7 +182,7 @@ async fn the_league_list_covers_the_sports_and_says_what_is_followed() {
 
 #[tokio::test]
 async fn search_finds_a_league_by_alias_and_a_team_by_name() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let (s, v) = get(&e, "/api/v1/sport/search?q=EPL").await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["leagues"][0]["slug"], "premier-league");
@@ -222,7 +222,7 @@ async fn search_finds_a_league_by_alias_and_a_team_by_name() {
 
 #[tokio::test]
 async fn following_a_league_shows_its_upcoming_events_at_once() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let started = Instant::now();
     let (s, v) = follow(&e, json!({ "league": "premier-league" })).await;
     assert_eq!(s, 201, "{v}");
@@ -296,7 +296,7 @@ async fn following_a_league_shows_its_upcoming_events_at_once() {
 
 #[tokio::test]
 async fn follows_survive_a_restart_and_unfollowing_removes_them() {
-    let mut e = start_exec(ExecOptions::default()).await;
+    let mut e = start_exec(ExecOptions::no_library()).await;
     follow(&e, json!({ "league": "nba" })).await;
     follow(&e, json!({ "league": "nba", "team_id": "13" })).await;
     e.restart().await;
@@ -330,7 +330,7 @@ async fn follows_survive_a_restart_and_unfollowing_removes_them() {
 
 #[tokio::test]
 async fn follows_are_refused_cleanly() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     // Golf and fighting have no teams.
     for league in ["pga-tour", "ufc"] {
         let (s, v) = follow(&e, json!({ "league": league, "team_id": "1" })).await;
@@ -391,7 +391,7 @@ async fn follows_are_refused_cleanly() {
 
 #[tokio::test]
 async fn a_team_follow_only_brings_that_teams_events() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     // 13 is the Lakers: one fixture in the next three weeks.
     let (s, v) = follow(&e, json!({ "league": "nba", "team_id": "13" })).await;
     assert_eq!(s, 201, "{v}");
@@ -455,7 +455,7 @@ async fn a_team_follow_only_brings_that_teams_events() {
 
 #[tokio::test]
 async fn nothing_before_the_follow_time_is_wanted() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     // Six NBA games were played yesterday. The league page may show them as played ...
     follow(&e, json!({ "league": "nba" })).await;
     let (_, v) = get(&e, "/api/v1/sport/league/nba").await;
@@ -496,7 +496,7 @@ async fn nothing_before_the_follow_time_is_wanted() {
 
 #[tokio::test]
 async fn a_refresh_fills_events_and_reading_again_changes_nothing() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let now = OffsetDateTime::now_utc();
     follow_quietly(&e, "premier-league", now).await;
     let r = refresh_run(&e, now).await;
@@ -662,7 +662,7 @@ async fn a_postponed_event_says_so_and_comes_back_when_it_is_scheduled_again() {
 
 #[tokio::test]
 async fn a_played_game_is_marked_played_when_it_is_read_again() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let now = OffsetDateTime::now_utc();
     follow_quietly(&e, "premier-league", now).await;
     refresh_run(&e, now).await;
@@ -684,7 +684,7 @@ async fn a_played_game_is_marked_played_when_it_is_read_again() {
 
 #[tokio::test]
 async fn a_league_with_a_game_about_to_start_is_read_more_often() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let start = espn_start(&e.mock, EPL, FULHAM_AT_CITY);
     let first = start - time::Duration::minutes(210);
     follow_quietly(&e, "premier-league", first).await;
@@ -799,7 +799,7 @@ async fn stored_events_stay_when_the_source_goes_down_later() {
 
 #[tokio::test]
 async fn a_slow_source_is_waited_for_only_a_little() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     e.mock.lock().unwrap().espn_delay = Some(Duration::from_secs(4));
     let started = Instant::now();
     let (s, v) = follow(&e, json!({ "league": "nba" })).await;
@@ -817,7 +817,7 @@ async fn a_slow_source_is_waited_for_only_a_little() {
 
 #[tokio::test]
 async fn several_followed_leagues_cost_little_when_the_source_is_down() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let now = OffsetDateTime::now_utc();
     for league in ["premier-league", "nba", "ufc", "nrl", "mls"] {
         follow_quietly(&e, league, now).await;
@@ -834,7 +834,7 @@ async fn several_followed_leagues_cost_little_when_the_source_is_down() {
 async fn a_failure_pauses_all_requests_for_a_while() {
     let e = start_exec(ExecOptions {
         sports_backoff_secs: 60,
-        ..Default::default()
+        ..ExecOptions::no_library()
     })
     .await;
     e.mock.lock().unwrap().espn_fail = Some(500);
@@ -860,7 +860,7 @@ async fn a_failure_pauses_all_requests_for_a_while() {
 async fn answers_are_reused_and_simultaneous_requests_share_one() {
     let e = start_exec(ExecOptions {
         sports_cache_secs: 60,
-        ..Default::default()
+        ..ExecOptions::no_library()
     })
     .await;
     e.mock.lock().unwrap().espn_delay = Some(Duration::from_millis(300));
@@ -881,7 +881,7 @@ async fn answers_are_reused_and_simultaneous_requests_share_one() {
 
 #[tokio::test]
 async fn a_fight_card_a_tournament_and_a_rugby_match_have_their_own_shapes() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let (_, v) = follow(&e, json!({ "league": "ufc" })).await;
     assert_eq!(v["upcoming"], 2, "{v}");
     let (_, v) = follow(&e, json!({ "league": "dp-world-tour" })).await;
@@ -1310,7 +1310,7 @@ async fn an_event_that_moves_out_of_the_window_is_unlisted_then_comes_back_in_pl
 
 #[tokio::test]
 async fn a_stored_event_is_updated_after_the_clock_moves_on_but_no_backlog_is_added() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let now = time::macros::datetime!(2027-03-20 12:00 UTC);
     pin_events(&e, &[("9001", "2027-03-25T15:00Z", "Alpha at Beta")]);
     follow_quietly(&e, "premier-league", now).await;
@@ -1491,7 +1491,7 @@ async fn an_answer_that_is_not_a_schedule_counts_as_a_failure() {
     for body in ["this is not json", "{\"events\":5}", "{}"] {
         let e = start_exec(ExecOptions {
             sports_backoff_secs: 60,
-            ..Default::default()
+            ..ExecOptions::no_library()
         })
         .await;
         {
@@ -1518,7 +1518,7 @@ async fn an_answer_that_is_not_a_schedule_counts_as_a_failure() {
 
 #[tokio::test]
 async fn a_team_list_that_is_not_json_is_not_asked_for_on_every_page() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     e.mock.lock().unwrap().espn_garbage = vec!["teams".into()];
     let teams_asked = |e: &Exec| {
         e.mock
@@ -1616,7 +1616,7 @@ async fn the_events_window_survives_the_ends_of_time() {
 
 #[tokio::test]
 async fn titles_that_read_like_results_never_reach_an_answer() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     // A fight card whose title says how a fight went, and a game whose name, short name and
     // venue do.
     espn_set_field(&e.mock, UFC, "600061400", "name", json!("Gane def. Hokit"));
@@ -1731,7 +1731,7 @@ async fn a_shared_boundary_day_is_judged_only_when_both_months_answered_in_full(
 
 #[tokio::test]
 async fn a_team_that_cannot_be_checked_is_unavailable_not_missing() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     e.mock.lock().unwrap().espn_garbage = vec!["teams".into()];
     let teams_asked = |e: &Exec| {
         e.mock
@@ -1785,7 +1785,7 @@ async fn a_team_that_cannot_be_checked_is_unavailable_not_missing() {
 async fn a_well_formed_empty_team_list_does_not_pause_other_leagues() {
     let e = start_exec(ExecOptions {
         sports_backoff_secs: 60,
-        ..Default::default()
+        ..ExecOptions::no_library()
     })
     .await;
     e.mock.lock().unwrap().espn_garbage = vec!["teams".into()];
@@ -1996,7 +1996,7 @@ async fn every_text_field_that_carries_a_result_is_neutral_in_the_store_and_ever
 
 #[tokio::test]
 async fn a_team_is_missing_only_by_a_current_list_and_unavailable_by_a_stale_one() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     // A list read last season: it has no team 382 (newly promoted), and it is old.
     follow(&e, json!({ "league": "premier-league" })).await;
     e.state
@@ -2058,7 +2058,7 @@ async fn a_team_is_missing_only_by_a_current_list_and_unavailable_by_a_stale_one
 
 #[tokio::test]
 async fn a_cold_team_follow_shares_one_budget_between_the_team_list_and_the_schedule() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     // Each request takes 1.2 s; the request timeout is 2 s, so the budget is 1.6 s.
     e.mock.lock().unwrap().espn_delay = Some(Duration::from_millis(1200));
     let started = Instant::now();
@@ -2347,7 +2347,7 @@ fn prose_cannot_get_into_a_name_or_title_by_a_separator_or_a_prefix() {
 
 #[tokio::test]
 async fn a_follow_that_corrects_the_label_answers_with_the_corrected_label() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     follow(&e, json!({ "league": "premier-league" })).await;
     // The stored label is stale, the team list is old and the league is due: the follow
     // request itself does the refresh that corrects the name.
@@ -2464,7 +2464,7 @@ async fn the_worker_reads_team_lists_so_search_finds_teams_nobody_opened() {
 
 #[tokio::test]
 async fn a_failing_team_list_backs_off_and_blocks_neither_other_leagues_nor_followed_ones() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let now = OffsetDateTime::now_utc();
     follow_quietly(&e, "nba", now).await;
     e.mock.lock().unwrap().espn_fail = Some(500);
@@ -2538,7 +2538,7 @@ async fn with_sport_off_the_worker_reads_nothing() {
 
 #[tokio::test]
 async fn team_lists_wait_until_every_due_followed_league_has_been_read() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let now = OffsetDateTime::now_utc();
     // Seven due leagues, one more than a run takes: six are read, the seventh waits.
     for league in [
@@ -2714,7 +2714,7 @@ async fn a_schedule_read_records_the_stretches_it_judged_in_full() {
 
 #[tokio::test]
 async fn a_month_with_a_record_that_could_not_be_read_is_not_recorded_as_judged() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let now = time::macros::datetime!(2027-03-20 12:00 UTC);
     pin_events(&e, &MARCH);
     // One of March's records has an id that cannot be used (it is served in March, and cannot
@@ -2735,7 +2735,7 @@ async fn a_month_with_a_record_that_could_not_be_read_is_not_recorded_as_judged(
 
 #[tokio::test]
 async fn a_team_list_that_dropped_an_entry_is_recorded_as_not_whole() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let league = arr::sport::catalog::find("premier-league").unwrap();
     let list = |with_id: bool| {
         json!({ "sports": [{ "leagues": [{ "teams": [
@@ -2777,7 +2777,7 @@ async fn a_team_list_that_dropped_an_entry_is_recorded_as_not_whole() {
 
 #[tokio::test]
 async fn the_first_pass_over_the_team_lists_goes_a_league_a_minute_and_then_slows() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let wanted = arr::sport::catalog::LEAGUES
         .iter()
         .filter(|l| l.teams)

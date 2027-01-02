@@ -44,6 +44,11 @@ async fn insert_event(e: &Exec, id: &str, name: &str, start: OffsetDateTime) {
         .unwrap();
 }
 
+/// The same with movies and shows there, for a test that reads what covers them too.
+async fn setup_with_library() -> (Exec, OffsetDateTime) {
+    setup_with(ExecOptions::default()).await
+}
+
 async fn setup_with(o: ExecOptions) -> (Exec, OffsetDateTime) {
     let e = start_exec(o).await;
     let start = days_ago(2);
@@ -52,7 +57,7 @@ async fn setup_with(o: ExecOptions) -> (Exec, OffsetDateTime) {
 }
 
 async fn setup() -> (Exec, OffsetDateTime) {
-    setup_with(ExecOptions::default()).await
+    setup_with(ExecOptions::no_library()).await
 }
 
 fn sport_root(e: &Exec) -> PathBuf {
@@ -174,7 +179,7 @@ fn link(target: &str, media: &str, ref_: &str) -> arr::downloads::ReleaseLink {
 
 #[tokio::test]
 async fn an_event_link_never_answers_for_a_title_and_a_title_link_never_for_an_event() {
-    let (e, _start) = setup().await;
+    let (e, _start) = setup_with_library().await;
     let r = "rel_aaaaaaaaaaaaaaaaaaaaaaaa";
     let now = OffsetDateTime::now_utc();
     let ev = format!("{EVENT}:main");
@@ -377,7 +382,7 @@ async fn a_hostile_file_name_or_torrent_name_reaches_no_client_text() {
     let hostile_mkv = "Gane-wins-by-KO.mkv".to_string();
     // The happy path: a playable video called by the result.
     {
-        let (e, start) = setup().await;
+        let (e, start) = setup_with_library().await;
         let l = list(
             &e,
             start,
@@ -425,7 +430,7 @@ async fn a_hostile_file_name_or_torrent_name_reaches_no_client_text() {
         ),
     ];
     for (what, files) in cases {
-        let (e, start) = setup().await;
+        let (e, start) = setup_with_library().await;
         let l = list(&e, start, CLEAN, "Gane.wins.by.KO", files, true).await;
         let grab = run(&e, &l).await;
         let g = e.grab_row(&grab);
@@ -439,7 +444,7 @@ async fn a_hostile_file_name_or_torrent_name_reaches_no_client_text() {
     }
     // A file already at the destination, and a failure to probe a copy are blocked texts too.
     {
-        let (e, start) = setup().await;
+        let (e, start) = setup_with_library().await;
         let l = list(
             &e,
             start,
@@ -857,7 +862,7 @@ fn file_names_fit_keep_their_parts_apart_and_are_safe_everywhere() {
 async fn inferred() -> (Exec, OffsetDateTime) {
     let e = start_exec(ExecOptions {
         plex_extra: "movies_path = \"/media_library/movies\"\n".into(),
-        ..Default::default()
+        ..ExecOptions::no_library()
     })
     .await;
     let start = days_ago(2);
@@ -961,7 +966,7 @@ async fn a_docker_style_mapping_that_plex_cannot_see_creates_nothing() {
     // With the mapping stated, the same setup works.
     let e2 = start_exec(ExecOptions {
         plex_extra: "movies_path = \"/movies\"\nsport_path = \"/sports\"\n".into(),
-        ..Default::default()
+        ..ExecOptions::no_library()
     })
     .await;
     let start = days_ago(2);
