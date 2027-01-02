@@ -545,6 +545,38 @@ async fn unfollowing_deletes_nothing() {
     assert!(n >= 1);
 }
 
+#[cfg(unix)] // a shell-script ffprobe
+#[tokio::test]
+async fn an_ffprobe_that_does_not_work_blocks_the_import_instead_of_failing_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("ffprobe");
+    std::fs::write(&script, "#!/bin/sh\nkill -9 $$\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = start_exec(ExecOptions {
+        library_extra: format!("ffprobe = '{}'\n", script.display()),
+        ..Default::default()
+    })
+    .await;
+    let start = days_ago(2);
+    insert_event(&e, EVENT, "UFC 334: Gane vs. Hokit", start, "played").await;
+    let title = main_title("");
+    let (hash, r) = publish(&e, start, &title, vec![(format!("{title}.mkv"), mkv(3))]);
+    stock(&e, vec![r]);
+    let v = copies(&e).await;
+    let (s, v, body) = pick(&e, v["copies"][0]["id"].as_str().unwrap(), false).await;
+    assert_eq!(s, 201, "{body}");
+    let grab = v["grab"]["id"].as_str().unwrap().to_string();
+    e.tick().await;
+    e.complete(&hash);
+    e.tick().await;
+    e.tick().await;
+    let g = e.grab_row(&grab);
+    assert_eq!(g.state, "import_blocked", "{:?}", g.failure);
+    let (_, _, body) = e.json(e.get(&format!("/api/v1/queue/{grab}"))).await;
+    assert!(body.contains("ffprobe"), "{body}");
+}
+
 // -------------------------------------------------------------- the route table
 
 #[tokio::test]

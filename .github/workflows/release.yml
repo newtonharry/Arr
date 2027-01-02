@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request stops the run for the older one. Every other run (main, a tag) gets a
+# group of its own, so it always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: ${{ matrix.target }}
@@ -38,7 +44,8 @@ jobs:
             target
           key: release-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        # arr-background is only for Windows.
+        run: cargo build --release --locked --target ${{ matrix.target }} ${{ !matrix.exe && '--bin arr' || '' }}
       - name: Smoke test
         if: matrix.target != 'x86_64-apple-darwin'
         run: target/${{ matrix.target }}/release/arr${{ matrix.exe }} --version

@@ -18,7 +18,7 @@ use crate::prowlarr::ProwlarrRelease;
 use crate::search;
 use crate::settings::{MediaKind, Settings};
 use crate::title;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// The most search texts sent for one event.
@@ -242,6 +242,25 @@ pub fn not_gettable(
     });
     decision::seed_requirement(r, ratio, minutes)
         .map(|_| "whose tracker asks for more seeding than Arr is set to do")
+}
+
+/// One copy of each release: where only some copies pass `not_gettable`, one of those.
+pub(super) fn one_gettable_copy_each(
+    mut fetched: search::Fetched,
+    settings: &Settings,
+    native: bool,
+) -> Vec<ProwlarrRelease> {
+    let gets = |r: &ProwlarrRelease| not_gettable(r, settings, native).is_none();
+    let gettable: HashSet<String> = fetched
+        .found
+        .iter()
+        .filter(|(r, _)| gets(r))
+        .map(|(r, _)| r.dedupe_key())
+        .collect();
+    fetched
+        .found
+        .retain(|(r, _)| gets(r) || !gettable.contains(&r.dedupe_key()));
+    fetched.one_copy_each()
 }
 
 /// One release that is the event (or a part of it).
@@ -481,7 +500,8 @@ pub async fn search_event(
         .collect();
     indexers.sort_unstable();
     indexers.dedup();
-    let mut releases: Vec<ProwlarrRelease> = fetched.found.into_iter().map(|(r, _)| r).collect();
+    let native = backend.is_some_and(|b| b.native().is_some());
+    let mut releases = one_gettable_copy_each(fetched, settings, native);
     // Only what can be read is kept: the rest of a very long list is not an answer about one
     // event, and is not stored.
     let over = releases.len() > MAX_JUDGED;

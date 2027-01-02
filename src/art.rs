@@ -11,7 +11,7 @@ use reqwest::Url;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Semaphore;
 
@@ -35,10 +35,63 @@ const MAX_IN_FLIGHT: usize = 4;
 pub type Poster = (Vec<u8>, &'static str);
 
 pub struct Art {
-    dir: PathBuf,
+    cache: Arc<Cache>,
     http: upstream::Http,
     permits: Semaphore,
     shrink_tried: Mutex<HashSet<String>>,
+}
+
+/// The folder of kept posters. Its calls read and write files: run them on a blocking thread.
+struct Cache {
+    dir: PathBuf,
+    /// How many more files can be kept before the folder has to be counted again.
+    room: Mutex<usize>,
+}
+
+impl Cache {
+    /// `Some(None)` when a recent answer says there is no poster.
+    fn get(&self, key: &str) -> Option<Option<Poster>> {
+        let file = self.dir.join(key);
+        if fresh(&file, POSTER_TTL)
+            && let Ok(bytes) = fsutil::read_bounded(&file, MAX_POSTER_BYTES as u64)
+            && let Some(kind) = sniff(&bytes)
+        {
+            return Some(Some((bytes, kind)));
+        }
+        fresh(&self.dir.join(format!("{key}.none")), NONE_TTL).then_some(None)
+    }
+
+    /// Keeps a poster, or a marker that there is none; trims the folder when it grows.
+    fn put(&self, key: &str, poster: Option<&[u8]>) {
+        let marker = self.dir.join(format!("{key}.none"));
+        let _ = match poster {
+            Some(bytes) => {
+                let _ = fs::remove_file(&marker);
+                fsutil::atomic_replace_private(&self.dir.join(key), bytes)
+            }
+            None => fsutil::atomic_replace_private(&marker, b""),
+        };
+        let mut room = self.room.lock().unwrap_or_else(PoisonError::into_inner);
+        if *room > 0 {
+            *room -= 1;
+            return;
+        }
+        let mut files: Vec<_> = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        let mut kept = files.len();
+        if kept > MAX_FILES {
+            files.sort();
+            for (_, path) in files.into_iter().take(TRIM_FILES) {
+                let _ = fs::remove_file(path);
+            }
+            kept -= TRIM_FILES;
+        }
+        *room = MAX_FILES.saturating_sub(kept);
+    }
 }
 
 /// Where a poster comes from.
@@ -111,7 +164,10 @@ impl Art {
         let dir = state_dir.join("art");
         fsutil::ensure_private_dir(&dir)?;
         Ok(Art {
-            dir,
+            cache: Arc::new(Cache {
+                dir,
+                room: Mutex::new(0),
+            }),
             http: upstream::http_client(Duration::from_secs(15)),
             permits: Semaphore::new(MAX_IN_FLIGHT),
             shrink_tried: Mutex::new(HashSet::new()),
@@ -150,7 +206,7 @@ impl Art {
             }
         };
         let key = source.key();
-        if let Some(hit) = self.cached(&key) {
+        if let Some(hit) = self.cached(&key).await {
             // If an older cache entry holds a full-resolution movie poster, try once to replace it
             // with a compact resized version so existing installs benefit without waiting 30 days.
             if let Some((bytes, kind)) = hit {
@@ -168,7 +224,7 @@ impl Art {
                             .await
                         && smaller.len() < bytes.len()
                     {
-                        self.remember(&key, Some(&smaller));
+                        self.remember(&key, Some(smaller.clone())).await;
                         return Some((smaller, skind));
                     }
                 }
@@ -181,7 +237,7 @@ impl Art {
         }
         let _permit = permit;
         // Another request may have fetched it while this one waited.
-        if let Some(hit) = self.cached(&key) {
+        if let Some(hit) = self.cached(&key).await {
             return hit;
         }
         let poster = match self.candidates(st, &source).await {
@@ -190,7 +246,7 @@ impl Art {
                 tmdb: None,
             })
             | Ok(Candidates::Show(None)) => {
-                self.remember(&key, None);
+                self.remember(&key, None).await;
                 return None;
             }
             Ok(Candidates::Movie { plex, tmdb }) => {
@@ -208,7 +264,7 @@ impl Art {
             Ok(Candidates::Show(Some(u))) => self.fetch_url(u).await,
             Err(()) => return None,
         }?;
-        self.remember(&key, Some(&poster.0));
+        self.remember(&key, Some(poster.0.clone())).await;
         Some(poster)
     }
 
@@ -266,40 +322,19 @@ impl Art {
         Some((bytes, kind))
     }
 
-    /// `Some(None)` when a recent answer says there is no poster.
-    fn cached(&self, key: &str) -> Option<Option<Poster>> {
-        let file = self.dir.join(key);
-        if fresh(&file, POSTER_TTL)
-            && let Ok(bytes) = fsutil::read_bounded(&file, MAX_POSTER_BYTES as u64)
-            && let Some(kind) = sniff(&bytes)
-        {
-            return Some(Some((bytes, kind)));
-        }
-        fresh(&self.dir.join(format!("{key}.none")), NONE_TTL).then_some(None)
+    /// `Cache::get` on a blocking thread.
+    async fn cached(&self, key: &str) -> Option<Option<Poster>> {
+        let (cache, key) = (self.cache.clone(), key.to_string());
+        tokio::task::spawn_blocking(move || cache.get(&key))
+            .await
+            .ok()
+            .flatten()
     }
 
-    /// Keeps a poster, or a marker that there is none; trims the folder when it grows.
-    fn remember(&self, key: &str, poster: Option<&[u8]>) {
-        let marker = self.dir.join(format!("{key}.none"));
-        let _ = match poster {
-            Some(bytes) => {
-                let _ = fs::remove_file(&marker);
-                fsutil::atomic_replace_private(&self.dir.join(key), bytes)
-            }
-            None => fsutil::atomic_replace_private(&marker, b""),
-        };
-        let mut files: Vec<_> = fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .collect();
-        if files.len() > MAX_FILES {
-            files.sort();
-            for (_, path) in files.into_iter().take(TRIM_FILES) {
-                let _ = fs::remove_file(path);
-            }
-        }
+    /// `Cache::put` on a blocking thread.
+    async fn remember(&self, key: &str, poster: Option<Vec<u8>>) {
+        let (cache, key) = (self.cache.clone(), key.to_string());
+        let _ = tokio::task::spawn_blocking(move || cache.put(&key, poster.as_deref())).await;
     }
 
     /// The poster addresses, on the configured image hosts only. `Err` when the provider could
@@ -354,4 +389,67 @@ impl Art {
 fn on_base(base: &Url, rel: &str) -> Option<Url> {
     let u = base.join(rel).ok()?;
     (u.origin() == base.origin()).then_some(u)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JPEG: &[u8] = &[0xff, 0xd8, 0xff, 0xe0];
+
+    fn cache() -> (tempfile::TempDir, Cache) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache {
+            dir: dir.path().to_path_buf(),
+            room: Mutex::new(0),
+        };
+        (dir, cache)
+    }
+
+    /// Puts `n` other files in the folder, as if kept earlier.
+    fn fill(cache: &Cache, name: &str, n: usize) {
+        for i in 0..n {
+            fs::write(cache.dir.join(format!("{name}-{i}")), JPEG).unwrap();
+        }
+    }
+
+    fn count(cache: &Cache) -> usize {
+        fs::read_dir(&cache.dir).unwrap().count()
+    }
+
+    #[test]
+    fn a_full_cache_is_trimmed_and_the_new_poster_stays() {
+        let (_dir, cache) = cache();
+        fill(&cache, "old", MAX_FILES - 2);
+        for n in 0..2 {
+            cache.put(&format!("movie-{n}"), Some(JPEG));
+        }
+        assert_eq!(count(&cache), MAX_FILES, "room for these two");
+        // Older than the rest, so that the trim's choice does not depend on the clock.
+        for i in 0..MAX_FILES - 2 {
+            let f = fs::File::options()
+                .write(true)
+                .open(cache.dir.join(format!("old-{i}")))
+                .unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        }
+        cache.put("movie-2", Some(JPEG));
+        assert_eq!(count(&cache), MAX_FILES + 1 - TRIM_FILES);
+        for n in 0..3 {
+            assert!(matches!(cache.get(&format!("movie-{n}")), Some(Some(_))));
+        }
+    }
+
+    #[test]
+    fn keeping_a_poster_does_not_count_the_folder_every_time() {
+        let (_dir, cache) = cache();
+        cache.put("movie-1", Some(JPEG));
+        // Too many files that Arr did not put there: a count would notice and trim them.
+        fill(&cache, "other", MAX_FILES + 1);
+        cache.put("movie-2", Some(JPEG));
+        cache.put("movie-3", None);
+        assert_eq!(count(&cache), MAX_FILES + 4);
+        assert!(matches!(cache.get("movie-2"), Some(Some(_))));
+        assert!(matches!(cache.get("movie-3"), Some(None)));
+    }
 }

@@ -51,6 +51,23 @@ pub fn describes_missing_metadata(last_error: &str) -> bool {
     last_error.contains(NO_METADATA)
 }
 
+/// The one phrase that says files the engine did not make are where a download would go, as
+/// `NO_METADATA` does for a magnet's metadata.
+const FILES_IN_THE_WAY: &str = "existing files are never overwritten";
+
+/// The error for an add that `what` (which file, or what the engine said) stands in the way of.
+pub fn files_in_the_way(what: impl std::fmt::Display) -> UpstreamError {
+    UpstreamError::Unavailable {
+        reason: format!("embedded engine: {what}; {FILES_IN_THE_WAY}"),
+    }
+}
+
+/// Whether a stored add error says so: neither the client nor the release is at fault, and
+/// another search would find the same release again.
+pub fn describes_files_in_the_way(last_error: &str) -> bool {
+    last_error.contains(FILES_IN_THE_WAY)
+}
+
 impl UpstreamError {
     pub fn describe(&self) -> String {
         match self {

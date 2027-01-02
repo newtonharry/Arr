@@ -233,7 +233,8 @@ runtime: ≤3 min → 15 s, ≤10 min → 90 s, ≤30 min → 300 s, otherwise 6
 fixture is a sample for a 45-minute episode**. For short authored fixtures, either give the
 mock metadata a runtime of at most 3 minutes, or set `[library] sample_detection = false`.
 Failed media (corrupt, truncated, audio-only, samples) fails the download with
-`invalid_media`, blocklists the release, and leaves the item not owned.
+`invalid_media`, blocklists the release, and leaves the item not owned. When ffprobe itself
+cannot do its work, the import is blocked instead.
 
 `import_blocked` (retried with backoff, or by `retry`) covers:
 
@@ -241,6 +242,7 @@ Failed media (corrupt, truncated, audio-only, samples) fails the download with
 - missing free space (`minimumFreeSpaceWhenImporting`);
 - symlinks in the download path;
 - several video files for one movie;
+- ffprobe missing, stopped, out of time, or unable to read the drive;
 - an unmapped root;
 - import-blocking imported settings.
 
@@ -278,7 +280,9 @@ is tracked as `seeding`. It is removed with its data only when **all** of these 
 - the applicable share limit is met: the per-torrent `ratio_limit`/`seeding_time_limit`,
   or the global `max_ratio`/`max_seeding_time` when the torrent uses `-2`. With no limit,
   it is never removed automatically;
-- the indexer seed goal recorded at grab time (`seedCriteria.seedRatio`/seed time) is met.
+- the indexer seed goal recorded at grab time (`seedCriteria.seedRatio`/seed time) is met;
+- no other download uses the same torrent: one that is going, or a finished one that is
+  kept or whose own goal is not met yet.
 
 The removal is journaled before the client is asked (`cleanup: removing` with the file list,
 sizes and inodes). qBittorrent removes the torrent with `deleteFiles=true`. A restart at any

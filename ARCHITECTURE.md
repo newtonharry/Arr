@@ -171,9 +171,15 @@ scans the item's folder, then searches (the default).
 
 - **Scoped add.** A new series added for one season or episode monitors only that scope.
   Seasons that appear later are not monitored (`media.monitor_new = 0`). An existing
-  series keeps its other choices.
+  series keeps its other choices. Adding the whole series later turns following new episodes on.
 - **Concurrency.** Library mutations (add, `PATCH`, `DELETE`) are serialised by one lock,
-  so a release cannot fall between another request's check and its change.
+  so a release cannot fall between another request's check and its change. The lock is let go
+  before the search. Searches (`AppState::acquire`) run one at a time per title, so a second
+  request for the same thing sees what the first one queued. What was read before a search is
+  checked again after it: adoption by every grab (below), and by the code that registers a retry
+  (`library::still_wanted`). An add, a Get, a follow, a stop, a remove, a plan, a delete, a restore
+  from the bin and emptying it run as their own task, so a caller that goes away does not stop them halfway;
+  a server that stops waits for them (at most 120 s, with the worker).
 - **Grabs and releases.** Every grab re-reads adoption from the stored
   rows (`library::not_adopted_now`) inside the SQLite transaction that records it. That
   covers manual, plan, request, RSS and worker grabs. The release and the grab transaction
@@ -241,12 +247,19 @@ before confirmation) and `imported`. A movie that is not available is blocked
   imported. A plan that queued nothing keeps its shadow state, so it can be executed again.
   After a partial or total refusal, the explicit request stays active for retry while a
   refused planned unit is covered by no active grab.
+- **Cancelling during an execution.** The grab transaction re-reads the plan's state, and the
+  cancel looks for an active grab of the plan in its own transaction, so one of them is first:
+  a cancelled (or superseded) plan queues nothing more, and a plan with a queued download is no
+  longer cancellable. What the execution did is recorded over the stored state, never undoing
+  a cancel (`Store::record_execution`).
 - Plan executions and worker searches are **automatic** grabs. `POST /grabs` with a
   `release_ref` the user chose is **interactive**. This matters for the
   `autoRedownloadFailed` and `autoRedownloadFailedFromInteractiveSearch` policies.
 - Explicit requests whose plan left wanted units unplanned are remembered and retried with
   doubling backoff (default first retry 60 min, at most daily, expiring after 14 days) until
-  satisfied. Searches the worker runs always bypass the search cache.
+  satisfied. A retry that ends in an error counts like one that found nothing; an outage counts
+  no attempt and waits as long again as the retry has been due (at least the first delay, but
+  never more than 6 h). Searches the worker runs always bypass the search cache.
 
 ## Downloads
 
@@ -260,7 +273,8 @@ targets) until it is imported, failed, cancelled or released.
   origins, never its key elsewhere), or from the configured Prowlarr's download proxy. With the
   embedded engine, a payload that could find no peer (no usable tracker, DHT off or a private
   torrent, no initial peers) is refused (`no_peer_discovery`), never queued. A native
-  indexer's grab limit is checked before the payload is fetched. Link fields are classified by content, not by
+  indexer's grab limit is checked before the payload is fetched, and again in the transaction
+  that records the grab. Link fields are classified by content, not by
   name: Prowlarr's search API can put the HTTP proxy in `magnetUrl` with no `downloadUrl`.
   A valid magnet (from `magnetUrl`, else `downloadUrl`) is used without a fetch. Otherwise
   each HTTP link is fetched, `downloadUrl` first, through the proxy rules: same origin,
@@ -304,7 +318,8 @@ targets) until it is imported, failed, cancelled or released.
   queued. An incomplete torrent is stopped.
 - **User actions:** pause/resume (our torrent only); cancel (keep by default; remove the
   torrent; or remove torrent and data); retry (re-import, resubmit, re-evaluate cleanup, or
-  search for an alternative). After a cancel, automatic searches of its targets wait 24 h.
+  search for an alternative). After a cancel, automatic searches of its targets wait 24 h,
+  also those already waiting for a retry, unless a person asks for them again.
 
 ## Completed-download import
 
@@ -316,14 +331,16 @@ For each completed grab, and only from its own torrent:
    `import_blocked`.
 1. Map the reported save path into `local_path`.
 2. Select video files with plain relative names. Skip extras and sample folders, sample
-   names, unwanted and incomplete files, and containers ffprobe cannot read. For a movie, also
+   names (the word does not count in the episode's own title), unwanted and incomplete
+   files, and containers ffprobe cannot read. For a movie, also
    skip a video under 1% of the largest one's size (a release group's intro clip).
 3. Map each file to the grab's exact targets. Multi-episode files own all of their
    episodes; two files claiming one episode block the import. The torrent, folder and file
    names must not contradict the item. A contradiction fails the grab (`wrong_payload`):
    it is blocklisted and replaced automatically, never imported. Explicit language markers
    in those names (file first, then download name) must satisfy the profile's language
-   rule, or the grab fails (`wrong_language`, replaced). Unmarked names rely on the
+   rule, or the grab fails (`wrong_language`, replaced); words of the titles of the
+   episodes a name holds are not markers. Unmarked names rely on the
    approved release; stream languages are not guessed.
 4. Probe with ffprobe and check the native sample durations. The **effective quality** is
    the source the payload names (file, then download name; else the advertised one) at the
@@ -333,7 +350,9 @@ For each completed grab, and only from its own torrent:
 5. Hardlink (same filesystem and `copyUsingHardlinks`) or copy into staging; a copy is
    probed again.
 6. Check free space against `minimumFreeSpaceWhenImporting`.
-7. Publish without clobbering, then commit to the database.
+7. Publish without clobbering, then commit to the database. The staged file is hardlinked to
+   its name; on a drive without hard links (exFAT, some network drives) the name is claimed
+   with a new empty file and the staged file renamed onto that.
 
 Destinations are `Root/Folder/` or `Root/Series/Season N/`. With rename off, file names follow
 native rules: the download title plus the file's extension for single-file and
@@ -341,8 +360,9 @@ single-episode downloads, and the original file names for season packs.
 
 Each file has an `import_journal` row:
 `planned → staged → [backed_up →] published → committed [→ backup_removed]`. At startup,
-uncommitted rows are rolled back: the staged or published inode is removed only if it is
-still ours, and a moved-aside original is restored. A revision upgrade moves only the old
+uncommitted rows are rolled back: the staged or published file is removed only if it is
+still ours, and a moved-aside original is restored. While the library folder is missing or
+empty (its drive not mounted), the row waits. A revision upgrade moves only the old
 managed file aside, and deletes it after the commit. Unplayable media fails the grab
 (`invalid_media`, blocklisted) and is never owned.
 
@@ -356,6 +376,8 @@ This follows native `removeCompletedDownloads`/`removeFailedDownloads`, captured
   recorded save path, has no symlinked component, its library files are committed and
   present, qBittorrent has stopped it, the applicable share limit is met (evaluated
   explicitly) and the indexer seed goal is met.
+- One torrent can serve several downloads (a pack grabbed again for other episodes). It stays,
+  also when one of them is cancelled, until the last one is done with it (`other_use`).
 - The applicable limit is the per-torrent one, or the global one when the torrent uses `-2`.
   With no limit, or unknown fields, the source is kept.
 - The removal is journaled (`removing`, with the file list, sizes and inodes) before
@@ -419,10 +441,12 @@ The worker is one loop per process. It wakes on a notification or every `poll_se
 pass:
 
 1. runs up to 4 queued commands. Commands are leased, and a batched command continues in
-   later passes, so user requests never starve;
+   later passes, so user requests never starve. A search command that meets an outage waits
+   (1 minute, doubling to an hour) and goes on with the units it had not searched;
 2. runs the downloads pass: submit, poll, import, cleanup, plan states;
 3. runs due tasks: `rss_sync`, `requests`, `refresh_metadata` (fresh TVmaze episode
-   lists and TMDB movie release evidence, 25 items per run each), `rescan`, `prune`, `bin`,
+   lists and TMDB movie release evidence, 25 items per run each, those asked about longest ago
+   first, whether or not that succeeded), `rescan`, `prune`, `bin`,
    and last `sports` (every 15 minutes it looks at which followed sport leagues are due; it
    never fails the pass and stops early when the schedule source is failing).
 

@@ -4,7 +4,7 @@ FROM rust:1.94.1-slim-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --locked
+RUN cargo build --release --locked --bin arr
 
 FROM debian:bookworm-slim
 # ffmpeg provides /usr/bin/ffprobe for the media probe used by completed-download import.
