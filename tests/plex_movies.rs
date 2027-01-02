@@ -157,7 +157,8 @@ async fn released_plex_movies_are_looked_for_and_unreleased_ones_wait() {
 
 #[tokio::test]
 async fn an_unreleased_movie_is_rechecked_by_the_metadata_refresh() {
-    let e = start_exec(ExecOptions::no_library()).await;
+    // (with the library: of several movies, only the one asked for is refreshed)
+    let e = start_exec(ExecOptions::default()).await;
     add(&e, PLEX_UNRELEASED).await;
     let now = time::OffsetDateTime::now_utc();
     let delay = e.state.availability_delay_days();

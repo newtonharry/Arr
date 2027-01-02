@@ -2555,6 +2555,12 @@ mod tests {
         let key = |hits: Option<Vec<Hit>>| -> Option<Vec<(usize, usize, &str)>> {
             hits.map(|v| v.iter().map(|h| (h.start, h.end, h.league.slug)).collect())
         };
+        // (both ways join the words with the same code, so what that finds is written out)
+        assert_eq!(
+            glued_shoulders(&["ufc", "high", "li", "ghts"]),
+            ["highlight"]
+        );
+        assert!(glued_shoulders(&["hi", "gh", "li", "ght"]).is_empty());
         let (mut found, mut several, mut too_many, mut glued) = (0, 0, 0, 0);
         for name in &names {
             // The short cuts for plain text, and for a title with no groups.

@@ -511,8 +511,10 @@ pub(super) fn sure_table() -> Vec<(String, Option<&'static str>, &'static str)> 
 
 /// `title` with each run of spaces as one space and none at its ends. The parser reads both the
 /// same (`extra_spaces_change_nothing_a_title_says`), so a test that makes titles by putting
-/// words into one judges only the first of those that differ in nothing else.
+/// words into one judges only the first of those that differ in nothing else. (Too long a title
+/// is not read at all, so there its spaces would count.)
 pub(super) fn one_spaced(title: &str) -> String {
+    assert!(title.len() <= super::release::MAX_TITLE_BYTES, "{title}");
     let words: Vec<&str> = title.split(' ').filter(|w| !w.is_empty()).collect();
     words.join(" ")
 }
