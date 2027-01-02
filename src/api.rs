@@ -19,7 +19,7 @@ use crate::prowlarr::ProwlarrClient;
 use crate::qbit::Qbit;
 use crate::search::{self, SearchInputs};
 use crate::settings::{MediaKind, Settings};
-use crate::store::{CreateOutcome, Store};
+use crate::store::{self, CreateOutcome, Store};
 use crate::target::{Resolver, Target};
 use crate::worker::{self, Worker};
 use crate::{fsutil, openapi};
@@ -37,7 +37,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
@@ -192,12 +192,19 @@ pub struct AppState {
     /// Serialises index reloads, so an older snapshot never replaces a newer one. Holds what
     /// the current index was built from.
     index_lock: tokio::sync::Mutex<library::IndexSource>,
+    /// One plan is executed at a time.
     plans_lock: tokio::sync::Mutex<()>,
     /// Serialises library mutations (add, PATCH, DELETE): each one checks and changes
-    /// monitoring against the state the previous one left.
+    /// monitoring against the state the previous one left. Never held during an indexer
+    /// search.
     library_lock: tokio::sync::Mutex<()>,
+    /// The titles being searched for now (see `acquire`).
+    searching: Mutex<HashMap<MediaId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serialises managed setup (validation against the active settings and activation).
     pub(crate) setup_lock: tokio::sync::Mutex<()>,
+    /// Followed by every task that outlives its request (`to_the_end`): stopping waits until
+    /// nobody does.
+    pub running: tokio::sync::watch::Sender<()>,
     slots: Arc<Semaphore>,
     started_at: OffsetDateTime,
     /// Release check and "Update now" (see `selfupdate.rs`).
@@ -328,7 +335,9 @@ impl AppState {
             index_lock: tokio::sync::Mutex::new(source),
             plans_lock: tokio::sync::Mutex::new(()),
             library_lock: tokio::sync::Mutex::new(()),
+            searching: Mutex::new(HashMap::new()),
             setup_lock: tokio::sync::Mutex::new(()),
+            running: tokio::sync::watch::Sender::new(()),
             slots: Arc::new(Semaphore::new(cfg.max_concurrent_requests)),
             started_at: now,
             updates: crate::selfupdate::Updates::new(&cfg.state_dir),
@@ -358,7 +367,7 @@ impl AppState {
     }
 
     /// The lock serialising library mutations.
-    pub(crate) fn library_lock(&self) -> &tokio::sync::Mutex<()> {
+    pub fn library_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.library_lock
     }
 
@@ -479,9 +488,18 @@ impl AppState {
             .is_some_and(|c| c.embedded_semantics())
     }
 
+    /// The lock for searches of one title (a movie, or a whole series).
+    fn title_lock(&self, id: MediaId) -> Arc<tokio::sync::Mutex<()>> {
+        let title = plan_media(self.index().canonical(id));
+        let mut all = self.searching.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|_, l| Arc::strong_count(l) > 1);
+        all.entry(title).or_default().clone()
+    }
+
     /// Search-and-grab for one target: a fresh plan (superseding an active one), executed
     /// when `execute` and execution is enabled. Explicit requests that find nothing are
-    /// remembered and retried with backoff.
+    /// remembered and retried with backoff. One runs at a time per title, so the second of two
+    /// requests for the same thing finds what the first one queued.
     pub async fn acquire(
         &self,
         requested: MediaId,
@@ -490,24 +508,71 @@ impl AppState {
         origin: &'static str,
         now: OffsetDateTime,
     ) -> Result<Acquired, ApiError> {
-        let mut last = self
-            .acquire_once(requested, revisions, execute, origin, now)
-            .await?;
+        self.acquire_instead_of(None, requested, revisions, execute, origin, now)
+            .await
+    }
+
+    /// `acquire`, to replace the plan `failed`. If that one is cancelled or superseded before
+    /// the new plan is stored, it is returned as it stands and nothing is executed.
+    async fn acquire_instead_of(
+        &self,
+        failed: Option<String>,
+        requested: MediaId,
+        revisions: bool,
+        execute: bool,
+        origin: &'static str,
+        now: OffsetDateTime,
+    ) -> Result<Acquired, ApiError> {
+        let lock = self.title_lock(requested);
+        let _one = lock.lock().await;
+        let executed = execute && self.cfg.execution_enabled;
+        let first = self
+            .acquire_once(failed.clone(), requested, revisions, execute, origin, now)
+            .await;
+        let mut last = match (first, failed) {
+            (Ok(a), _) => a,
+            // Nothing took the place of `failed`: what it did not get is still to be retried.
+            (Err(e), Some(failed)) if executed => {
+                if let Some(plan) = self.store.get(failed).await.map_err(internal("plan get"))? {
+                    self.track_request(&plan, now)
+                        .await
+                        .map_err(internal("request"))?;
+                }
+                return Err(e);
+            }
+            (Err(e), _) => return Err(e),
+        };
         // A candidate whose payload contradicted the item was blocklisted at submission:
-        // search again for a valid alternative (bounded).
+        // search again for a valid alternative (bounded). A retry is registered only when that
+        // is over: the plan may be cancelled, or another one made, during the search.
+        let mut failure = None;
         for _ in 0..3 {
-            if !(execute && self.cfg.execution_enabled && refused_wrong_payload(&last.plan)) {
+            if !(executed && wants_replacement(&last.plan)) {
                 break;
             }
-            last = self
-                .acquire_once(requested, revisions, execute, origin, now)
-                .await?;
+            let failed = Some(last.plan.id.clone());
+            match self
+                .acquire_once(failed, requested, revisions, execute, origin, now)
+                .await
+            {
+                Ok(a) => last = a,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
         }
-        Ok(last)
+        if executed {
+            self.track_request(&last.plan, now)
+                .await
+                .map_err(internal("request"))?;
+        }
+        failure.map_or(Ok(last), Err)
     }
 
     async fn acquire_once(
         &self,
+        failed: Option<String>,
         requested: MediaId,
         revisions: bool,
         execute: bool,
@@ -544,13 +609,14 @@ impl AppState {
             .with(move |c| downloads::save_links(c, &links, now))
             .await
             .map_err(internal("links"))?;
-        let plan = match self
+        let (created, plan) = match self
             .store
-            .create(built.plan, None, true)
+            .create_replacement(built.plan, failed)
             .await
             .map_err(internal("plan insert"))?
         {
-            CreateOutcome::Created(p) | CreateOutcome::Existing(p) => p,
+            CreateOutcome::Created(p) => (true, p),
+            CreateOutcome::Existing(p) => (false, p),
             CreateOutcome::IdempotencyConflict => return Err(key_reused()),
         };
         let plan = if execute
@@ -563,18 +629,41 @@ impl AppState {
         } else {
             plan
         };
-        if execute && self.cfg.execution_enabled {
-            self.track_request(&plan, now)
-                .await
-                .map_err(internal("request"))?;
+        Ok(Acquired { plan, created })
+    }
+
+    /// What an explicit execution leaves to do: a payload that contradicted the item (now
+    /// blocklisted) is replaced by a fresh plan right away, and anything else still missing is
+    /// registered to be retried. Returns the plan that stands and whether it is a new one.
+    async fn settle_execution(
+        &self,
+        plan: Plan,
+        revisions: bool,
+        now: OffsetDateTime,
+    ) -> Result<(Plan, bool), ApiError> {
+        if wants_replacement(&plan) {
+            let a = self
+                .acquire_instead_of(
+                    Some(plan.id),
+                    plan.requested_target,
+                    revisions,
+                    true,
+                    "automatic",
+                    OffsetDateTime::now_utc(),
+                )
+                .await?;
+            return Ok((a.plan, a.created));
         }
-        Ok(Acquired {
-            plan,
-            created: true,
-        })
+        self.track_request(&plan, now)
+            .await
+            .map_err(internal("request"))?;
+        Ok((plan, false))
     }
 
     async fn track_request(&self, plan: &Plan, now: OffsetDateTime) -> anyhow::Result<()> {
+        if plan.state == PlanState::Cancelled {
+            return Ok(());
+        }
         // A movie that is not available yet stays requested (retried with backoff), and so
         // does a request whose execution refused a candidate for a planned unit that no
         // active download covers (whether some or none of its candidates were queued).
@@ -603,7 +692,7 @@ impl AppState {
                         | UnitStatus::NotSearched
                 )
             });
-        let (target, media) = (plan.target, plan_media(plan.target));
+        let (id, target, media) = (plan.id.clone(), plan.target, plan_media(plan.target));
         let summary = if refused_uncovered {
             format!(
                 "{}: {} ({})",
@@ -637,7 +726,13 @@ impl AppState {
         );
         self.store
             .with(move |c| {
-                if open {
+                if open && store::overtaken(c, &id)?.is_some() {
+                    // Cancelled, or another plan is in charge now: a retry would replace that.
+                    Ok(())
+                } else if open && !library::still_wanted(c, target)? {
+                    // Stopped or removed during the search: that ended the request.
+                    worker::settle_request(c, target, "cancelled", "no longer wanted", now)
+                } else if open {
                     worker::remember_request(c, target, media, &summary, now, retry, expiry)
                 } else {
                     worker::settle_request(c, target, "satisfied", &summary, now)
@@ -715,10 +810,15 @@ impl AppState {
                     replaced.extend(g.replaced.iter().cloned());
                     grabs.push(g.id);
                 }
-                Err(EnqueueError::Refused(code, msg)) => refused.push(Rejection {
-                    code: code.into(),
-                    message: format!("{}: {msg}", c.title),
-                }),
+                Err(EnqueueError::Refused(code, msg)) => {
+                    refused.push(Rejection {
+                        code: code.into(),
+                        message: format!("{}: {msg}", c.title),
+                    });
+                    if code == "plan_not_active" {
+                        break;
+                    }
+                }
                 Err(EnqueueError::Upstream(e)) => refused.push(Rejection {
                     code: "payload_fetch_failed".into(),
                     message: format!("{}: {provider} {}", c.title, e.describe()),
@@ -769,18 +869,39 @@ impl AppState {
         }
         plan.updated_at = rfc3339(now);
         self.store
-            .update_plan(plan.clone())
+            .record_execution(plan)
             .await
-            .map_err(internal("plan update"))?;
-        Ok(plan)
+            .map_err(internal("plan update"))
     }
 }
 
-fn refused_wrong_payload(plan: &Plan) -> bool {
-    plan.execution
-        .refused
-        .iter()
-        .any(|r| r.code == "wrong_payload")
+/// Runs work that must not stop halfway as its own task, and waits for it. A request that is
+/// dropped (the server deadline, a client that gives up) then only loses the answer. A server
+/// that stops waits for it (see `serve`).
+async fn to_the_end(
+    st: &AppState,
+    what: &'static str,
+    work: impl Future<Output = ApiResult> + Send + 'static,
+) -> ApiResult {
+    let running = st.running.subscribe();
+    tokio::spawn(async move {
+        let _running = running;
+        work.await
+    })
+    .await
+    .map_err(|e| ApiError::internal(what, e))?
+}
+
+/// Whether an executed plan is replaced by a fresh one: a payload was not what it claimed (and
+/// nobody cancelled the plan or made another one meanwhile).
+fn wants_replacement(plan: &Plan) -> bool {
+    plan.state != PlanState::Cancelled
+        && plan.superseded_by.is_none()
+        && plan
+            .execution
+            .refused
+            .iter()
+            .any(|r| r.code == "wrong_payload")
 }
 
 fn target_media(t: &Target) -> MediaId {
@@ -830,6 +951,7 @@ fn refusal_code(code: &str) -> ErrorCode {
         "quality_changed" => ErrorCode::QualityChanged,
         "already_have" => ErrorCode::AlreadyHave,
         "not_played_yet" => ErrorCode::NotPlayedYet,
+        "plan_not_active" => ErrorCode::PlanNotActive,
         _ => ErrorCode::InvalidRequest,
     }
 }
@@ -2305,10 +2427,17 @@ fn catalog_episodes(eps: &[crate::metadata::TvmazeEpisode]) -> Vec<crate::catalo
         .collect()
 }
 
+/// With a `scope` (a season or an episode), a series whose episode list does not have it is
+/// refused before anything is stored.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each one is a separate choice of the three ways to add a series"
+)]
 async fn ensure_series(
     st: &AppState,
     l: &Loaded,
     key: SeriesKey,
+    scope: Option<MediaId>,
     body: &AddBody,
     monitor: MonitorMode,
     monitor_new: bool,
@@ -2401,6 +2530,15 @@ async fn ensure_series(
             (s, catalog_episodes(&eps))
         }
     };
+    if let Some(scope) = scope {
+        let mut listed = series.clone();
+        if !episodes.is_empty() {
+            listed.episodes = Some(episodes.clone());
+        }
+        if !scope_known(&listed, scope) {
+            return Err(not_listed(scope));
+        }
+    }
     let sid = series.id;
     let added = st
         .store
@@ -2410,10 +2548,28 @@ async fn ensure_series(
     Ok((sid, added.created, true))
 }
 
+fn not_listed(scope: MediaId) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        ErrorCode::MetadataUnavailable,
+        format!("{scope} is not in the series' episode list (refresh metadata first)"),
+    )
+}
+
 async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResult {
+    to_the_end(&st.clone(), "library add", async move {
+        add_title(&st, body, None).await
+    })
+    .await
+}
+
+/// `POST /library`. `level` is the quality profile a person picked for the title: unlike
+/// `quality_profile`, it also applies to a title that is already here. It changes only once
+/// nothing about the add can be refused any more.
+async fn add_title(st: &Arc<AppState>, body: AddBody, level: Option<&str>) -> ApiResult {
     // Library mutations are serialised: a replayed or concurrent request sees the first
     // one's result.
-    let _guard = st.library_lock.lock().await;
+    let guard = st.library_lock.lock().await;
     let l = st.loaded()?;
     let id = parse_media_id(&body.media_id)?;
     let now = OffsetDateTime::now_utc();
@@ -2429,18 +2585,21 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
             let monitored = body.monitored.unwrap_or(true);
             let movie = match index.movie(tmdb).cloned() {
                 Some(m) => m,
-                None => new_movie_record(&st, &l, tmdb, &body, now).await?,
+                None => new_movie_record(st, &l, tmdb, &body, now).await?,
             };
             let added = st
                 .store
                 .with(move |c| library::add_movie(c, &movie, monitored, now))
                 .await
                 .map_err(internal("library add"))?;
+            if let Some(p) = level {
+                options::set_profile(st, id, p).await?;
+            }
             st.reload_index().await.map_err(internal("index"))?;
             let blockers = st
                 .index()
                 .movie(tmdb)
-                .map(|m| movie_acquisition_blockers(&st, &l, m, now))
+                .map(|m| movie_acquisition_blockers(st, &l, m, now))
                 .unwrap_or_default();
             json!({ "created": added.created, "media_id": id, "scope": id, "acquisition_blockers": blockers })
         }
@@ -2450,16 +2609,33 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
             } else {
                 MonitorMode::All
             });
-            let (sid, created, _) = ensure_series(
-                &st,
+            let (sid, created, activated) = ensure_series(
+                st,
                 &l,
                 key,
+                None,
                 &body,
                 monitor,
                 monitor != MonitorMode::None,
                 now,
             )
             .await?;
+            if !activated && monitor != MonitorMode::None {
+                // Active already, perhaps for one season only: the whole show also means
+                // what has not aired yet. What is chosen of the aired episodes stays.
+                st.store
+                    .with(move |c| {
+                        if !library::following(c, sid)? {
+                            library::set_following(c, sid, true, now)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(internal("follow"))?;
+            }
+            if let Some(p) = level {
+                options::set_profile(st, sid, p).await?;
+            }
             if !created
                 && index
                     .series(key)
@@ -2486,18 +2662,14 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
             if let Some(s) = index.series(key).filter(|s| s.episodes.is_some())
                 && !scope_known(s, id)
             {
-                return Err(ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    ErrorCode::MetadataUnavailable,
-                    format!("{id} is not in the series' episode list (refresh metadata first)"),
-                ));
+                return Err(not_listed(id));
             }
             // A series that is not active here (new, observed, released or unmonitored) is
             // (re-)managed with nothing monitored and no later seasons, so exactly the
             // requested scope becomes effective, whatever dormant native flags it carried. An
             // active series keeps its other choices.
             let (sid, created, _) =
-                ensure_series(&st, &l, key, &body, MonitorMode::None, false, now).await?;
+                ensure_series(st, &l, key, Some(id), &body, MonitorMode::None, false, now).await?;
             let scope = match id {
                 MediaId::Season(_, s) => MediaId::Season(sid.series_key().unwrap_or(key), s),
                 MediaId::Episode(_, s, e) => {
@@ -2511,11 +2683,10 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
                 .series(sid.series_key().unwrap_or(key))
                 .is_some_and(|s| scope_known(s, scope));
             if !known {
-                return Err(ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    ErrorCode::MetadataUnavailable,
-                    format!("{scope} is not in the series' episode list (refresh metadata first)"),
-                ));
+                return Err(not_listed(scope));
+            }
+            if let Some(p) = level {
+                options::set_profile(st, sid, p).await?;
             }
             st.store
                 .with(move |c| library::adopt_scope(c, scope, now))
@@ -2554,10 +2725,13 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
         None => parent,
     };
     // Files already in the library are recognised before anything is planned.
-    let scan = crate::scan::scan_item(&st, parent, now)
+    let scan = crate::scan::scan_item(st, parent, now)
         .await
         .map_err(internal("scan"))?;
     v["scan"] = scan;
+    // The library is changed: others need not wait for the search. Someone may stop or remove
+    // the title meanwhile, so the search and every grab look again at what is stored.
+    drop(guard);
     if body.search {
         let scope: MediaId = v["scope"]
             .as_str()
@@ -2569,7 +2743,7 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
                     let n = rfc3339(now);
                     let cmd = st
                         .store
-                        .with(move |c| worker::queue_command(c, "search", Some(scope), &n))
+                        .with(move |c| worker::ask_command(c, "search", Some(scope), &n))
                         .await
                         .map_err(internal("command"))?;
                     st.worker.notify.notify_one();
@@ -2579,6 +2753,10 @@ async fn library_add(State(st): St, ApiJson(body): ApiJson<AddBody>) -> ApiResul
                 }
             }
             other => {
+                st.store
+                    .with(move |c| library::end_hold(c, other))
+                    .await
+                    .map_err(internal("hold"))?;
                 let a = st.acquire(other, false, true, "automatic", now).await?;
                 v["plan"] = json!(a.plan);
             }
@@ -2710,6 +2888,7 @@ async fn wanted(State(st): St, ApiQuery(q): ApiQuery<WantedQuery>) -> ApiResult 
     let (limit, offset) = page_bounds(q.limit, q.offset)?;
     let filter = q.media_id.as_deref().map(parse_media_id).transpose()?;
     let index = st.index();
+    let filter = filter.map(|f| index.canonical(f));
     let now = OffsetDateTime::now_utc();
     let delay = st.availability_delay_days();
     let list = st
@@ -2719,7 +2898,7 @@ async fn wanted(State(st): St, ApiQuery(q): ApiQuery<WantedQuery>) -> ApiResult 
         .map_err(internal("wanted"))?;
     let list: Vec<_> = list
         .into_iter()
-        .filter(|w| filter.is_none_or(|f| w.media_id == f || w.target == f))
+        .filter(|w| filter.is_none_or(|f| w.is_in(f)))
         .collect();
     ok(json!({
         "total": list.len(),
@@ -2741,12 +2920,16 @@ async fn calendar(State(st): St, ApiQuery(q): ApiQuery<CalendarQuery>) -> ApiRes
     let parse = |s: Option<&str>, default: OffsetDateTime| -> Result<OffsetDateTime, ApiError> {
         match s {
             None => Ok(default),
-            Some(s) => OffsetDateTime::parse(s, &Rfc3339).map_err(|_| {
-                ApiError::bad_request(
-                    ErrorCode::InvalidQuery,
-                    "start/end must be RFC 3339 timestamps",
-                )
-            }),
+            Some(s) => OffsetDateTime::parse(s, &Rfc3339)
+                .ok()
+                // (an offset can push a time past the last year that exists)
+                .and_then(|t| t.checked_to_offset(time::UtcOffset::UTC))
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        ErrorCode::InvalidQuery,
+                        "start/end must be RFC 3339 timestamps",
+                    )
+                }),
         }
     };
     let start = parse(q.start.as_deref(), now - Duration::from_secs(86_400))?;
@@ -3333,6 +3516,10 @@ async fn create_plan(
     headers: HeaderMap,
     ApiJson(body): ApiJson<CreatePlan>,
 ) -> ApiResult {
+    to_the_end(&st.clone(), "plan", create_plan_unit(st, headers, body)).await
+}
+
+async fn create_plan_unit(st: Arc<AppState>, headers: HeaderMap, body: CreatePlan) -> ApiResult {
     let requested = parse_media_id(&body.media_id)?;
     if let Some(p) = &body.quality_profile
         && (p.len() > 64 || !p.contains(':'))
@@ -3376,6 +3563,12 @@ async fn create_plan(
     if execute && let Some(why) = downloads::not_adopted(&st, &[canonical]) {
         return Err(ApiError::conflict(ErrorCode::NotAdopted, why));
     }
+    if execute {
+        st.store
+            .with(move |c| library::end_hold(c, canonical))
+            .await
+            .map_err(internal("hold"))?;
+    }
     let idem = key.map(|k| (k, fingerprint));
     if !canonical_body.replan {
         // Returning the active plan still binds a new key to it (atomically).
@@ -3386,12 +3579,8 @@ async fn create_plan(
             .map_err(internal("active plan lookup"))?
         {
             Some(CreateOutcome::Existing(p)) => {
-                if execute && matches!(p.state, PlanState::ShadowPlanned | PlanState::ShadowPartial)
-                {
-                    let p = st.execute_plan(&p.id, "automatic").await?;
-                    return Ok(plan_response(false, &p));
-                }
-                return Ok(plan_response(false, &p));
+                return execute_created(&st, false, p, execute, canonical_body.revisions, now)
+                    .await;
             }
             Some(_) => return Err(key_reused()),
             None => {}
@@ -3438,35 +3627,32 @@ async fn create_plan(
         CreateOutcome::Existing(p) => (false, p),
         CreateOutcome::IdempotencyConflict => return Err(key_reused()),
     };
-    let plan = if execute
-        && matches!(
-            plan.state,
-            PlanState::ShadowPlanned | PlanState::ShadowPartial
-        ) {
+    execute_created(&st, created, plan, execute, canonical_body.revisions, now).await
+}
+
+/// The rest of `POST /plans`, for a new plan and for the active one it found: executes it when
+/// asked to. The response is the plan that stands at the end.
+async fn execute_created(
+    st: &AppState,
+    created: bool,
+    plan: Plan,
+    execute: bool,
+    revisions: bool,
+    now: OffsetDateTime,
+) -> ApiResult {
+    if !execute {
+        return Ok(plan_response(created, &plan));
+    }
+    let plan = if matches!(
+        plan.state,
+        PlanState::ShadowPlanned | PlanState::ShadowPartial
+    ) {
         st.execute_plan(&plan.id, "automatic").await?
     } else {
         plan
     };
-    if execute && refused_wrong_payload(&plan) {
-        // The chosen payload contradicted the item (now blocklisted): plan a valid
-        // alternative right away; the response is that superseding plan.
-        let a = st
-            .acquire(
-                requested,
-                canonical_body.revisions,
-                true,
-                "automatic",
-                OffsetDateTime::now_utc(),
-            )
-            .await?;
-        return Ok(plan_response(true, &a.plan));
-    }
-    if execute {
-        st.track_request(&plan, now)
-            .await
-            .map_err(internal("request"))?;
-    }
-    Ok(plan_response(created, &plan))
+    let (plan, replaced) = st.settle_execution(plan, revisions, now).await?;
+    Ok(plan_response(created || replaced, &plan))
 }
 
 #[derive(Deserialize)]
@@ -3525,11 +3711,19 @@ async fn cancel_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> A
 
 async fn execute_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> ApiResult {
     let id = plan_id(p)?;
-    let plan = st.execute_plan(&id, "automatic").await?;
-    st.track_request(&plan, OffsetDateTime::now_utc())
-        .await
-        .map_err(internal("request"))?;
-    ok(json!({ "plan": plan }))
+    to_the_end(&st.clone(), "plan execution", async move {
+        let plan = st.execute_plan(&id, "automatic").await?;
+        let target = plan.target;
+        st.store
+            .with(move |c| library::end_hold(c, target))
+            .await
+            .map_err(internal("hold"))?;
+        let (plan, _) = st
+            .settle_execution(plan, false, OffsetDateTime::now_utc())
+            .await?;
+        ok(json!({ "plan": plan }))
+    })
+    .await
 }
 
 // ---------------------------------------------------------------- grabs and queue
@@ -3572,6 +3766,11 @@ async fn grab(State(st): St, ApiJson(body): ApiJson<GrabBody>) -> ApiResult {
     )
     .await
     .map_err(|e| enqueue_error(e, &provider))?;
+    let units = g.units();
+    st.store
+        .with(move |c| units.iter().try_for_each(|u| library::end_hold(c, *u)))
+        .await
+        .map_err(internal("hold"))?;
     created(json!({ "grab": grab_json(&st, &g).await }))
 }
 
@@ -3882,11 +4081,20 @@ async fn command_create(State(st): St, ApiJson(body): ApiJson<CommandBody>) -> A
         ));
     }
     st.loaded()?;
+    // (holds are stored under a show's own id, which may not be the one it was asked by)
+    let index = st.index();
+    let own = |k: SeriesKey| index.series(k).and_then(|s| s.id.series_key()).unwrap_or(k);
+    let media = media.map(|m| match m {
+        MediaId::Series(k) => MediaId::Series(own(k)),
+        MediaId::Season(k, s) => MediaId::Season(own(k), s),
+        MediaId::Episode(k, s, e) => MediaId::Episode(own(k), s, e),
+        other => other,
+    });
     let (name, now) = (body.name.clone(), rfc3339(OffsetDateTime::now_utc()));
     let (id, cmd) = st
         .store
         .with(move |c| {
-            let id = worker::queue_command(c, &name, media, &now)?;
+            let id = worker::ask_command(c, &name, media, &now)?;
             Ok((id.clone(), worker::get_command(c, &id)?))
         })
         .await
@@ -4077,7 +4285,9 @@ async fn setup_apply(State(st): St, body: Bytes) -> ApiResult {
         .map_err(internal("active grabs"))?;
     let conflicts = crate::setup::replace_conflicts(
         active.as_deref().map(|l| l.origin),
+        active.as_deref().map(|l| &l.settings),
         &prepared.normalized.settings,
+        &st.cfg,
         &st.index(),
         &grabs,
     );
@@ -4269,17 +4479,22 @@ pub async fn serve(cfg: RuntimeConfig) -> anyhow::Result<()> {
         })
         .await;
     // The worker finishes its current pass and exits; then the engine records its counters,
-    // stops, lets running piece checks finish and releases the state's engine lock.
+    // stops, lets running piece checks finish and releases the state's engine lock. Work whose
+    // caller has gone (`to_the_end`) finishes too, within the same 120 seconds.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     if let Some(mut w) = worker {
         state.worker.stop();
-        if tokio::time::timeout(Duration::from_secs(120), &mut w)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout_at(deadline, &mut w).await.is_err() {
             tracing::warn!("the worker did not finish its pass within 120 s; stopping it");
             w.abort();
             let _ = w.await;
         }
+    }
+    if tokio::time::timeout_at(deadline, state.running.closed())
+        .await
+        .is_err()
+    {
+        tracing::warn!("a request's work did not finish within 120 s; stopping it");
     }
     if let Some(e) = engine {
         e.shutdown().await;
@@ -4513,6 +4728,14 @@ fn owned_now(index: &CatalogIndex, t: MediaId) -> bool {
         // (a whole series is not a unit; a sport event is owned by `sport_files`, not here)
         MediaId::Series(_) | MediaId::Event(_) => false,
     }
+}
+
+/// Whether an event's part is filed, by itself or in a file of the whole event. (A read that
+/// fails is a no: the failure stays in sight.)
+fn event_filed(c: &rusqlite::Connection, t: MediaId) -> bool {
+    let MediaId::Event(e) = t else { return false };
+    let filed = |part: &str| crate::sport::files::present(c, &e.event_id(), part).unwrap_or(false);
+    filed(&e.part.slug().unwrap_or_default()) || filed("")
 }
 
 /// Items needing a person (or the bridge): metadata numbering holds, imports that cannot
@@ -4800,7 +5023,7 @@ async fn attention_list(
                 )?;
                 let n = page.len() as i64;
                 for g in page.into_iter().filter(|g| {
-                    !downloads::made_good(g, |t| owned_now(&index, t), &active)
+                    !downloads::made_good(g, |t| owned_now(&index, t) || event_filed(c, t), &active)
                         && !downloads::not_wanted(g, |t| downloads::wanted_now(&index, t))
                 }) {
                     if kept.len() >= 100 {
@@ -5256,13 +5479,13 @@ async fn ideas(State(st): St, headers: HeaderMap) -> ApiResult {
         })
         .map(|(s, scores)| {
             let key = s.tvdb.map_or(SeriesKey::Tvmaze(s.id), SeriesKey::Tvdb);
-            let found: Vec<&crate::catalog::Series> = [
-                SeriesKey::Tvdb(s.tvdb.unwrap_or(0)),
-                SeriesKey::Tvmaze(s.id),
-            ]
-            .into_iter()
-            .filter_map(|k| index.series(k))
-            .collect();
+            let found: Vec<&crate::catalog::Series> = s
+                .tvdb
+                .map(SeriesKey::Tvdb)
+                .into_iter()
+                .chain([SeriesKey::Tvmaze(s.id)])
+                .filter_map(|k| index.series(k))
+                .collect();
             let in_library = found
                 .iter()
                 .any(|x| x.monitored && managed(&x.provenance.source_app));
@@ -5336,7 +5559,8 @@ struct QuickAddBody {
     level: Option<String>,
 }
 
-/// `POST /library` with the defaults, in-process; the reply's JSON.
+/// `POST /library` with the defaults, in-process; the reply's JSON. `profile` is the quality
+/// the person picked, for a title Arr already has and for one it adds now.
 async fn add_value(
     st: &Arc<AppState>,
     media_id: String,
@@ -5348,14 +5572,14 @@ async fn add_value(
         media_id,
         monitored: None,
         monitor,
-        quality_profile: profile,
+        quality_profile: profile.clone(),
         root_folder: None,
         search,
         metadata: None,
         native_handoff_confirmed: None,
         preserve_monitoring: None,
     };
-    let resp = library_add(State(st.clone()), ApiJson(body)).await?;
+    let resp = add_title(st, body, profile.as_deref()).await?;
     let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
         .await
         .map_err(|_| ApiError::internal("quick add", "unreadable reply"))?;
@@ -5424,16 +5648,16 @@ fn quick_outcome(v: &Value) -> (&'static str, Option<String>, String) {
 
 /// One tap to get a movie, a show, a season or an episode: what a person means by "get me this".
 async fn quick_add(State(st): St, ApiJson(body): ApiJson<QuickAddBody>) -> ApiResult {
+    to_the_end(&st.clone(), "quick add", quick_add_unit(st, body)).await
+}
+
+async fn quick_add_unit(st: Arc<AppState>, body: QuickAddBody) -> ApiResult {
     st.loaded()?;
     let id = parse_media_id(&body.media_id)?;
-    // The picked level applies to a title Arr already has, and to one it adds now.
     let profile = match &body.level {
         Some(l) => Some(options::level_profile(&st, id, l)?),
         None => None,
     };
-    if let Some(p) = &profile {
-        options::apply_profile(&st, id, p).await?;
-    }
     match id {
         MediaId::Event(_) => Err(ApiError::bad_request(
             ErrorCode::InvalidMediaId,

@@ -34,6 +34,48 @@ things. A capability that ships in the API or the web app ships in MCP in the sa
 - **Documented and tested.** Each tool gets a row in docs/MCP.md and a test that drives it
   against the real router.
 
+## Checking a change
+
+The whole suite compiles about 40 test programs and takes several minutes of every core, so:
+
+- **While you work, run what covers the code you touched.** A name filter keeps it short, and
+  naming the program keeps the others from being built:
+  `cargo test --locked --lib downloads::` or `cargo test --locked --test packs`. A bare
+  `--lib` also runs the long sport tests. Most modules have unit
+  tests too: run `cargo test --locked --lib <module>::` as a command of its own, because a name
+  filter applies to every program in the command.
+
+  | You changed | Run |
+  |---|---|
+  | `src/downloads.rs`, `src/trash.rs` | `--test cleanup --test failures --test packs --test delete --test dead_magnets --test execution --test links --test live_status` |
+  | `src/embedded.rs` | `--test embedded --test embedded_process --test embedded_parent_review` |
+  | `src/ingest.rs`, `src/probe.rs`, `src/scan.rs` | `--test ingest --test sport_get --test sport_review1 --test sport_review2 --test library --test repairs --test execution --test live_status` |
+  | `src/rss.rs`, `src/indexer.rs`, `src/search.rs` | `--test rss --test links --test decisions --test plans --test standalone` |
+  | `src/sport/` | `--test sport --test sport_copies --test sport_get --test sport_scanner --test sport_review1 --test sport_review2` |
+  | `src/api.rs`, `src/api/` | `--test api --test mcp_parity`, and the program for that feature |
+  | `src/webapp.rs`, `src/webapp/`, `src/push.rs` | `--test webapp --test title_pages --test mcp_parity` |
+  | `src/mcp.rs`, `src/mcp/`, `src/oauth.rs` | `--test mcp --test mcp_parity --test mcp_parent_review --test oauth --test standalone` |
+  | `src/wizard.rs`, `src/wizard/`, `src/setup.rs`, `src/set.rs`, `src/config.rs` | `--test wizard --test standalone --test set --test upgrade` |
+  | `src/metadata.rs`, `src/plex.rs` | `--test plex_movies --test people --test library` |
+  | `src/store.rs` | `--test store --test upgrade`, and the programs for what uses the table |
+
+- **Run everything once before the first review and once on the final commit**, not after every
+  edit: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings` and
+  `cargo test --locked`. CI runs it all again on Linux, and all but the formatting on Windows.
+- **On a computer with 8 GB of memory or less**, a full build can use all of it. These keep it
+  near 3 GB and make the `target` folder much smaller, at the cost of line numbers in backtraces:
+
+  ```sh
+  export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+  ```
+
+  Run one build at a time. On Linux with systemd,
+  `systemd-run --user --scope -p MemoryMax=3400M cargo test --locked --no-run` stops a build that
+  grows too big before the system has to stop something else.
+- **Each checkout fills its own `target` folder** (4 to 8 GB). Delete it when you're done with the
+  checkout. Don't point two branches at one `target` at the same time: they rebuild each
+  other's work.
+
 ## Other rules
 
 - This is a public repository: no IP addresses, user names, host names, or personal or local

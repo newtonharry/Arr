@@ -1091,10 +1091,13 @@ pub fn active_grabs(c: &rusqlite::Connection) -> anyhow::Result<Vec<ActiveGrab>>
 /// replaced; every profile and root folder the managed catalog uses must remain; and while
 /// downloads are active, their indexers and download categories must remain too (a grab's
 /// seed goal, category and cleanup policy are recorded with it, so nothing in flight is
-/// reinterpreted).
+/// reinterpreted). A download category counts as changed only when the one in use changes:
+/// `cfg`'s own category wins over both settings, and keeping the `active` one changes nothing.
 pub fn replace_conflicts(
     active_origin: Option<&str>,
+    active: Option<&Settings>,
     new: &Settings,
+    cfg: &RuntimeConfig,
     index: &CatalogIndex,
     grabs: &[ActiveGrab],
 ) -> Vec<String> {
@@ -1122,12 +1125,21 @@ pub fn replace_conflicts(
                 out.push(msg);
             }
         }
-        let cat = new
-            .download_clients
-            .iter()
-            .find(|d| d.media == g.media)
-            .and_then(|d| d.category.as_deref());
-        if active_origin.is_some() && cat.is_some_and(|c| c != g.category) {
+        let in_use = |s: &Settings| {
+            cfg.category_override(g.media)
+                .or_else(|| {
+                    s.download_clients
+                        .iter()
+                        .find(|d| d.media == g.media)
+                        .and_then(|d| d.category.as_deref())
+                })
+                .map(str::to_string)
+        };
+        let cat = in_use(new);
+        if active_origin.is_some()
+            && cat.as_deref().is_some_and(|c| c != g.category)
+            && active.is_none_or(|a| in_use(a) != cat)
+        {
             let msg = format!(
                 "the {} download category {} has active downloads and must not change until they finish",
                 g.media.label(),
@@ -1458,22 +1470,61 @@ mod tests {
             movies: vec![],
             series: vec![],
         });
-        assert!(replace_conflicts(Some("managed_setup"), &old, &empty, &[]).is_empty());
-        assert!(!replace_conflicts(Some("native_snapshot"), &old, &empty, &[]).is_empty());
+        assert!(
+            replace_conflicts(Some("managed_setup"), Some(&old), &old, &c, &empty, &[]).is_empty()
+        );
+        assert!(
+            !replace_conflicts(Some("native_snapshot"), Some(&old), &old, &c, &empty, &[])
+                .is_empty()
+        );
         let grabs = [ActiveGrab {
             media: MediaKind::Movie,
             indexer_id: Some(1),
             category: "um-movies".into(),
         }];
-        assert!(replace_conflicts(Some("managed_setup"), &old, &empty, &grabs).is_empty());
+        assert!(
+            replace_conflicts(Some("managed_setup"), Some(&old), &old, &c, &empty, &grabs)
+                .is_empty()
+        );
         let moved: SetupDoc =
             toml::from_str("[download]\nmovie_category = \"elsewhere\"\n").unwrap();
         let (new, _, _) = normalize(&moved, &c).unwrap();
-        let why = replace_conflicts(Some("managed_setup"), &new, &empty, &grabs);
+        let why = replace_conflicts(Some("managed_setup"), Some(&old), &new, &c, &empty, &grabs);
         assert!(why.iter().any(|w| w.contains("um-movies")), "{why:?}");
+        // A category set in the config is the one in use, whatever the document says: saving the
+        // same setup, or even another category, changes nothing for a download in it.
+        let (_t2, own) = cfg(
+            "[embedded]\ndownload_dir = \"/srv/dl\"\nlisten = \"127.0.0.1:0\"\nmovie_category = \"mine\"\n",
+        );
+        let in_mine = [ActiveGrab {
+            media: MediaKind::Movie,
+            indexer_id: Some(1),
+            category: "mine".into(),
+        }];
+        for doc in [&old, &new] {
+            let why = replace_conflicts(
+                Some("managed_setup"),
+                Some(&old),
+                doc,
+                &own,
+                &empty,
+                &in_mine,
+            );
+            assert!(why.is_empty(), "{why:?}");
+        }
+        // Nor does saving the same setup once that category has been taken out of the config.
+        let same = replace_conflicts(
+            Some("managed_setup"),
+            Some(&old),
+            &old,
+            &c,
+            &empty,
+            &in_mine,
+        );
+        assert!(same.is_empty(), "{same:?}");
         let dropped: SetupDoc = toml::from_str("[[indexers]]\nid = 1\nmovies = false\n").unwrap();
         let (new, _, _) = normalize(&dropped, &c).unwrap();
-        let why = replace_conflicts(Some("managed_setup"), &new, &empty, &grabs);
+        let why = replace_conflicts(Some("managed_setup"), Some(&old), &new, &c, &empty, &grabs);
         assert!(
             why.iter()
                 .any(|w| w.contains("indexer 1 has active movies downloads")),

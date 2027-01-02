@@ -108,8 +108,8 @@ pub fn save_listed(
         };
         links.push(link_for(ev, cand, target));
         c.execute(
-            "INSERT INTO sport_picks (release_ref, target, confidence, reason, seen_utc) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (release_ref, target) DO UPDATE SET confidence = excluded.confidence, reason = excluded.reason, seen_utc = excluded.seen_utc",
+            "INSERT INTO sport_picks (release_ref, target, confidence, reason, seen_utc, part_established) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (release_ref, target) DO UPDATE SET confidence = excluded.confidence, reason = excluded.reason, seen_utc = excluded.seen_utc, part_established = excluded.part_established",
             params![
                 cand.release_ref,
                 target.to_string(),
@@ -118,7 +118,8 @@ pub fn save_listed(
                     Confidence::Likely => "likely",
                 },
                 cand.m.reason,
-                crate::import::rfc3339(now)
+                crate::import::rfc3339(now),
+                cand.m.part_established
             ],
         )?;
     }
@@ -130,6 +131,8 @@ pub struct Listed {
     pub link: ReleaseLink,
     pub sure: bool,
     pub reason: Option<String>,
+    /// Whether its title says which part it is (`Match::part_established`).
+    pub part_established: bool,
 }
 
 /// The listed copy `release_ref` of the event `event_id` (any part), or none. A reference saved
@@ -145,17 +148,17 @@ pub fn load_listed(
 ) -> Result<Option<Listed>> {
     let like = format!("{event_id}:%");
     let cutoff = crate::import::rfc3339(now - LISTED_FOR);
-    let target: Option<(String, String, Option<String>)> = c
+    let target: Option<(String, String, Option<String>, bool)> = c
         .query_row(
-            "SELECT p.target, p.confidence, p.reason FROM sport_picks p
+            "SELECT p.target, p.confidence, p.reason, p.part_established FROM sport_picks p
              JOIN release_links l ON l.release_ref = p.release_ref AND l.target = p.target
              WHERE p.release_ref = ?1 AND (p.target = ?2 OR p.target LIKE ?3) AND p.seen_utc >= ?4
              ORDER BY p.seen_utc DESC LIMIT 1",
             params![release_ref, event_id, like, cutoff],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((target, confidence, reason)) = target else {
+    let Some((target, confidence, reason, part_established)) = target else {
         return Ok(None);
     };
     let Ok(t) = target.parse::<MediaId>() else {
@@ -177,6 +180,7 @@ pub fn load_listed(
         link,
         sure: confidence == "sure",
         reason,
+        part_established,
     }))
 }
 

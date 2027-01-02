@@ -228,9 +228,10 @@ async fn load_show(st: &Arc<AppState>, key: SeriesKey) -> Result<Show, ApiError>
         SeriesKey::Tvdb(n) => Some(n),
         SeriesKey::Tvmaze(_) => None,
     }
-    .or_else(|| catalog.as_ref().map(|s| s.tvdb_id))
+    .or_else(|| catalog.as_ref().map(|s| s.tvdb_id).filter(|t| *t > 0))
     .or_else(|| target.as_ref().and_then(|t| t.tvdb_id))
-    .or_else(|| show.as_ref().and_then(|s| s.externals.thetvdb));
+    .or_else(|| show.as_ref().and_then(|s| s.externals.thetvdb))
+    .filter(|t| *t > 0);
     let imdb = catalog
         .as_ref()
         .and_then(|s| s.imdb_id.clone())
@@ -545,6 +546,10 @@ pub(super) struct FollowBody {
 
 /// `POST /follow`: get a series' new episodes as they air, or stop doing that.
 pub(super) async fn follow(State(st): St, ApiJson(body): ApiJson<FollowBody>) -> ApiResult {
+    to_the_end(&st.clone(), "follow", follow_unit(st, body)).await
+}
+
+async fn follow_unit(st: Arc<AppState>, body: FollowBody) -> ApiResult {
     let _guard = st.library_lock.lock().await;
     let l = st.loaded()?;
     let id = parse_media_id(&body.media_id)?;
@@ -585,7 +590,7 @@ pub(super) async fn follow(State(st): St, ApiJson(body): ApiJson<FollowBody>) ->
                 native_handoff_confirmed: None,
                 preserve_monitoring: None,
             };
-            ensure_series(&st, &l, key, &add, MonitorMode::None, false, now)
+            ensure_series(&st, &l, key, None, &add, MonitorMode::None, false, now)
                 .await?
                 .0
         }
@@ -668,7 +673,10 @@ pub(super) async fn cancel_unfinished(
 /// `POST /stop`: Arr stops looking for a movie, season or episode, and cancels its
 /// downloads that have not finished. Files already in the library are never touched.
 pub(super) async fn stop(State(st): St, ApiJson(body): ApiJson<StopBody>) -> ApiResult {
-    stop_scope(&st, &body.media_id, true).await
+    to_the_end(&st.clone(), "stop", async move {
+        stop_scope(&st, &body.media_id, true).await
+    })
+    .await
 }
 
 /// `stop`, with or without cancelling the downloads (a delete decides those itself).
@@ -708,14 +716,7 @@ pub(super) async fn stop_scope(st: &Arc<AppState>, media_id: &str, cancel: bool)
         // A request that was still retrying is over too.
         st.store
             .with(move |c| {
-                for r in worker::list_requests(c, true)? {
-                    if let Some(t) = r["target"].as_str().and_then(|t| t.parse::<MediaId>().ok())
-                        && within(scope, t)
-                    {
-                        worker::settle_request(c, t, "cancelled", "stopped by a person", now)?;
-                    }
-                }
-                Ok(())
+                worker::cancel_requests(c, |t| within(scope, t), "stopped by a person", now)
             })
             .await
             .map_err(internal("requests"))?;
@@ -766,7 +767,10 @@ pub(super) struct RemoveBody {
 /// cancelled and a retrying request ends; then the title leaves management exactly as
 /// `DELETE /library/{media_id}` does it. Files already in the library are never touched.
 pub(super) async fn remove(State(st): St, ApiJson(body): ApiJson<RemoveBody>) -> ApiResult {
-    remove_title(&st, &body.media_id, true).await
+    to_the_end(&st.clone(), "remove", async move {
+        remove_title(&st, &body.media_id, true).await
+    })
+    .await
 }
 
 /// `remove`, with or without cancelling the downloads (a delete decides those itself).
@@ -805,35 +809,40 @@ pub(super) async fn remove_title(st: &Arc<AppState>, media_id: &str, cancel: boo
         ));
     }
     st.store
-        .with(move |c| {
-            for r in worker::list_requests(c, true)? {
-                if let Some(t) = r["target"].as_str().and_then(|t| t.parse::<MediaId>().ok())
-                    && mine(t)
-                {
-                    worker::settle_request(c, t, "cancelled", "removed by a person", now)?;
-                }
-            }
-            Ok(())
-        })
+        .with(move |c| worker::cancel_requests(c, mine, "removed by a person", now))
         .await
         .map_err(internal("requests"))?;
-    let (mut cancelled, mut finishing) = (0, 0);
-    if cancel {
-        let pid = id.to_string();
-        let grabs = st
-            .store
-            .with(move |c| downloads::select(c, "media_id = ?1 AND active = 1", &[&pid]))
-            .await
-            .map_err(internal("downloads"))?;
-        (cancelled, finishing) = cancel_unfinished(st, grabs, mine).await?;
-    }
-    if finishing > 0 {
-        return Err(ApiError::conflict(
-            ErrorCode::ActiveDownloads,
-            "A download is nearly done and is being added to Plex. Try again in a minute.",
-        ));
-    }
-    let resp = super::library_remove(State(st.clone()), Ok(Path(id.to_string()))).await?;
+    let mut cancelled = 0;
+    let mut tries = 0;
+    let resp = loop {
+        if cancel {
+            let pid = id.to_string();
+            let grabs = st
+                .store
+                .with(move |c| downloads::select(c, "media_id = ?1 AND active = 1", &[&pid]))
+                .await
+                .map_err(internal("downloads"))?;
+            let (n, finishing) = cancel_unfinished(st, grabs, mine).await?;
+            cancelled += n;
+            if finishing > 0 {
+                return Err(ApiError::conflict(
+                    ErrorCode::ActiveDownloads,
+                    "A download is nearly done and is being added to Plex. Try again in a minute.",
+                ));
+            }
+        }
+        tries += 1;
+        match super::library_remove(State(st.clone()), Ok(Path(id.to_string()))).await {
+            // A search that was running queued a download since: that one goes too.
+            Err(e) if cancel && tries < 3 && e.code == ErrorCode::ActiveDownloads => {}
+            r => break r?,
+        }
+    };
     let _ = axum::body::to_bytes(resp.into_body(), 64 * 1024).await;
+    // (a search that ended before the title left may have registered a retry)
+    st.store
+        .with(move |c| worker::cancel_requests(c, mine, "removed by a person", now))
+        .await
+        .map_err(internal("requests"))?;
     ok(json!({ "media_id": id, "managed": false, "cancelled": cancelled }))
 }

@@ -283,7 +283,7 @@ async fn plex_item(st: &AppState) -> Value {
     }
 }
 
-fn folders_item(st: &AppState) -> Value {
+async fn folders_item(st: &AppState) -> Value {
     let Some(l) = &st.cfg.library else {
         return item(
             "folders",
@@ -292,17 +292,24 @@ fn folders_item(st: &AppState) -> Value {
             "No library folders are set up.",
         );
     };
-    let mut missing = vec![];
-    let mut any = false;
     // (the sport folder is made at the first import, so its absence is not a problem)
-    for (name, p) in [("Movies", &l.movies), ("TV", &l.tv)] {
-        if let Some(p) = p {
-            any = true;
-            if !p.is_dir() {
-                missing.push(name);
+    let folders = [("Movies", l.movies.clone()), ("TV", l.tv.clone())];
+    // A blocking thread: a sleeping or unplugged drive can take long to answer.
+    let (any, missing) = tokio::task::spawn_blocking(move || {
+        let mut missing = vec![];
+        let mut any = false;
+        for (name, p) in folders {
+            if let Some(p) = p {
+                any = true;
+                if !p.is_dir() {
+                    missing.push(name);
+                }
             }
         }
-    }
+        (any, missing)
+    })
+    .await
+    .unwrap_or_default();
     match (any, missing.as_slice()) {
         (false, _) => item(
             "folders",
@@ -390,10 +397,11 @@ fn search_item(st: &AppState) -> Value {
 async fn disk_item(st: &AppState) -> Option<Value> {
     let l = st.cfg.library.as_ref()?;
     // (the sport root is not made until the first import, so a missing one is left out)
-    let roots: Vec<PathBuf> = l.roots().into_iter().filter(|p| p.exists()).collect();
+    let roots: Vec<PathBuf> = l.roots();
     let free = tokio::task::spawn_blocking(move || {
         roots
             .iter()
+            .filter(|p| p.exists())
             .filter_map(|p| crate::paths::free_bytes(p))
             .min()
     })
@@ -479,13 +487,14 @@ async fn update_item(st: &AppState) -> Value {
 /// `GET /system/health`: the summary in plain words, and the last warnings and errors Arr
 /// logged (kept in memory, scrubbed of names, paths, addresses and tokens).
 pub(super) async fn system_health(State(st): St) -> ApiResult {
-    let (plex, downloads, disk, updates) = tokio::join!(
+    let (plex, folders, downloads, disk, updates) = tokio::join!(
         plex_item(&st),
+        folders_item(&st),
         downloads_item(&st),
         disk_item(&st),
         update_item(&st)
     );
-    let mut items = vec![plex, folders_item(&st), downloads, search_item(&st)];
+    let mut items = vec![plex, folders, downloads, search_item(&st)];
     items.extend(disk);
     items.push(remote_item(&st));
     items.push(updates);

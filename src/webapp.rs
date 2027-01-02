@@ -62,7 +62,7 @@ fn sha256_hex(s: &str) -> String {
 }
 
 /// `web.sqlite`, private, with its tables (sessions, links, and the ideas people hid).
-fn open_db(state_dir: &Path) -> Result<rusqlite::Connection> {
+pub(crate) fn open_db(state_dir: &Path) -> Result<rusqlite::Connection> {
     let path = state_dir.join("web.sqlite");
     if path.exists() {
         fsutil::check_private_file(&path)?;
@@ -107,6 +107,12 @@ pub fn hide_idea(state_dir: &Path, media_id: &str) -> Result<()> {
 pub fn unhide_idea(state_dir: &Path, media_id: &str) -> Result<()> {
     open_db(state_dir)?.execute("DELETE FROM hidden_ideas WHERE media_id = ?1", [media_id])?;
     Ok(())
+}
+
+/// Whether a live session still gives access: one from Google only while Google sign-in exists
+/// and the address is still allowed (`allowed_emails` is empty without it).
+pub(crate) fn session_allowed(kind: &str, email: Option<&str>, allowed_emails: &[String]) -> bool {
+    kind != "google" || email.is_some_and(|e| allowed_emails.contains(&e.to_ascii_lowercase()))
 }
 
 /// Web sessions and one-time sign-in links (`<state_dir>/web.sqlite`).
@@ -199,9 +205,10 @@ impl Sessions {
         .ok()
     }
 
-    fn delete(&self, id: &str) {
+    fn delete(&self, id: &str) -> Result<()> {
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = db.execute("DELETE FROM sessions WHERE hash = ?1", [sha256_hex(id)]);
+        db.execute("DELETE FROM sessions WHERE hash = ?1", [sha256_hex(id)])?;
+        Ok(())
     }
 }
 
@@ -248,14 +255,19 @@ type Wa = State<Arc<Web>>;
 
 /// The web app's routes. Has no fallback of its own (the API router's serves unknown paths).
 pub fn router(state: &Arc<AppState>, api: Router) -> Result<Router> {
-    let push = Arc::new(Push::open(&state.cfg.state_dir)?);
+    let oauth = state.cfg.mcp.as_ref().and_then(|m| m.oauth.clone());
+    let allowed = oauth.as_ref().map(|o| o.allowed_emails.clone());
+    let push = Arc::new(Push::open(
+        &state.cfg.state_dir,
+        allowed.unwrap_or_default(),
+    )?);
     let web = Arc::new(Web {
         state: state.clone(),
         art: Art::new(&state.cfg.state_dir)?,
         sessions: Sessions::open(&state.cfg.state_dir)?,
         api,
         token: state.cfg.api_token.expose().to_string(),
-        oauth: state.cfg.mcp.as_ref().and_then(|m| m.oauth.clone()),
+        oauth,
         push: push.clone(),
     });
     // The notification pass; there is nothing to run it on outside a runtime.
@@ -625,18 +637,8 @@ impl Web {
             })?;
         let key = id.clone();
         let (kind, email) = self.sessions.off(move |s| s.lookup(&key)).await??;
-        if kind == "google" {
-            // Only while Google sign-in exists and the address is still allowed.
-            let allowed = self
-                .oauth
-                .as_ref()
-                .zip(email.as_deref())
-                .is_some_and(|(o, e)| o.allowed_emails.contains(&e.to_ascii_lowercase()));
-            if !allowed {
-                return None;
-            }
-        }
-        Some((id, email))
+        let allowed = self.oauth.as_ref().map_or(&[][..], |o| &o.allowed_emails);
+        session_allowed(&kind, email.as_deref(), allowed).then_some((id, email))
     }
 
     fn unauthorized(&self) -> Response {
@@ -717,7 +719,17 @@ async fn signout(State(w): Wa, headers: HeaderMap) -> Response {
     let Some((id, _)) = w.session(&headers).await else {
         return w.unauthorized();
     };
-    w.sessions.off(move |s| s.delete(&id)).await;
+    if !matches!(w.sessions.off(move |s| s.delete(&id)).await, Some(Ok(()))) {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "could not sign you out",
+        );
+    }
+    // This device's notifications end with its session. If this fails, the next pass does it.
+    if let Err(e) = w.push.forget_signed_out().await {
+        tracing::warn!(error = %e, "could not remove a signed-out device");
+    }
     let mut r = StatusCode::NO_CONTENT.into_response();
     let secure = if w.secure(&headers) { "; Secure" } else { "" };
     if let Ok(v) = HeaderValue::from_str(&format!(
@@ -1017,8 +1029,16 @@ fn annotate(
         return raw;
     };
     if adds {
-        // Turning following off is not an add.
-        if v["following"] != serde_json::Value::Bool(false)
+        // Turning following off is not an add, and neither is asking for a movie while movies
+        // are off or for what is in Plex already (a show is followed from now on all the same).
+        let made = match v["outcome"].as_str() {
+            Some("movies_off") => false,
+            Some("in_plex") => v["media_id"]
+                .as_str()
+                .is_some_and(|id| matches!(id.parse(), Ok(MediaId::Series(_)))),
+            _ => v["following"] != serde_json::Value::Bool(false),
+        };
+        if made
             && let (Some(name), Some(key)) = (
                 display_name(email),
                 v["media_id"].as_str().and_then(title_key),
@@ -1243,6 +1263,31 @@ mod tests {
             json!({ "media_id": "series:tvdb:5" }),
         );
         assert_eq!(v["requested_by"], "Bob");
+        // Nor does a request that was not made: movies are off, or it is in Plex already.
+        for (id, outcome) in [
+            ("movie:tmdb:11", "movies_off"),
+            ("movie:tmdb:12", "in_plex"),
+            ("season:tvdb:7:1", "in_plex"),
+            ("episode:tvdb:8:1:2", "in_plex"),
+        ] {
+            call(
+                &s,
+                Method::POST,
+                "/api/v1/quick-add",
+                Some("cy@x.org"),
+                json!({ "media_id": id, "outcome": outcome }),
+            );
+            assert_eq!(s.requester(&title_key(id).unwrap()), None, "{id} {outcome}");
+        }
+        // A show whose latest season is in Plex is still followed from now on: that is an add.
+        call(
+            &s,
+            Method::POST,
+            "/api/v1/quick-add",
+            Some("cy@x.org"),
+            json!({ "media_id": "series:tvdb:9", "outcome": "in_plex" }),
+        );
+        assert_eq!(s.requester("series:tvdb:9").as_deref(), Some("Cy"));
         // A failed add records nothing.
         let out = annotate(
             &s,

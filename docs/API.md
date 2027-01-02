@@ -54,7 +54,7 @@ checks that every route is documented.
 | `blocklisted` / `duplicate_torrent` | 409 | the release is blocklisted for the item / the torrent is already tracked |
 | `invalid_payload` / `no_download_link` | 409 | the downloaded torrent is invalid or its hash differs from the search result / no link |
 | `release_not_found` | 404 | no approved release with that ref for that target (search first; links expire after 7 days) |
-| `wrong_payload` | 409 | the downloaded torrent's own names contradict the item (another title, or another year for a movie); the release is blocklisted |
+| `wrong_payload` | 409 | the downloaded torrent's own names contradict the item (another title, or another year: for a series, one before it began, or one it did not air in when the dates of the season named are known); the release is blocklisted |
 | `grab_state` | 409 | the download cannot do that in its current state |
 | `seed_criteria_unmet` | 409 | explicit data removal while the seed goal is unmet (pass `ignore_seed_criteria`) |
 | `cleanup_blocked` | 409 | data removal refused: not ours, moved, symlinked or library file changed |
@@ -83,6 +83,10 @@ response bodies or credentials.
 
 ### Managed catalog
 
+A request that adds, gets, follows or executes something is finished even when its caller goes
+away or the server deadline passes (`503 request_timeout`): only the answer is lost. Repeating
+it creates no duplicate.
+
 - **`POST /api/v1/library`** adds a movie, a series, or a single season or episode, in one call:
   `{"media_id", "search"?: true, "monitored"?, "monitor"?: "all"|"future"|"none", "quality_profile"?, "root_folder"?, "metadata"?}`. Older clients may still send `native_handoff_confirmed` and
   `preserve_monitoring`: both are accepted and ignored.
@@ -91,7 +95,9 @@ response bodies or credentials.
     other seasons stay unmonitored, and seasons that appear later are not monitored.
   - **Active series.** For a series that is already *active* here (managed, monitored and,
     adopted), only the requested scope is added and its other choices
-    are untouched. A series that is not active is re-activated with exactly the requested
+    are untouched. Adding the whole series again (unless `monitor` is `none`) also follows it:
+    episodes that have not aired and seasons that appear later are monitored. A series that is
+    not active is re-activated with exactly the requested
     scope. That covers a new series, a released one, or one that is unmonitored. Any dormant
     flags it carried are cleared first. `monitor` and `monitored: false` are refused for
     scoped adds (use PATCH).
@@ -117,7 +123,9 @@ response bodies or credentials.
     queues a `search` command. `search: false` only adds and monitors.
   - The profile and root folder are chosen automatically when exactly one exists for the
     media kind; otherwise pass them. Replays and concurrent calls are serialised with every other library
-    change (`PATCH`, `DELETE`), and grabs never duplicate.
+    change (`PATCH`, `DELETE`), and grabs never duplicate. The search runs after that, so it
+    holds nobody else up; a title stopped or removed during it is not downloaded (`409
+    not_adopted`).
   - Movies outside the catalog use Plex's metadata service (TMDB, when a key is configured,
     wins for language, aliases and release dates): title, runtime, aliases and release dates
     (primary release date as in-cinemas, plus the earliest digital and physical releases; from
@@ -183,7 +191,8 @@ response bodies or credentials.
   when both are on the same drive. Labels are `Movies`, `TV` or `Movies and TV`; paths are never
   returned. A folder that cannot be read is left out.
 - **`GET /api/v1/wanted?media_id=&limit=&offset=`** lists monitored, aired, missing items
-  that are not being downloaded, with their search schedule. These are searched only on
+  that are not being downloaded, with their search schedule. `media_id` is a movie, a series, a
+  season or an episode. These are searched only on
   request (`search_missing`); routine acquisition is RSS.
 - **`GET /api/v1/calendar?start=&end=`** lists episodes in a window (at most 92 days), each
   with `owned`, `queued`, `missing`, `unknown` or `upcoming`. The reply also has `sport`, the
@@ -517,8 +526,9 @@ whole event (its first early prelim). Copies are looked for only after it.
   card has no headliners), `head_unverified`, `sides_unverified`, `season_unverified` (a
   season or year that is not the stored one exactly) and `round_unverified` (a stage or round the
   stored event does not equal: "Final", "Game 7", "RS", "Matchweek 9" when the schedule has no such
-  round). What the store contradicts is not listed at all: it is counted in `skipped`. Arr never
-  picks a copy on its own.
+  round). What the store contradicts is not listed at all: it is counted in `skipped`. So is a copy
+  Arr could not fetch (no download link) or could not seed for as long as its tracker asks. Arr
+  never picks a copy on its own.
 
   `indexer` is the name the person configured for a native indexer, found by the source's
   identity (its id); it is `null` for a Prowlarr copy and whenever the source cannot be resolved,
@@ -614,8 +624,9 @@ cannot be searched appear with status `unavailable`. `completeness.provider` is 
 `complete` (every indexer answered in full; an explicit "no results" counts) or `incomplete`
 (issues `query_failed`, `page_failed`, `page_limit`, `indexer_unavailable`,
 `empty_unconfirmed`, each with its `indexer`). Through Prowlarr it stays `unverified`. The same
-torrent (info-hash) from several indexers is one candidate: the copy with more seeders, then
-the later publish date, is kept, and `found_by` lists every query that returned it. A
+torrent (info-hash) from several indexers is one candidate: each indexer's copy is judged by
+that indexer's rules, the best-ranked one is kept, and `found_by` lists every query that
+returned it. A
 release whose tracker seed requirement (Torznab `minimumratio`/`minimumseedtime`) the
 indexer's seed goal cannot meet is rejected `seed_requirement_unmet`.
 
@@ -690,8 +701,10 @@ How the response separates observation from completeness:
   (status `200`) when none was. That is not proof of absence: Prowlarr can return HTTP 200
   `[]` after an internal indexer failure, so `completeness.provider` is always `unverified`.
 - `completeness.retrieval` is `incomplete` when any query failed (`query_failed`), failed on
-  a later page (`page_failed`), or stopped at the configured page bound with a full last page
-  (`page_limit`). Releases that were retrieved are still listed and evaluated.
+  a later page (`page_failed`), or stopped before the end (`page_limit`: the
+  configured page bound was reached with a full last page, or a native indexer gave nothing
+  further although there should be more). Releases that were retrieved are still listed and
+  evaluated.
 - Per-query `status` is `complete`, `truncated`, `partial` or `failed`.
 - TV queries keep a native title disambiguator as a bare year (`WAR (2026)` gives
   `WAR 2026 S01`). Movie queries carry the movie year once.
@@ -794,7 +807,9 @@ Plan shape (abridged, from the synthetic Slow Horses test scenario: E01 and E03 
   - `GET /api/v1/plans?state=&target=&limit=&offset=` lists plans, newest first.
   - `GET /api/v1/plans/{plan_id}` returns one plan.
   - `POST /api/v1/plans/{plan_id}/cancel` changes local state only, and returns `409
-    plan_not_active` if the plan is already inactive.
+    plan_not_active` if the plan is already inactive, or is being executed and has queued a
+    download. Cancelled while it still fetches its first download, it queues nothing
+    (`execution.refused` says `plan_not_active`) and is not retried.
 
 Release decisions use the codes in the `RejectionCode` schema.
 
@@ -843,7 +858,13 @@ Queue actions:
   - `torrent_and_data` journals and removes our torrent and its tracked files. It never
     touches library files, and answers `409 seed_criteria_unmet` unless the seed goal is met
     or `ignore_seed_criteria` is set.
-  - Without `research`, the targets wait 24 h before an automatic search.
+  - When another download uses the same torrent (it is going, or it finished and is still
+    seeding or kept), the torrent and its data stay whatever `remove` says. Only this download
+    is cancelled, and `cleanup.detail` says why.
+  - Without `research`, the targets wait 24 h before an automatic search. That includes a
+    `search` command that is waiting out an outage (it skips them and lists them in
+    `result.held`) and the retries of a request (it waits until the hold is over). Asking for
+    one of them again ends its wait.
 - **`POST /api/v1/queue/{id}/retry`** answers with an `action`:
   - `reimport` for `import_blocked`;
   - `resubmit` for pending submissions;
@@ -870,7 +891,7 @@ Queue actions:
   the pending command if an identical one is already queued. It needs execution enabled.
   Names:
   - `search` (movie, series, season or episode);
-  - `search_missing` (the backlog, optionally for one item, in batches of `searches_per_run`
+  - `search_missing` (the backlog, optionally for one movie, series, season or episode, in batches of `searches_per_run`
     per pass, skipping held units);
   - `rss_sync` (forced, ignoring backoff);
   - `refresh_metadata` (TVmaze episode lists);
@@ -878,14 +899,19 @@ Queue actions:
   - `poll_downloads`, `cleanup_downloads`;
   - `plex_refresh` (needs a media_id).
 
-  Commands are leased, retried up to 3 times on outages, and requeued after a restart.
+  Commands are leased, tried up to 3 times when they fail, and requeued after a restart.
+  `search` and `search_missing` outlive an outage: they stay `queued` and are tried again after
+  a growing wait (1 minute, doubling to at most an hour; `result.next_attempt_at`) until
+  `request_expiry_days` after they were asked for. Posting the same command again tries it at
+  once. A unit that met an outage goes after the others.
   Follow them with `GET /api/v1/commands` and `GET /api/v1/commands/{id}` (`state`, `result`).
 - **`GET /api/v1/system/tasks`** shows each scheduled task (`downloads`, `rss_sync`,
   `requests`, `refresh_metadata`, `rescan`, `prune`, `bin`, `sports`) with its last start, finish, status and
   result, and its next run.
 - **`GET /api/v1/requests`** lists explicit requests that are still owed something: a wanted
   unit was unplanned, or its candidate was refused and no active download covers it. It shows
-  attempts, next attempt, expiry, `last_result` (e.g. `download_queued: partially queued
+  attempts, next attempt (an outage counts no attempt, but waits longer the longer it lasts, at
+  most 6 hours), expiry, `last_result` (e.g. `download_queued: partially queued
   (invalid_payload)`) and state (`active`, `satisfied` or `expired`).
 - **`GET /api/v1/rss`** shows the feeds (RSS-enabled imported indexers and their
   categories), per-indexer state (`last_success_at`, `newest_published_at`, `failures`,
@@ -955,8 +981,16 @@ Arr checks the web app's feed once a minute and pushes "*Title* is ready to watc
 new item in Arrived and "*Title* needs you" for each new item in Needs you, as an encrypted
 (RFC 8291 `aes128gcm`) message with a VAPID (RFC 8292) `Authorization` header. The message is
 `{"title", "body", "url"}`. The first pass after the feature is first used only records what
-is there. A subscription the push service answers `404` or `410` for is dropped. The service
-worker is served at `/app/sw.js` (scope `/app/`).
+is there. A subscription the push service answers `404` or `410` for is dropped. A message that
+could not be delivered (no connection, `408`, `429` or a server error) is tried again after 1, 5
+and 15 minutes, then 1, 3 and 6 hours, while the feed still shows its item; any other refusal is
+final. The service worker is served at `/app/sw.js` (scope `/app/`).
+
+A subscription lasts as long as the sign-in it was sent with. Signing out drops it at once; when
+the session expires, or its address is taken off `allowed_emails` (and Arr restarted), nothing
+more is sent to it and it is dropped at the next pass. Other devices of the same person are not
+affected. At each start the web app sends the subscription its browser still has, so
+notifications go on after signing in again.
 
 ### Update, app settings and health
 
