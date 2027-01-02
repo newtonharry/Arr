@@ -80,8 +80,6 @@ jobs:
   windows:
     runs-on: windows-2025
     steps:
-      # Keep LF line endings: tests compare files byte for byte.
-      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - name: Install Rust and FFmpeg
         run: |
