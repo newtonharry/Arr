@@ -4,8 +4,11 @@
 
 use crate::plan::{Plan, PlanState};
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SCHEMA: &str = r#"
@@ -308,10 +311,56 @@ fn ensure_column(c: &Connection, table: &str, column: &str, decl: &str) -> Resul
     Ok(())
 }
 
+/// The schema version the database records: none in a new one, an error for one this build
+/// does not know.
+fn schema_version(c: &Connection) -> Result<Option<String>> {
+    // (a query, not `table_exists`: that can answer from what this connection read before)
+    let created: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !created {
+        return Ok(None);
+    }
+    let version: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(v) = &version
+        && !["1", "2", SCHEMA_VERSION].contains(&v.as_str())
+    {
+        bail!("state database schema {v} is not supported by this build");
+    }
+    Ok(version)
+}
+
+/// Whether another connection's write is in the way (also one since this one's snapshot).
+fn is_busy(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<rusqlite::Error>()
+        .and_then(|e| e.sqlite_error_code())
+        == Some(ErrorCode::DatabaseBusy)
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Rows written to `CATALOG_TABLES` through this connection.
+    catalog_writes: Arc<AtomicU64>,
 }
+
+/// What `library::load_index` reads, other than the grabs (see `library::index_source`).
+const CATALOG_TABLES: [&str; 6] = [
+    "media",
+    "seasons",
+    "episodes",
+    "files",
+    "file_targets",
+    "seeded_imports",
+];
 
 pub enum CreateOutcome {
     Created(Plan),
@@ -387,56 +436,71 @@ impl Store {
             crate::fsutil::write_new_private_file(path, b"")?;
         }
         crate::fsutil::check_private_file(path)?;
-        let conn =
+        let mut conn =
             Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Before anything changes, the journal mode included.
+        schema_version(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         // Page cache in KiB (SQLite's default is 2 MB per connection).
         conn.pragma_update(None, "cache_size", -1024)?;
+        // Takes the write lock only if there is something to write, so a database that is up to
+        // date opens while another process writes. If there is, and another holds the lock, it
+        // starts again once it has the lock itself.
+        let migrated = Self::migrate(conn.transaction()?);
+        if migrated.as_ref().is_err_and(is_busy) {
+            Self::migrate(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)?;
+        } else {
+            migrated?;
+        }
+        let catalog_writes = Arc::new(AtomicU64::new(0));
+        let writes = catalog_writes.clone();
+        conn.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if CATALOG_TABLES.contains(&table) {
+                writes.fetch_add(1, Ordering::Relaxed);
+            }
+        }))?;
+        Ok(Store {
+            conn: Arc::new(Mutex::new(conn)),
+            catalog_writes,
+        })
+    }
+
+    /// Creates or upgrades the tables, all or nothing: an error or a crash on the way leaves
+    /// the database as it was. Writes nothing when it is up to date.
+    fn migrate(conn: Transaction<'_>) -> Result<()> {
+        let version = schema_version(&conn)?;
         conn.execute_batch(SCHEMA)?;
-        let version: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut conn = conn;
         match version.as_deref() {
             None => {
-                let tx = conn.transaction()?;
-                tx.execute_batch(BINDINGS)?;
-                tx.execute_batch(EXECUTION)?;
-                tx.execute(
+                conn.execute_batch(BINDINGS)?;
+                conn.execute_batch(EXECUTION)?;
+                conn.execute(
                     "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
                     [SCHEMA_VERSION],
                 )?;
-                tx.commit()?;
             }
             Some(v @ ("1" | "2")) => {
-                // Migrate in place, in one transaction: keep every plan; schema 1 key
-                // bindings move into the bindings table; schema 3 adds execution tables.
-                let tx = conn.transaction()?;
+                // Migrate in place: keep every plan; schema 1 key bindings move into the
+                // bindings table; schema 3 adds execution tables.
                 if v == "1" {
-                    tx.execute_batch(BINDINGS)?;
-                    tx.execute(
+                    conn.execute_batch(BINDINGS)?;
+                    conn.execute(
                         "INSERT INTO idempotency_keys (key, fingerprint, plan_id, bound_at)
                          SELECT idempotency_key, COALESCE(request_fingerprint, ''), id, created_at
                          FROM plans WHERE idempotency_key IS NOT NULL",
                         [],
                     )?;
                 }
-                tx.execute_batch(EXECUTION)?;
-                tx.execute(
+                conn.execute_batch(EXECUTION)?;
+                conn.execute(
                     "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
                     [SCHEMA_VERSION],
                 )?;
-                tx.commit()?;
             }
-            Some(SCHEMA_VERSION) => {}
-            Some(other) => bail!("state database schema {other} is not supported by this build"),
+            Some(_) => {}
         }
         // Columns added within schema 3 after its first build (idempotent).
         ensure_column(&conn, "media", "monitor_new", "INTEGER NOT NULL DEFAULT 1")?;
@@ -555,6 +619,18 @@ impl Store {
             "supersedes",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        // Indexes for what the worker and the feed ask again and again (an older version keeps
+        // them up to date without knowing them). Each holds only rows that are few, or values
+        // that no longer change, so polling a download never touches them: executed plans still
+        // going; which grabs share a torrent; grabs leased to a submission or import; finished
+        // grabs by when they were imported or failed.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS plans_executing ON plans(state, created_at, id) WHERE state IN ('download_queued', 'download_started');
+            CREATE INDEX IF NOT EXISTS grabs_torrent ON grabs(info_hash);
+            CREATE INDEX IF NOT EXISTS grabs_leased ON grabs(lease_owner) WHERE lease_owner IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS grabs_imported ON grabs(imported_at) WHERE state = 'imported';
+            CREATE INDEX IF NOT EXISTS grabs_failed ON grabs(updated_at) WHERE state = 'failed';",
+        )?;
         // Sport schedules and follows (additive, `src/sport/data.rs`).
         crate::sport::data::create_tables(&conn)?;
         // Whether a listed copy's title says which part it is; a listing saved before this
@@ -565,9 +641,15 @@ impl Store {
             "part_established",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
-        Ok(Store {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        conn.commit()?;
+        Ok(())
+    }
+
+    /// Changes whenever the catalog may have: a row of it was written through this store (`c`
+    /// is its connection), or another connection wrote anything to the file.
+    pub fn catalog_version(&self, c: &Connection) -> Result<(u64, i64)> {
+        let others = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok((self.catalog_writes.load(Ordering::Relaxed), others))
     }
 
     /// Runs `f` on the single connection on a blocking thread (serialised by the mutex).
@@ -744,6 +826,26 @@ impl Store {
                 .map(|j| decode(j?))
                 .collect::<Result<Vec<_>>>()?;
             Ok((plans, total as u64))
+        })
+        .await
+    }
+
+    /// Executed plans whose downloads have not ended, at most `limit` per state: the same plans,
+    /// in the same order, as `list` gives for `download_queued` and then `download_started`.
+    pub async fn executing(&self, limit: u32) -> Result<Vec<Plan>> {
+        self.with(move |c| {
+            // The `IN` is the one of the index `plans_executing`, which SQLite then uses.
+            let mut stmt = c.prepare(
+                "SELECT plan_json FROM plans WHERE state IN ('download_queued', 'download_started') AND state = ?1
+                 ORDER BY created_at DESC, id DESC LIMIT ?2",
+            )?;
+            let mut plans = vec![];
+            for state in [PlanState::DownloadQueued, PlanState::DownloadStarted] {
+                for json in stmt.query_map(params![state.as_str(), limit], |r| r.get(0))? {
+                    plans.push(decode(json?)?);
+                }
+            }
+            Ok(plans)
         })
         .await
     }

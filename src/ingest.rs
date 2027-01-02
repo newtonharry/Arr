@@ -876,7 +876,7 @@ pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
     st.store
         .with(move |c| {
             c.execute(
-                "UPDATE grabs SET state = CASE WHEN last_error IS NULL THEN 'completed' ELSE 'import_blocked' END, lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE state = 'importing' AND lease_until <= ?1",
+                "UPDATE grabs SET state = CASE WHEN last_error IS NULL THEN 'completed' ELSE 'import_blocked' END, lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE active = 1 AND state = 'importing' AND lease_until <= ?1",
                 [n2],
             )?;
             Ok(())
@@ -889,7 +889,7 @@ pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
                 c,
                 // (finished downloads first: blocked imports being tried again, however many,
                 // never hold them up)
-                "state IN ('completed', 'import_blocked') AND next_attempt_at <= ?1 ORDER BY state = 'import_blocked', CASE state WHEN 'completed' THEN completed_at ELSE next_attempt_at END LIMIT 5",
+                "active = 1 AND state IN ('completed', 'import_blocked') AND next_attempt_at <= ?1 ORDER BY state = 'import_blocked', CASE state WHEN 'completed' THEN completed_at ELSE next_attempt_at END LIMIT 5",
                 &[&now_s],
             )
         })

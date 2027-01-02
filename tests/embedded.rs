@@ -254,13 +254,13 @@ async fn start(o: Opts) -> Emb {
     );
     write_managed_config(&dir, mock_addr, true, &extra);
     let (state, base, server) = serve(&dir).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     setup_managed(&base, &client).await;
     seed_standard_library(&base, &client, &movies, &tv, true).await;
     mock.lock().unwrap().log.clear();
     Emb {
         base,
-        client: reqwest::Client::new(),
+        client,
         state,
         server,
         dir,
@@ -404,8 +404,8 @@ impl Emb {
     }
 
     /// As `restart`, running `between` while nothing runs. The old process state is let go of
-    /// entirely, as a dead process would: its server, the client's pooled connections (each
-    /// holds the state) and the state itself, whose engine lock goes with it.
+    /// entirely, as a dead process would: its server (the client keeps no connection, which
+    /// would hold the state) and the state itself, whose engine lock goes with it.
     async fn restart_with(&mut self, graceful: bool, between: impl FnOnce()) {
         if graceful {
             self.engine().shutdown().await;
@@ -413,7 +413,6 @@ impl Emb {
             s.cancellation_token().cancel();
         }
         self.server.abort();
-        self.client = reqwest::Client::new();
         tokio::time::sleep(Duration::from_millis(300)).await;
         between();
         let (state, base, server) = serve(&self.dir).await;
@@ -1008,7 +1007,7 @@ async fn the_server_process_killed_mid_download_resumes_and_imports() {
     write_managed_config(&dir, mock_addr, false, &extra);
     {
         let (state, base, server) = serve(&dir).await;
-        setup_managed(&base, &reqwest::Client::new()).await;
+        setup_managed(&base, &http_client()).await;
         server.abort();
         drop(state);
     }
@@ -1052,7 +1051,7 @@ async fn the_server_process_killed_mid_download_resumes_and_imports() {
             .spawn()
             .unwrap()
     };
-    let http = reqwest::Client::new();
+    let http = http_client();
     let base = format!("http://127.0.0.1:{port}");
     let wait_up = || async {
         for _ in 0..200 {
@@ -1475,6 +1474,27 @@ async fn concurrent_controls_fabricate_no_bytes_and_seeding_time_accrues_below_a
         seeding1,
         "a diagnostics read records nothing"
     );
+    // At its share limit it is stopped once, also when two grabs of it ask in one call.
+    let h = hash.clone();
+    e.state
+        .store
+        .blocking(move |c| {
+            Ok(c.execute(
+                "UPDATE embedded_torrents SET seeding_time_limit = 0 WHERE info_hash = ?1",
+                [h],
+            )?)
+        })
+        .unwrap();
+    let twice = [hash.clone(), hash.to_ascii_uppercase()];
+    let states: Vec<String> = e
+        .engine()
+        .info(&twice)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.state)
+        .collect();
+    assert_eq!(states, ["pausedUP"]);
 }
 
 #[tokio::test]

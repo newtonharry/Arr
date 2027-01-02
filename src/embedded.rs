@@ -138,6 +138,13 @@ struct Delta {
     consistent: bool,
 }
 
+/// One torrent's reading, to be recorded.
+struct Reading {
+    hash: String,
+    delta: Delta,
+    finished: bool,
+}
+
 /// The increments from `prev`, the previous reading of the same live state (with its carry),
 /// to `cur`. A live state starts its counters at zero, so without a previous reading of it
 /// everything it counted is new. Seeding time accrues only between two readings that both
@@ -503,6 +510,35 @@ fn failure_kind(e: &anyhow::Error) -> String {
 
 fn io_failure(stage: &str, e: &std::io::Error) -> UpstreamError {
     unavailable(format_args!("{stage} failed (i/o: {:?})", e.kind()))
+}
+
+/// The record of one torrent.
+fn read_row(c: &rusqlite::Connection, hash: &str) -> anyhow::Result<Option<Row>> {
+    Ok(c.query_row(
+        "SELECT name, category, tags, save_path, output_folder, multi_file, ratio_limit, seeding_time_limit, uploaded, downloaded, seeding_secs, counters_valid, removed_at IS NOT NULL, verified_at IS NOT NULL, verify_error, admitted_at IS NOT NULL FROM embedded_torrents WHERE info_hash = ?1",
+        [hash],
+        |r| {
+            Ok(Row {
+                name: r.get(0)?,
+                category: r.get(1)?,
+                tags: r.get(2)?,
+                save_path: r.get(3)?,
+                output_folder: r.get(4)?,
+                multi_file: r.get(5)?,
+                ratio_limit: r.get(6)?,
+                seeding_time_limit: r.get(7)?,
+                uploaded: r.get(8)?,
+                downloaded: r.get(9)?,
+                seeding_secs: r.get(10)?,
+                counters_valid: r.get(11)?,
+                removed: r.get(12)?,
+                verified: r.get(13)?,
+                verify_error: r.get(14)?,
+                admitted: r.get(15)?,
+            })
+        },
+    )
+    .optional()?)
 }
 
 fn db_failure(e: anyhow::Error) -> UpstreamError {
@@ -1013,9 +1049,7 @@ impl Embedded {
                 it.map(|(_, t)| (t.info_hash().as_string(), t.clone()))
                     .collect()
             });
-            for (hash, h) in handles {
-                let _ = self.observe(session, &hash, &h).await;
-            }
+            let _ = self.observe(session, handles).await;
             session.stop().await;
         }
         let checks = std::mem::take(&mut *self.checks.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1098,33 +1132,7 @@ impl Embedded {
     async fn row(&self, hash: &str) -> Result<Option<Row>, UpstreamError> {
         let h = hash.to_string();
         self.store
-            .with(move |c| {
-                Ok(c.query_row(
-                    "SELECT name, category, tags, save_path, output_folder, multi_file, ratio_limit, seeding_time_limit, uploaded, downloaded, seeding_secs, counters_valid, removed_at IS NOT NULL, verified_at IS NOT NULL, verify_error, admitted_at IS NOT NULL FROM embedded_torrents WHERE info_hash = ?1",
-                    [&h],
-                    |r| {
-                        Ok(Row {
-                            name: r.get(0)?,
-                            category: r.get(1)?,
-                            tags: r.get(2)?,
-                            save_path: r.get(3)?,
-                            output_folder: r.get(4)?,
-                            multi_file: r.get(5)?,
-                            ratio_limit: r.get(6)?,
-                            seeding_time_limit: r.get(7)?,
-                            uploaded: r.get(8)?,
-                            downloaded: r.get(9)?,
-                            seeding_secs: r.get(10)?,
-                            counters_valid: r.get(11)?,
-                            removed: r.get(12)?,
-                            verified: r.get(13)?,
-                            verify_error: r.get(14)?,
-                            admitted: r.get(15)?,
-                        })
-                    },
-                )
-                .optional()?)
-            })
+            .with(move |c| read_row(c, &h))
             .await
             .map_err(db_failure)
     }
@@ -1496,6 +1504,8 @@ impl Embedded {
         let hs = hash.to_ascii_lowercase();
         let (ratio, minutes) = (ratio.unwrap_or(-2.0), minutes.unwrap_or(-2));
         let (any_ratio, any_minutes) = (self.cfg.ratio_limit, self.cfg.seeding_time_limit_minutes);
+        // (not between the reading of its limits and its stop at them)
+        let ops = self.ops.lock().await;
         let stopped: Option<bool> = self
             .store
             .with(move |c| {
@@ -1533,6 +1543,7 @@ impl Embedded {
             })
             .await
             .map_err(db_failure)?;
+        drop(ops);
         if stopped == Some(true) {
             self.resume(hash).await?;
         }
@@ -1543,15 +1554,15 @@ impl Embedded {
     pub async fn info(&self, hashes: &[String]) -> Result<Vec<TorrentInfo>, UpstreamError> {
         let session = self.start().await?;
         let _ops = self.ops.lock().await;
-        let mut out = vec![];
-        for hash in hashes {
-            let hash = hash.to_ascii_lowercase();
-            let Some(h) = self.handle(&session, &hash) else {
-                continue;
-            };
-            out.push(self.observe(&session, &hash, &h).await?);
-        }
-        Ok(out)
+        // Once each: two grabs can share a torrent, and one reading must not stop it twice.
+        let mut asked = HashSet::new();
+        let torrents = hashes
+            .iter()
+            .map(|hash| hash.to_ascii_lowercase())
+            .filter(|hash| asked.insert(hash.clone()))
+            .filter_map(|hash| self.handle(&session, &hash).map(|h| (hash, h)))
+            .collect();
+        self.observe(&session, torrents).await
     }
 
     /// Observes every complete torrent that is seeding, so that its share limit holds also when
@@ -1564,24 +1575,41 @@ impl Embedded {
         let _ops = self.ops.lock().await;
         let all: Vec<Arc<ManagedTorrent>> =
             session.with_torrents(|it| it.map(|(_, t)| t.clone()).collect());
-        for h in all {
-            let stats = h.stats();
-            if stats.finished && matches!(stats.state, TorrentStatsState::Live) {
-                self.observe(session, &h.info_hash().as_string(), &h)
-                    .await?;
-            }
-        }
+        let seeding = all
+            .into_iter()
+            .filter(|h| {
+                let stats = h.stats();
+                stats.finished && matches!(stats.state, TorrentStatsState::Live)
+            })
+            .map(|h| (h.info_hash().as_string(), h))
+            .collect();
+        self.observe(session, seeding).await?;
         Ok(())
     }
 
-    /// One observation (callers hold `ops`): counters recorded from one reading of one live
-    /// state, the share limit enforced, the client view built.
+    /// One observation of each torrent (callers hold `ops`): counters recorded from one reading
+    /// of one live state, all in one commit, then the share limits enforced and the client
+    /// views built.
     async fn observe(
         &self,
         session: &Arc<Session>,
-        hash: &str,
-        h: &Arc<ManagedTorrent>,
-    ) -> Result<TorrentInfo, UpstreamError> {
+        torrents: Vec<(String, Arc<ManagedTorrent>)>,
+    ) -> Result<Vec<TorrentInfo>, UpstreamError> {
+        let (readings, stats): (Vec<Reading>, Vec<TorrentStats>) = torrents
+            .iter()
+            .map(|(hash, h)| self.read_counters(hash, h))
+            .unzip();
+        let rows = self.record_counters(readings).await?;
+        // One that fails does not keep the rest from their share limits.
+        let mut out = vec![];
+        for (((hash, h), stats), row) in torrents.iter().zip(stats).zip(rows) {
+            out.push(self.settle(session, hash, h, &stats, row).await);
+        }
+        out.into_iter().collect()
+    }
+
+    /// One reading of the torrent's live state, and what it adds to the lifetime counters.
+    fn read_counters(&self, hash: &str, h: &ManagedTorrent) -> (Reading, TorrentStats) {
         let stats = h.stats();
         // The counters come from this owned live state only, never paired with another one.
         let live = h.live();
@@ -1628,16 +1656,24 @@ impl Embedded {
                 }
             }
         };
-        let row = self
-            .record_counters(
-                hash,
-                d.uploaded,
-                d.fetched,
-                d.seeding_secs,
-                d.consistent,
-                stats.finished,
-            )
-            .await?;
+        let reading = Reading {
+            hash: hash.to_string(),
+            delta: d,
+            finished: stats.finished,
+        };
+        (reading, stats)
+    }
+
+    /// What follows from a recorded reading: the full piece check started, the share limit
+    /// enforced, the client view built.
+    async fn settle(
+        &self,
+        session: &Arc<Session>,
+        hash: &str,
+        h: &Arc<ManagedTorrent>,
+        stats: &TorrentStats,
+        row: Option<Row>,
+    ) -> Result<TorrentInfo, UpstreamError> {
         if let Some(r) = &row
             && stats.finished
             && !r.verified
@@ -1646,7 +1682,7 @@ impl Embedded {
             self.verify_later(hash, h, &r.output_folder).await;
         }
         let paused_by_limit = match &row {
-            Some(r) if self.limit_reached(r, &stats) => {
+            Some(r) if self.limit_reached(r, stats) => {
                 session
                     .pause(h)
                     .await
@@ -1670,7 +1706,7 @@ impl Embedded {
             }
             _ => false,
         };
-        Ok(self.client_view(hash, h, &stats, row.as_ref(), paused_by_limit))
+        Ok(self.client_view(hash, h, stats, row.as_ref(), paused_by_limit))
     }
 
     fn forget_unread(&self, hash: &str) {
@@ -1792,35 +1828,32 @@ impl Embedded {
         checks.push(handle);
     }
 
+    /// Adds the readings to the torrents' records in one commit, and returns the records.
     async fn record_counters(
         &self,
-        hash: &str,
-        up: u64,
-        down: u64,
-        secs: u64,
-        consistent: bool,
-        finished: bool,
-    ) -> Result<Option<Row>, UpstreamError> {
-        let h = hash.to_string();
-        let (up, down, secs) = (
-            i64::try_from(up).unwrap_or(i64::MAX),
-            i64::try_from(down).unwrap_or(i64::MAX),
-            i64::try_from(secs).unwrap_or(i64::MAX),
-        );
+        readings: Vec<Reading>,
+    ) -> Result<Vec<Option<Row>>, UpstreamError> {
+        let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
         self.store
             .with(move |c| {
                 let now = now_s();
-                c.execute(
-                    "UPDATE embedded_torrents SET uploaded = uploaded + ?2, downloaded = downloaded + ?3, seeding_secs = seeding_secs + ?4,
-                       counters_valid = counters_valid AND ?5, completed_at = CASE WHEN ?6 THEN COALESCE(completed_at, ?7) ELSE completed_at END,
-                       updated_at = ?7 WHERE info_hash = ?1 AND (?2 > 0 OR ?3 > 0 OR ?4 > 0 OR NOT ?5 OR (?6 AND completed_at IS NULL))",
-                    params![h, up, down, secs, consistent, finished, now],
-                )?;
-                Ok(())
+                let tx = c.transaction()?;
+                let mut rows = vec![];
+                for r in &readings {
+                    let d = &r.delta;
+                    tx.execute(
+                        "UPDATE embedded_torrents SET uploaded = uploaded + ?2, downloaded = downloaded + ?3, seeding_secs = seeding_secs + ?4,
+                           counters_valid = counters_valid AND ?5, completed_at = CASE WHEN ?6 THEN COALESCE(completed_at, ?7) ELSE completed_at END,
+                           updated_at = ?7 WHERE info_hash = ?1 AND (?2 > 0 OR ?3 > 0 OR ?4 > 0 OR NOT ?5 OR (?6 AND completed_at IS NULL))",
+                        params![r.hash, n(d.uploaded), n(d.fetched), n(d.seeding_secs), d.consistent, r.finished, now],
+                    )?;
+                    rows.push(read_row(&tx, &r.hash)?);
+                }
+                tx.commit()?;
+                Ok(rows)
             })
             .await
-            .map_err(db_failure)?;
-        self.row(hash).await
+            .map_err(db_failure)
     }
 
     fn ratio(r: &Row, stats: &TorrentStats) -> Option<f64> {
@@ -1998,7 +2031,7 @@ impl Embedded {
         let (session, h) = self.our_handle(hash).await?;
         let _ops = self.ops.lock().await;
         // Record what the live state counted before pausing ends it.
-        self.observe(&session, &hash.to_ascii_lowercase(), &h)
+        self.observe(&session, vec![(hash.to_ascii_lowercase(), h.clone())])
             .await?;
         if h.is_paused() {
             return Ok(());
@@ -2035,7 +2068,8 @@ impl Embedded {
         let Some(h) = self.handle(&session, &hash) else {
             return Ok(());
         };
-        self.observe(&session, &hash, &h).await?;
+        self.observe(&session, vec![(hash.clone(), h.clone())])
+            .await?;
         session
             .delete(TorrentIdOrHash::Hash(h.info_hash()), false)
             .await
@@ -2396,6 +2430,125 @@ mod tests {
             tv_category: None,
         };
         (Embedded::new(cfg.clone(), store.clone()), store, cfg)
+    }
+
+    #[tokio::test]
+    async fn readings_recorded_together_are_each_added_to_their_own_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (e, store, _) = quiet_engine(tmp.path());
+        store
+            .blocking(|c| {
+                for h in ["a", "b"] {
+                    c.execute(
+                        "INSERT INTO embedded_torrents (info_hash, name, category, tags, save_path, output_folder, multi_file, ratio_limit, seeding_time_limit, uploaded, added_at, updated_at)
+                         VALUES (?1, ?1, 'c', 't', '/', '/', 0, -2.0, -2, 100, 'x', 'x')",
+                        [h],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let reading = |hash: &str, n: u64, consistent: bool| Reading {
+            hash: hash.into(),
+            delta: Delta {
+                uploaded: n,
+                fetched: 2 * n,
+                seeding_secs: 3 * n,
+                carry_ms: 0,
+                consistent,
+            },
+            finished: false,
+        };
+        // A torrent without a record is left out of the sums, not of the answer.
+        let readings = vec![
+            reading("b", 5, true),
+            reading("gone", 9, true),
+            reading("a", 7, false),
+        ];
+        let rows = e.record_counters(readings).await.unwrap();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                r.as_ref().map(|r| {
+                    let sums = (r.uploaded, r.downloaded, r.seeding_secs);
+                    (r.name.as_str(), sums, r.counters_valid)
+                })
+            })
+            .collect();
+        let want = [
+            Some(("b", (105, 10, 15), true)),
+            None,
+            Some(("a", (107, 14, 21), false)),
+        ];
+        assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_that_cannot_be_stopped_does_not_keep_the_others_from_their_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (e, store, cfg) = quiet_engine(tmp.path());
+        let mut hashes = vec![];
+        for name in ["One.2025.1080p.WEB-DL.mkv", "Two.2025.1080p.WEB-DL.mkv"] {
+            let data: Vec<u8> = name.bytes().cycle().take(60_000).collect();
+            let t = crate::fixture::build_torrent(name, &[(name.into(), data.clone())]);
+            let (h, save) = (t.info_hash.clone(), cfg.save_path.clone());
+            let out = cfg.download_dir.to_string_lossy().into_owned();
+            store
+                .blocking(|c| {
+                    c.execute(
+                        "INSERT INTO embedded_torrents (info_hash, name, category, tags, save_path, output_folder, multi_file, ratio_limit, seeding_time_limit, admitted_at, added_at, updated_at)
+                         VALUES (?1, ?2, 'um-movies', 'unified-media', ?3, ?4, 0, -2.0, -2, 'x', 'x', 'x')",
+                        params![h, name, save, out],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            std::fs::write(cfg.download_dir.join(name), &data).unwrap();
+            let req = AddRequest {
+                payload: Payload::Torrent(t.torrent.clone()),
+                save_path: cfg.save_path.clone(),
+                category: "um-movies".into(),
+                tags: "unified-media".into(),
+                paused: false,
+                ratio_limit: None,
+                seeding_time_limit_minutes: None,
+                sequential: false,
+                first_last_piece: false,
+                content_layout: None,
+                select: None,
+            };
+            assert!(e.add(&req).await.unwrap());
+            hashes.push(t.info_hash);
+        }
+        let started = Instant::now();
+        while e
+            .info(&hashes)
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.state != "uploading")
+        {
+            assert!(started.elapsed() < Duration::from_secs(30), "never seeding");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        store
+            .blocking(|c| {
+                c.execute("UPDATE embedded_torrents SET seeding_time_limit = 0", [])?;
+                Ok(())
+            })
+            .unwrap();
+        // The first is read as running twice, so stopping it the second time fails.
+        let session = e.session().unwrap().clone();
+        let of = |h: &String| (h.clone(), e.handle(&session, h).unwrap());
+        let (one, two) = (&hashes[0], &hashes[1]);
+        let _ops = e.ops.lock().await;
+        let seen = e.observe(&session, vec![of(one), of(one), of(two)]).await;
+        let text = seen.unwrap_err().describe();
+        assert!(text.contains("pausing at the share limit"), "{text}");
+        assert!(
+            of(two).1.is_paused(),
+            "the next one still stops at its limit"
+        );
     }
 
     /// `(verify_token, verified, verify_error)` of a record.

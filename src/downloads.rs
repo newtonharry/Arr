@@ -1909,7 +1909,8 @@ pub async fn submit_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
     let now_s = ts(now);
     let due = st
         .store
-        .with(move |c| select(c, "state IN ('queued', 'unconfirmed') AND next_attempt_at <= ?1 ORDER BY created_at LIMIT 20", &[&now_s]))
+        // (those awaiting an answer first: they can hold the slots the queued ones wait for)
+        .with(move |c| select(c, "active = 1 AND state IN ('queued', 'unconfirmed') AND next_attempt_at <= ?1 ORDER BY state = 'queued', created_at, rowid LIMIT 20", &[&now_s]))
         .await?;
     retry_late_adds(st, &qb, now).await?;
     let mut confirmed = 0;
@@ -2579,7 +2580,10 @@ pub async fn poll(
             }
         }
     }
-    let unobserved = unanswered_time(st, now).await?;
+    let clocks = grabs
+        .iter()
+        .any(|g| g.stalled_since.is_some() || g.problem_since.is_some());
+    let unobserved = unanswered_time(st, now, clocks).await?;
     let post = st.current().map(|l| {
         let m = client_policy(st, &l.settings, MediaKind::Movie)
             .ok()
@@ -2686,7 +2690,8 @@ pub async fn poll(
         update(
             st,
             &g.id,
-            "UPDATE grabs SET progress = ?2, client_state = ?3, client_name = ?4, last_progress = ?2, stalled_since = ?5, problem_since = ?6, absent_since = NULL, updated_at = ?7 WHERE id = ?1",
+            "UPDATE grabs SET progress = ?2, client_state = ?3, client_name = ?4, last_progress = ?2, stalled_since = ?5, problem_since = ?6, absent_since = NULL, updated_at = ?7 WHERE id = ?1
+             AND (progress, client_state, client_name, last_progress, stalled_since, problem_since, absent_since) IS NOT (?2, ?3, ?4, ?2, ?5, ?6, NULL)",
             vec![
                 rusqlite::types::Value::Real(t.progress),
                 text(state.as_str()),
@@ -2769,7 +2774,7 @@ pub async fn poll(
             }
         }
     }
-    st.reload_index().await?;
+    st.refresh_index().await?;
     Ok(report)
 }
 
@@ -2777,8 +2782,15 @@ pub async fn poll(
 /// (an outage, or this process not running, which for the embedded engine means no engine
 /// either), returns how long: running stall clocks move forward by it, so that time never
 /// counts as time without progress. Zero otherwise.
-async fn unanswered_time(st: &AppState, now: OffsetDateTime) -> Result<Duration> {
+///
+/// The time of a poll is only needed later by a clock that runs already (`clocks`). One that
+/// starts in this poll has nothing to lose yet: counted from an older time, it starts again after
+/// the gap, as it should. So that there is an older time, a process keeps its first answer.
+async fn unanswered_time(st: &AppState, now: OffsetDateTime, clocks: bool) -> Result<Duration> {
     let missed = st.worker.client_answered();
+    if !missed && !clocks {
+        return Ok(Duration::ZERO);
+    }
     let at = ts(now);
     let prev = st
         .store

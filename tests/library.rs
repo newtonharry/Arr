@@ -277,6 +277,41 @@ async fn scans_reconcile_healthy_roots_and_change_nothing_on_unhealthy_ones() {
 }
 
 #[tokio::test]
+async fn a_scan_keeps_unchanged_files_and_completes_rows_without_size_or_time() {
+    let e = start_exec(ExecOptions::default()).await;
+    let rows = || -> Vec<(i64, Option<i64>, Option<i64>, bool)> {
+        e.state
+            .store
+            .blocking(|c| {
+                let mut stmt =
+                    c.prepare("SELECT id, size, mtime, present FROM files ORDER BY id")?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    };
+    rescan(&e).await;
+    let before = rows();
+    assert!(before.len() >= 3, "{before:?}");
+    assert!(before.iter().all(|r| r.1.is_some() && r.2.is_some()));
+    rescan(&e).await;
+    assert_eq!(rows(), before);
+    // Rows an older version or an import recorded without one or the other.
+    e.state
+        .store
+        .blocking(|c| {
+            c.execute("UPDATE files SET size = NULL WHERE id % 3 = 0", [])?;
+            c.execute("UPDATE files SET mtime = NULL WHERE id % 3 != 1", [])?;
+            Ok(())
+        })
+        .unwrap();
+    rescan(&e).await;
+    assert_eq!(rows(), before);
+}
+
+#[tokio::test]
 async fn scheduled_mass_missing_is_held_back_but_explicit_rescan_applies() {
     let e = start_exec(ExecOptions::default()).await;
     // "Scan Show" (TVDB 999200): twelve episodes, all on disk and owned.
@@ -308,6 +343,34 @@ async fn scheduled_mass_missing_is_held_back_but_explicit_rescan_applies() {
     assert_eq!(r[1]["status"], "ok");
     assert!(!owned(&e, "episode:tvdb:999200:1:7"));
     assert!(owned(&e, "episode:tvdb:999200:1:1"));
+}
+
+#[tokio::test]
+async fn a_file_replaced_in_place_counts_once_towards_the_mass_missing_guard() {
+    let e = start_exec(ExecOptions::default()).await;
+    // With the five episodes of the standard library: fifteen recorded files.
+    let path = |n| format!("Scan Show/Season 1/Scan.Show.S01E{n:02}.720p.HDTV.x264-GRP.mkv");
+    for n in 1..=10 {
+        write_media(&e.tv, &path(n), &mkv(1));
+    }
+    e.add("series:tvdb:999200").await;
+    let files = || -> i64 {
+        let sql = "SELECT COUNT(*) FROM files WHERE present = 1 AND media_id LIKE 'series:%'";
+        e.state
+            .store
+            .blocking(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+            .unwrap()
+    };
+    assert_eq!(files(), 15);
+    for n in 1..=5 {
+        write_media(&e.tv, &path(n), &mkv(2));
+    }
+    let report = arr::scan::scan(&e.state, time::OffsetDateTime::now_utc(), false)
+        .await
+        .unwrap();
+    let tv = &report[1];
+    assert_eq!((tv.status, tv.added, tv.retired), ("ok", 5, 5), "{tv:?}");
+    assert_eq!(files(), 15);
 }
 
 #[tokio::test]
@@ -853,4 +916,54 @@ async fn wanted_shows_search_schedules_where_there_are_any() {
             "{i}"
         );
     }
+}
+
+#[test]
+fn a_kept_test_clip_is_made_once_and_again_only_when_its_file_is_broken() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("clips");
+    let made = std::sync::atomic::AtomicUsize::new(0);
+    let clip = |dir: &Path| {
+        kept_clip(dir, "a", || {
+            made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            b"clip".to_vec()
+        })
+    };
+    let count = || made.load(std::sync::atomic::Ordering::SeqCst);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| assert_eq!(clip(&dir), b"clip"));
+        }
+    });
+    assert_eq!(count(), 1, "all four asked at the same time");
+
+    let good = std::fs::read(dir.join("a")).unwrap();
+    for (n, broken) in [&good[..good.len() - 1], &good[..5], b""]
+        .iter()
+        .enumerate()
+    {
+        std::fs::write(dir.join("a"), broken).unwrap();
+        assert_eq!(clip(&dir), b"clip");
+        assert_eq!(clip(&dir), b"clip");
+        assert_eq!(count(), 2 + n, "made again, and kept");
+    }
+
+    // A folder that can't be made costs the saving, not the test.
+    let file = tmp.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    assert_eq!(clip(&file.join("clips")), b"clip");
+}
+
+#[test]
+fn a_kept_test_clip_is_named_after_ffmpeg_and_its_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ffmpeg = tmp.path().join("ffmpeg");
+    std::fs::write(&ffmpeg, b"one").unwrap();
+    let args = |seconds| arr::fixture::video_args(seconds, 1920, 1080);
+    let name = clip_name(&ffmpeg, &args(1));
+    assert_eq!(clip_name(&ffmpeg, &args(1)), name);
+    assert_ne!(clip_name(&ffmpeg, &args(2)), name);
+    std::fs::write(&ffmpeg, b"another").unwrap();
+    assert_ne!(clip_name(&ffmpeg, &args(1)), name);
 }

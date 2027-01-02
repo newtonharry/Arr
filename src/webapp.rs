@@ -272,7 +272,7 @@ pub fn router(state: &Arc<AppState>, api: Router) -> Result<Router> {
     });
     // The notification pass; there is nothing to run it on outside a runtime.
     if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::spawn(push::run(push, web.api.clone(), web.token.clone()));
+        tokio::spawn(push::run(push, state.clone()));
     }
     Ok(
         Router::new()

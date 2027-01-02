@@ -103,6 +103,16 @@ pub fn generate_mkv(ffmpeg: &Path, out: &Path, seconds: u32) -> Result<Vec<u8>> 
     generate_video(ffmpeg, out, seconds, 1920, 1080)
 }
 
+/// What ffmpeg is told for the video `generate_video` makes, but for the file it writes.
+pub fn video_args(seconds: u32, width: u32, height: u32) -> Vec<String> {
+    let input = format!("color=c=0x1f3d5c:s={width}x{height}:r=1:d={seconds}");
+    ["-v", "error", "-y", "-f", "lavfi", "-i", &input]
+        .into_iter()
+        .chain(["-c:v", "mpeg4", "-q:v", "31", "-f", "matroska"])
+        .map(String::from)
+        .collect()
+}
+
 /// Generates a real playable video of the given size (1 fps solid colour, Matroska).
 pub fn generate_video(
     ffmpeg: &Path,
@@ -118,11 +128,7 @@ pub fn generate_video(
         bail!("fixture size must be 16x16 to 7680x4320");
     }
     let status = Command::new(ffmpeg)
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg(format!(
-            "color=c=0x1f3d5c:s={width}x{height}:r=1:d={seconds}"
-        ))
-        .args(["-c:v", "mpeg4", "-q:v", "31", "-f", "matroska"])
+        .args(video_args(seconds, width, height))
         .arg(out)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
