@@ -517,7 +517,7 @@ impl AppState {
         // is over: the plan may be cancelled, or another one made, during the search.
         let mut failure = None;
         for _ in 0..3 {
-            if !(executed && wants_replacement(&last.plan)) {
+            if !(executed && self.replaces(&last.plan, requested).await?) {
                 break;
             }
             let failed = Some(last.plan.id.clone());
@@ -595,7 +595,7 @@ impl AppState {
                 plan.state,
                 PlanState::ShadowPlanned | PlanState::ShadowPartial
             ) {
-            self.execute_plan(&plan.id, origin).await?
+            self.execute_plan(&plan.id, origin, false).await?
         } else {
             plan
         };
@@ -611,7 +611,7 @@ impl AppState {
         revisions: bool,
         now: OffsetDateTime,
     ) -> Result<(Plan, bool), ApiError> {
-        if wants_replacement(&plan) {
+        if self.replaces(&plan, plan.requested_target).await? {
             let a = self
                 .acquire_instead_of(
                     Some(plan.id),
@@ -628,6 +628,22 @@ impl AppState {
             .await
             .map_err(internal("request"))?;
         Ok((plan, false))
+    }
+
+    /// Whether another plan is to take the place of this executed one. Not while something of
+    /// it is on hold, which a person cancelled meanwhile: the request waits for that.
+    async fn replaces(&self, plan: &Plan, requested: MediaId) -> Result<bool, ApiError> {
+        if !wants_replacement(plan) {
+            return Ok(false);
+        }
+        let now = OffsetDateTime::now_utc();
+        let holds = self
+            .store
+            .with(move |c| library::holds(c, now))
+            .await
+            .map_err(internal("holds"))?;
+        let units = worker::units_of(&self.index(), requested, now);
+        Ok(units.iter().all(|u| !holds.contains_key(u)))
     }
 
     async fn track_request(&self, plan: &Plan, now: OffsetDateTime) -> anyhow::Result<()> {
@@ -716,6 +732,7 @@ impl AppState {
         &self,
         plan_id: &str,
         origin: &'static str,
+        ends_hold: bool,
     ) -> Result<Plan, ApiError> {
         let _guard = self.plans_lock.lock().await;
         let mut plan = self
@@ -743,6 +760,15 @@ impl AppState {
                     plan.state.as_str()
                 ),
             ));
+        }
+        // Once nothing refuses it, and before it fetches: what is cancelled while it does stays
+        // on hold.
+        if ends_hold {
+            let target = plan.target;
+            self.store
+                .with(move |c| library::end_hold(c, target))
+                .await
+                .map_err(internal("hold"))?;
         }
         let now = OffsetDateTime::now_utc();
         let mut grabs = vec![];
@@ -2713,7 +2739,7 @@ async fn add_title(st: &Arc<AppState>, body: AddBody, level: Option<&str>) -> Ap
                     let n = rfc3339(now);
                     let cmd = st
                         .store
-                        .with(move |c| worker::queue_command(c, "search", Some(scope), &n))
+                        .with(move |c| worker::ask_command(c, "search", Some(scope), &n))
                         .await
                         .map_err(internal("command"))?;
                     st.worker.notify.notify_one();
@@ -2723,6 +2749,10 @@ async fn add_title(st: &Arc<AppState>, body: AddBody, level: Option<&str>) -> Ap
                 }
             }
             other => {
+                st.store
+                    .with(move |c| library::end_hold(c, other))
+                    .await
+                    .map_err(internal("hold"))?;
                 let a = st.acquire(other, false, true, "automatic", now).await?;
                 v["plan"] = json!(a.plan);
             }
@@ -3529,6 +3559,12 @@ async fn create_plan_unit(st: Arc<AppState>, headers: HeaderMap, body: CreatePla
     if execute && let Some(why) = downloads::not_adopted(&st, &[canonical]) {
         return Err(ApiError::conflict(ErrorCode::NotAdopted, why));
     }
+    if execute {
+        st.store
+            .with(move |c| library::end_hold(c, canonical))
+            .await
+            .map_err(internal("hold"))?;
+    }
     let idem = key.map(|k| (k, fingerprint));
     if !canonical_body.replan {
         // Returning the active plan still binds a new key to it (atomically).
@@ -3607,7 +3643,7 @@ async fn execute_created(
         plan.state,
         PlanState::ShadowPlanned | PlanState::ShadowPartial
     ) {
-        st.execute_plan(&plan.id, "automatic").await?
+        st.execute_plan(&plan.id, "automatic", false).await?
     } else {
         plan
     };
@@ -3672,7 +3708,7 @@ async fn cancel_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> A
 async fn execute_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> ApiResult {
     let id = plan_id(p)?;
     to_the_end(&st.clone(), "plan execution", async move {
-        let plan = st.execute_plan(&id, "automatic").await?;
+        let plan = st.execute_plan(&id, "automatic", true).await?;
         let (plan, _) = st
             .settle_execution(plan, false, OffsetDateTime::now_utc())
             .await?;
@@ -3721,6 +3757,11 @@ async fn grab(State(st): St, ApiJson(body): ApiJson<GrabBody>) -> ApiResult {
     )
     .await
     .map_err(|e| enqueue_error(e, &provider))?;
+    let units = g.units();
+    st.store
+        .with(move |c| units.iter().try_for_each(|u| library::end_hold(c, *u)))
+        .await
+        .map_err(internal("hold"))?;
     created(json!({ "grab": grab_json(&st, &g).await }))
 }
 
@@ -4031,11 +4072,20 @@ async fn command_create(State(st): St, ApiJson(body): ApiJson<CommandBody>) -> A
         ));
     }
     st.loaded()?;
+    // (holds are stored under a show's own id, which may not be the one it was asked by)
+    let index = st.index();
+    let own = |k: SeriesKey| index.series(k).and_then(|s| s.id.series_key()).unwrap_or(k);
+    let media = media.map(|m| match m {
+        MediaId::Series(k) => MediaId::Series(own(k)),
+        MediaId::Season(k, s) => MediaId::Season(own(k), s),
+        MediaId::Episode(k, s, e) => MediaId::Episode(own(k), s, e),
+        other => other,
+    });
     let (name, now) = (body.name.clone(), rfc3339(OffsetDateTime::now_utc()));
     let (id, cmd) = st
         .store
         .with(move |c| {
-            let id = worker::queue_command(c, &name, media, &now)?;
+            let id = worker::ask_command(c, &name, media, &now)?;
             Ok((id.clone(), worker::get_command(c, &id)?))
         })
         .await

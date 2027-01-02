@@ -861,7 +861,10 @@ Queue actions:
   - When another download uses the same torrent (it is going, or it finished and is still
     seeding or kept), the torrent and its data stay whatever `remove` says. Only this download
     is cancelled, and `cleanup.detail` says why.
-  - Without `research`, the targets wait 24 h before an automatic search.
+  - Without `research`, the targets wait 24 h before an automatic search. That includes a
+    `search` command that is waiting out an outage (it skips them and lists them in
+    `result.held`) and the retries of a request (it waits until the hold is over). Asking for
+    one of them again ends its wait.
 - **`POST /api/v1/queue/{id}/retry`** answers with an `action`:
   - `reimport` for `import_blocked`;
   - `resubmit` for pending submissions;
@@ -896,14 +899,19 @@ Queue actions:
   - `poll_downloads`, `cleanup_downloads`;
   - `plex_refresh` (needs a media_id).
 
-  Commands are leased, retried up to 3 times on outages, and requeued after a restart.
+  Commands are leased, tried up to 3 times when they fail, and requeued after a restart.
+  `search` and `search_missing` outlive an outage: they stay `queued` and are tried again after
+  a growing wait (1 minute, doubling to at most an hour; `result.next_attempt_at`) until
+  `request_expiry_days` after they were asked for. Posting the same command again tries it at
+  once. A unit that met an outage goes after the others.
   Follow them with `GET /api/v1/commands` and `GET /api/v1/commands/{id}` (`state`, `result`).
 - **`GET /api/v1/system/tasks`** shows each scheduled task (`downloads`, `rss_sync`,
   `requests`, `refresh_metadata`, `rescan`, `prune`, `bin`, `sports`) with its last start, finish, status and
   result, and its next run.
 - **`GET /api/v1/requests`** lists explicit requests that are still owed something: a wanted
   unit was unplanned, or its candidate was refused and no active download covers it. It shows
-  attempts, next attempt, expiry, `last_result` (e.g. `download_queued: partially queued
+  attempts, next attempt (an outage counts no attempt, but waits longer the longer it lasts, at
+  most 6 hours), expiry, `last_result` (e.g. `download_queued: partially queued
   (invalid_payload)`) and state (`active`, `satisfied` or `expired`).
 - **`GET /api/v1/rss`** shows the feeds (RSS-enabled imported indexers and their
   categories), per-indexer state (`last_success_at`, `newest_published_at`, `failures`,

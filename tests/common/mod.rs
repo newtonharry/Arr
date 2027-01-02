@@ -103,6 +103,10 @@ pub struct MockState {
     pub tvmaze_extra: HashMap<String, Vec<Value>>,
     /// TMDB movie details overriding the built-in ones, per id.
     pub tmdb_movies: HashMap<String, Value>,
+    /// TMDB movie ids whose details answer HTTP 500.
+    pub tmdb_failing: Vec<String>,
+    /// When set, each TMDB details request notifies the first, then waits for the second.
+    pub tmdb_held: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     /// Entries of TVmaze's `schedule/web`, answered for every date.
     pub schedule: Vec<Value>,
     /// The `date` of each `schedule/web` request.
@@ -764,6 +768,14 @@ async fn tmdb_details(
 ) -> Response {
     if !tmdb_authorized(&headers, &q) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let held = m.lock().unwrap().tmdb_held.clone();
+    if let Some((asked, answer)) = held {
+        asked.notify_one();
+        answer.notified().await;
+    }
+    if m.lock().unwrap().tmdb_failing.contains(&id) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let found = m.lock().unwrap().tmdb_movies.get(&id).cloned();
     if let Some(v) = found {
@@ -1638,6 +1650,8 @@ pub async fn start_mock() -> (SocketAddr, Mock) {
         plex_browse_fixed: None,
         tvmaze_extra: HashMap::new(),
         tmdb_movies: HashMap::new(),
+        tmdb_failing: vec![],
+        tmdb_held: None,
         schedule: vec![],
         schedule_dates: vec![],
         schedule_fail: false,
@@ -1931,6 +1945,8 @@ pub struct ExecOptions {
     pub categories: Option<(&'static str, &'static str)>,
     /// `[automation] stall_timeout_minutes` (default: the configuration's default).
     pub stall_timeout_minutes: Option<u64>,
+    /// `[automation] request_retry_minutes` (default: the configuration's default).
+    pub request_retry_minutes: Option<u64>,
     /// Managed: add the standard titles (see `seed_library`) before the test starts.
     pub library: bool,
     /// Managed: configure `[plex]` against the mock (the default stack has it).
@@ -1979,6 +1995,7 @@ impl Default for ExecOptions {
             tmdb: false,
             categories: None,
             stall_timeout_minutes: None,
+            request_retry_minutes: None,
             library: true,
             plex: true,
             execution: true,
@@ -2309,7 +2326,7 @@ fn managed_config(
          {indexer}{tvmaze}{tmdb}{sports}{execution}\
          [migration]\nmode = \"coexistence\"\n\
          [library]\nmovies = '{movies}'\ntv = '{tv}'\nsample_detection = {sample}\nprobe_timeout_secs = 30\n{library_extra}\
-         [automation]\npoll_seconds = 3600\n{stall}\
+         [automation]\npoll_seconds = 3600\n{stall}{request_retry}\
          {plex}{extra}",
         timeout = if o.server_extra.contains("request_timeout_secs") {
             ""
@@ -2325,6 +2342,10 @@ fn managed_config(
         stall = o
             .stall_timeout_minutes
             .map(|m| format!("stall_timeout_minutes = {m}\n"))
+            .unwrap_or_default(),
+        request_retry = o
+            .request_retry_minutes
+            .map(|m| format!("request_retry_minutes = {m}\n"))
             .unwrap_or_default(),
     )
 }

@@ -257,7 +257,9 @@ before confirmation) and `imported`. A movie that is not available is blocked
   `autoRedownloadFailed` and `autoRedownloadFailedFromInteractiveSearch` policies.
 - Explicit requests whose plan left wanted units unplanned are remembered and retried with
   doubling backoff (default first retry 60 min, at most daily, expiring after 14 days) until
-  satisfied. Searches the worker runs always bypass the search cache.
+  satisfied. A retry that ends in an error counts like one that found nothing; an outage counts
+  no attempt and waits as long again as the retry has been due (at least the first delay, but
+  never more than 6 h). Searches the worker runs always bypass the search cache.
 
 ## Downloads
 
@@ -316,7 +318,8 @@ targets) until it is imported, failed, cancelled or released.
   queued. An incomplete torrent is stopped.
 - **User actions:** pause/resume (our torrent only); cancel (keep by default; remove the
   torrent; or remove torrent and data); retry (re-import, resubmit, re-evaluate cleanup, or
-  search for an alternative). After a cancel, automatic searches of its targets wait 24 h.
+  search for an alternative). After a cancel, automatic searches of its targets wait 24 h,
+  also those already waiting for a retry, unless a person asks for them again.
 
 ## Completed-download import
 
@@ -438,10 +441,12 @@ The worker is one loop per process. It wakes on a notification or every `poll_se
 pass:
 
 1. runs up to 4 queued commands. Commands are leased, and a batched command continues in
-   later passes, so user requests never starve;
+   later passes, so user requests never starve. A search command that meets an outage waits
+   (1 minute, doubling to an hour) and goes on with the units it had not searched;
 2. runs the downloads pass: submit, poll, import, cleanup, plan states;
 3. runs due tasks: `rss_sync`, `requests`, `refresh_metadata` (fresh TVmaze episode
-   lists and TMDB movie release evidence, 25 items per run each), `rescan`, `prune`, `bin`,
+   lists and TMDB movie release evidence, 25 items per run each, those asked about longest ago
+   first, whether or not that succeeded), `rescan`, `prune`, `bin`,
    and last `sports` (every 15 minutes it looks at which followed sport leagues are due; it
    never fails the pass and stops early when the schedule source is failing).
 

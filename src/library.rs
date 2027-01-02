@@ -9,7 +9,9 @@
 //! the item => missing; else the snapshot's own flag; else unknown (snapshot series without
 //! per-episode data). Metadata refreshes never set ownership.
 
-use crate::catalog::{AltTitle, Catalog, CatalogIndex, Episode, FileEvidence, Movie, Series};
+use crate::catalog::{
+    AltTitle, Catalog, CatalogIndex, Episode, FileEvidence, Movie, SeasonInfo, Series,
+};
 use crate::ids::{MediaId, SeriesKey};
 use crate::import::rfc3339;
 use crate::quality::Quality;
@@ -17,7 +19,7 @@ use crate::release::Revision;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use time::OffsetDateTime;
 
 /// `episode:<ns>:<id>:<season>:<episode>` for a series id.
@@ -150,7 +152,7 @@ pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
     let mut movies = vec![];
     let mut series = vec![];
     let mut stmt = c.prepare(
-        "SELECT id, kind, data, monitored, managed, origin, scanned_at, adopted_at IS NOT NULL, native_specials, metadata_hold FROM media ORDER BY id",
+        "SELECT id, kind, data, monitored, managed, origin, scanned_at, adopted_at IS NOT NULL, native_specials, metadata_hold, monitor_new FROM media ORDER BY id",
     )?;
     // One row at a time: the stored JSON of the whole catalog is never held at once.
     let mut rows = stmt.query([])?;
@@ -165,6 +167,7 @@ pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
         let adopted: bool = r.get(7)?;
         let specials: i64 = r.get(8)?;
         let hold: Option<String> = r.get(9)?;
+        let follows_new: bool = r.get(10)?;
         let acquisition = crate::catalog::acquisition_state(managed, &origin, adopted);
         // Effective monitoring: only what this server acquires, i.e. adopted items.
         let acquiring = managed && acquisition == "adopted";
@@ -223,6 +226,33 @@ pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            // A season of the episode list that the title's own record does not name (a show
+            // added here, or a season that appeared later) has its flag too. One without any
+            // listed episode is left out: nothing is known about it. Following a show again
+            // leaves the flag of a season that is over as it was; while the show is followed,
+            // such a season counts as monitored when every episode of it is (named in the
+            // title's record or not).
+            let listed: BTreeSet<u16> = eps.iter().map(|(e, _)| e.season).collect();
+            for n in listed {
+                let whole = || {
+                    eps.iter()
+                        .filter(|(e, _)| e.season == n)
+                        .all(|(e, _)| e.monitored)
+                };
+                if let Some(flag) = season_monitor.get(&(id.clone(), n)) {
+                    let monitored = *flag || s.monitored && follows_new && whole();
+                    match s.seasons.iter_mut().find(|x| x.number == n) {
+                        Some(season) => season.monitored = monitored,
+                        None => s.seasons.push(SeasonInfo {
+                            number: n,
+                            monitored,
+                            episode_file_count: None,
+                            episode_count: None,
+                            total_episode_count: None,
+                        }),
+                    }
+                }
+            }
             if !eps.is_empty() {
                 let list = eps
                     .into_iter()
@@ -564,10 +594,10 @@ pub fn set_monitored(
                 params![sid, s, monitored],
             )?;
             tx.execute(
-                "UPDATE episodes SET monitored = ?3 WHERE series_id = ?1 AND season = ?2",
+                "UPDATE episodes SET monitored = ?3 WHERE series_id = ?1 AND season = ?2 AND EXISTS (SELECT 1 FROM media WHERE id = ?1 AND managed = 1)",
                 params![sid, s, monitored],
             )?;
-            if monitored {
+            if monitored && n > 0 {
                 tx.execute("UPDATE media SET monitored = 1 WHERE id = ?1", [&sid])?;
             }
             n
@@ -575,7 +605,7 @@ pub fn set_monitored(
         MediaId::Episode(k, s, e) => {
             let sid = MediaId::Series(k).to_string();
             let n = tx.execute(
-                "UPDATE episodes SET monitored = ?4 WHERE series_id = ?1 AND season = ?2 AND number = ?3",
+                "UPDATE episodes SET monitored = ?4 WHERE series_id = ?1 AND season = ?2 AND number = ?3 AND EXISTS (SELECT 1 FROM media WHERE id = ?1 AND managed = 1)",
                 params![sid, s, e, monitored],
             )?;
             if monitored && n > 0 {
@@ -1360,7 +1390,7 @@ pub fn wanted(
 }
 
 /// Records a search attempt for targets: success (something grabbed) resets backoff;
-/// otherwise the next attempt waits `backoff`.
+/// otherwise the next attempt waits `backoff`. A hold set during the search stays.
 pub fn record_search(
     c: &Connection,
     targets: &[MediaId],
@@ -1373,7 +1403,7 @@ pub fn record_search(
         match *t {
             MediaId::Episode(k, s, e) => {
                 c.execute(
-                    "UPDATE episodes SET last_search_at = ?4, next_search_at = ?5, search_failures = CASE WHEN ?6 THEN search_failures + 1 ELSE 0 END
+                    "UPDATE episodes SET last_search_at = ?4, next_search_at = CASE WHEN next_search_at > ?4 THEN next_search_at ELSE ?5 END, search_failures = CASE WHEN ?6 THEN search_failures + 1 ELSE 0 END
                      WHERE series_id = ?1 AND season = ?2 AND number = ?3",
                     params![MediaId::Series(k).to_string(), s, e, now, next, failed],
                 )?;
@@ -1382,12 +1412,67 @@ pub fn record_search(
             MediaId::Event(_) => {}
             other @ (MediaId::Movie { .. } | MediaId::Series(_) | MediaId::Season(..)) => {
                 c.execute(
-                    "UPDATE media SET last_search_at = ?2, next_search_at = ?3, search_failures = CASE WHEN ?4 THEN search_failures + 1 ELSE 0 END WHERE id = ?1",
+                    "UPDATE media SET last_search_at = ?2, next_search_at = CASE WHEN next_search_at > ?2 THEN next_search_at ELSE ?3 END, search_failures = CASE WHEN ?4 THEN search_failures + 1 ELSE 0 END WHERE id = ?1",
                     params![other.to_string(), now, next, failed],
                 )?;
             }
         }
     }
+    Ok(())
+}
+
+/// Every unit an automatic search leaves alone at `now` (see `hold_search`), and until when.
+pub fn holds(c: &Connection, now: OffsetDateTime) -> Result<HashMap<MediaId, String>> {
+    let now = now_s(now);
+    let mut out = HashMap::new();
+    let mut stmt = c.prepare("SELECT id, next_search_at FROM media WHERE next_search_at > ?1")?;
+    for row in stmt.query_map([&now], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
+        let (id, until) = row?;
+        if let Ok(id) = id.parse() {
+            out.insert(id, until);
+        }
+    }
+    let mut stmt = c.prepare(
+        "SELECT series_id, season, number, next_search_at FROM episodes WHERE next_search_at > ?1",
+    )?;
+    for row in stmt.query_map([&now], |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })? {
+        let (series, season, number, until) = row?;
+        if let Ok(series) = series.parse() {
+            out.insert(episode_id(series, season, number), until);
+        }
+    }
+    Ok(out)
+}
+
+/// Ends the holds on a title, a season or an episode: a person asked for it again. A request
+/// that waited for one of them is due again (and waits on if something else of it is held).
+pub fn end_hold(c: &Connection, scope: MediaId) -> Result<()> {
+    let (title, season, number) = match scope {
+        MediaId::Episode(k, s, e) => (MediaId::Series(k), Some(s), Some(e)),
+        MediaId::Season(k, s) => (MediaId::Series(k), Some(s), None),
+        MediaId::Series(_) | MediaId::Movie { .. } => (scope, None, None),
+        MediaId::Event(_) => return Ok(()),
+    };
+    let title = title.to_string();
+    c.execute(
+        "UPDATE requests SET next_attempt_at = updated_at
+         WHERE state = 'active' AND media_id = ?1 AND next_attempt_at IN (
+           SELECT next_search_at FROM episodes
+           WHERE series_id = ?1 AND season = COALESCE(?2, season) AND number = COALESCE(?3, number)
+           UNION SELECT next_search_at FROM media WHERE id = ?1)",
+        params![title, season, number],
+    )?;
+    c.execute(
+        "UPDATE episodes SET next_search_at = NULL
+         WHERE series_id = ?1 AND season = COALESCE(?2, season) AND number = COALESCE(?3, number)",
+        params![title, season, number],
+    )?;
+    c.execute(
+        "UPDATE media SET next_search_at = NULL WHERE id = ?1 AND ?2 IS NULL",
+        params![title, season],
+    )?;
     Ok(())
 }
 
