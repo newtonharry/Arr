@@ -63,7 +63,7 @@ impl Sandbox {
         let (state, base) = serve(dir).await;
         add_movie_to(
             &base,
-            &reqwest::Client::new(),
+            &http_client(),
             603,
             "The Matrix",
             1999,
@@ -75,7 +75,7 @@ impl Sandbox {
         Sandbox {
             state,
             base,
-            client: reqwest::Client::new(),
+            client: http_client(),
             mock,
             mock_addr,
             downloads,

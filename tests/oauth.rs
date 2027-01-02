@@ -177,7 +177,7 @@ impl Env {
             port,
             base: format!("http://127.0.0.1:{port}"),
             server: None,
-            http: client(),
+            http: common::http_client_no_redirects(),
         };
         env.write_config(emails);
         env.start(listener);
@@ -219,7 +219,6 @@ impl Env {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port))
             .await
             .unwrap();
-        self.http = client();
         self.start(listener);
     }
 
@@ -382,15 +381,6 @@ impl Env {
 
 fn qs<K: AsRef<str>, V: AsRef<str>>(base: String, q: &[(K, V)]) -> String {
     Url::parse_with_params(&base, q).unwrap().to_string()
-}
-
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .pool_max_idle_per_host(0)
-        .build()
-        .unwrap()
 }
 
 fn param(u: &Url, k: &str) -> String {

@@ -1762,6 +1762,33 @@ pub fn load_local(path: &Path) -> config::RuntimeConfig {
     cfg
 }
 
+fn build_client(redirects: reqwest::redirect::Policy) -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(redirects)
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap()
+}
+
+/// The HTTP client of a test program's requests to the servers it starts: one for all its
+/// tests, as building one reads every CA certificate (15 ms of CPU). It keeps no connection:
+/// each test has its own runtime, and a restarted server listens on the same port.
+pub fn http_client() -> reqwest::Client {
+    static SHARED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| build_client(reqwest::redirect::Policy::default()))
+        .clone()
+}
+
+/// As `http_client`, but gives a redirect back instead of following it.
+pub fn http_client_no_redirects() -> reqwest::Client {
+    static SHARED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| build_client(reqwest::redirect::Policy::none()))
+        .clone()
+}
+
 /// Starts the API in-process on a loopback port against `dir` (already populated).
 pub async fn serve_dir(dir: &Path) -> String {
     let cfg = load_local(&dir.join("config.toml"));
@@ -2350,7 +2377,7 @@ async fn start_managed(o: ExecOptions) -> Exec {
     tokio::spawn(async move { axum::serve(listener, api::router(s2)).await.unwrap() });
     let e = Exec {
         base: format!("http://{addr}"),
-        client: reqwest::Client::new(),
+        client: http_client(),
         state,
         dir,
         downloads,

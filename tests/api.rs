@@ -773,7 +773,7 @@ async fn outage_and_partial_pagination() {
         .insert("The Matrix 1999".into(), matrix_releases());
     mock.lock().unwrap().mode = Mode::FailAfterFirstPage(500);
     let base = paged.base.clone();
-    let resp = reqwest::Client::new()
+    let resp = http_client()
         .get(format!("{base}/api/v1/media/movie:tmdb:603/releases"))
         .bearer_auth(TOKEN)
         .send()
@@ -791,7 +791,7 @@ async fn outage_and_partial_pagination() {
     // Full pagination: max_pages bounds the number of requests per query.
     mock.lock().unwrap().mode = Mode::Normal;
     mock.lock().unwrap().log.clear();
-    let resp = reqwest::Client::new()
+    let resp = http_client()
         .get(format!(
             "{base}/api/v1/media/movie:tmdb:603/releases?refresh=true"
         ))
@@ -813,7 +813,7 @@ async fn outage_and_partial_pagination() {
     assert!(v["counts"]["approved"].as_u64().unwrap() >= 1);
 
     // Plans keep the approved candidate and carry the same retrieval facts.
-    let resp = reqwest::Client::new()
+    let resp = http_client()
         .post(format!("{base}/api/v1/plans"))
         .bearer_auth(TOKEN)
         .json(&json!({ "media_id": "movie:tmdb:603" }))
@@ -1048,7 +1048,7 @@ async fn no_import_is_reported_not_ready() {
     })
     .await;
     let base = app.base.clone();
-    let c = reqwest::Client::new();
+    let c = http_client();
     let (s, v, _) = body(
         c.get(format!("{base}/api/v1/readiness"))
             .bearer_auth(TOKEN)
@@ -1115,7 +1115,7 @@ async fn concurrency_limit_and_request_deadline() {
     let slow = {
         let url = format!("{base}/api/v1/media/movie:tmdb:603/releases");
         tokio::spawn(async move {
-            reqwest::Client::new()
+            http_client()
                 .get(url)
                 .bearer_auth(TOKEN)
                 .send()
@@ -1125,7 +1125,7 @@ async fn concurrency_limit_and_request_deadline() {
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (s, v, _) = body(
-        reqwest::Client::new()
+        http_client()
             .get(format!("{base}/api/v1/capabilities"))
             .bearer_auth(TOKEN)
             .send()
@@ -1135,7 +1135,7 @@ async fn concurrency_limit_and_request_deadline() {
     .await;
     assert_eq!((s, v["error"]["code"].as_str()), (503, Some("overloaded")));
     let (s, _, _) = body(
-        reqwest::Client::new()
+        http_client()
             .get(format!("{base}/api/v1/health"))
             .send()
             .await

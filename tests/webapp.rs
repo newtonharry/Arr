@@ -26,13 +26,6 @@ struct Site {
     http: reqwest::Client,
 }
 
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
-}
-
 async fn serve(state: Arc<api::AppState>) -> Site {
     let (app, _stop) = api::app(state).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -40,7 +33,7 @@ async fn serve(state: Arc<api::AppState>) -> Site {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Site {
         base,
-        http: client(),
+        http: http_client_no_redirects(),
     }
 }
 
@@ -1726,7 +1719,7 @@ impl GoogleEnv {
             port,
             base: format!("http://127.0.0.1:{port}"),
             server: None,
-            http: client(),
+            http: http_client_no_redirects(),
         };
         env.start(emails, listener);
         (env, state)
@@ -1763,7 +1756,6 @@ impl GoogleEnv {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port))
             .await
             .unwrap();
-        self.http = client();
         self.start(emails, listener);
     }
 
