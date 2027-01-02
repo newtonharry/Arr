@@ -549,6 +549,46 @@ async fn a_wrong_download_is_asked_for_again_when_the_search_for_another_fails()
     assert_eq!(active_requests(&e).await, ["movie:tmdb:603"]);
 }
 
+#[tokio::test]
+async fn what_is_cancelled_while_its_season_is_fetched_is_not_fetched_again() {
+    const SEASON: &str = "season:tvdb:999005:2";
+    for by_id in [false, true] {
+        let e = patient().await;
+        two_episodes(&e);
+        let claimed = "Parity.Partial.S02E02.1080p.WEB-DL.x264-FAKE";
+        let inside = "Wrong.Show.S05E07.1080p.WEB-DL.x264-FAKE";
+        let files = vec![(format!("{inside}.mkv"), mkv(2))];
+        let (_, mut fake) = e.publish(claimed, inside, files, 0.05, false);
+        fake["seeders"] = json!(20); // (fetched last)
+        e.search_results("Parity Partial S02E02", vec![fake]);
+        e.add(SEASON).await;
+        let id = shadow_plan(&e, SEASON).await;
+        // The first episode is queued; the fetch of the second, which is wrong, is held.
+        let gate = hold_downloads(&e);
+        gate.notify_one();
+        let run = if by_id {
+            e.post(&format!("/api/v1/plans/{id}/execute"))
+        } else {
+            let body = json!({ "media_id": SEASON, "execute": true });
+            e.post("/api/v1/plans").json(&body)
+        };
+        let run = tokio::spawn(run.send());
+        wait_for("the second fetch", || fetched(&e) == 2).await;
+        let q = get(&e, "/api/v1/queue").await;
+        let first = q["items"][0]["id"].as_str().unwrap().to_string();
+        let (s, v) = post(&e, &format!("/api/v1/queue/{first}/cancel"), json!({})).await;
+        assert_eq!(s, 200, "{v}");
+        e.mock.lock().unwrap().download_gate = None;
+        gate.notify_one();
+        let v: Value = run.await.unwrap().unwrap().json().await.unwrap();
+        assert_eq!(v["plan"]["id"], id.as_str(), "{v}");
+        assert_eq!(fetched(&e), 2, "{v}");
+        let w = get(&e, "/api/v1/wanted?media_id=episode:tvdb:999005:2:1").await;
+        assert!(w["items"][0]["next_search_at"].is_string(), "{w}");
+        assert_eq!(active_requests(&e).await, [SEASON]);
+    }
+}
+
 // ------------------------------------------------------------------ during someone's search
 
 #[tokio::test]
