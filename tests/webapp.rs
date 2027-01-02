@@ -2595,6 +2595,49 @@ async fn a_new_arrival_is_pushed_once_to_each_device_and_a_gone_device_is_forgot
     assert_eq!(sent, 1);
 }
 
+/// The pass reads only a part of the feed: what it takes note of is all the home shows as
+/// arrived or needing the person, with a device to tell or without one.
+#[tokio::test]
+async fn a_pass_sees_the_same_news_as_the_home_with_no_device_too() {
+    arr::push::set_tick_for_tests(150);
+    let e = exec().await;
+    let now = arr::import::rfc3339(OffsetDateTime::now_utc());
+    e.state
+        .store
+        .blocking(move |c| {
+            for state in ["imported", "failed"] {
+                c.execute(
+                    "INSERT INTO grabs (id, media_id, target, release_ref, info_hash, title, category, save_path, remove_completed, remove_failed, origin, payload_kind, payload, state, active, next_attempt_at, created_at, updated_at, imported_at)
+                     VALUES (?1, 'movie:tmdb:603', 'movie:tmdb:603', ?1, ?1, 'A release', 'um-movies', '/d', 0, 0, 'automatic', 'magnet', x'00', ?1, 0, ?2, ?2, ?2, ?2)",
+                    [state, &now],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (s, feed, text) = e.json(e.get("/api/v1/feed")).await;
+    assert_eq!(s, 200, "{text}");
+    let shown = arr::push::items_from_feed(&feed).into_iter().map(|i| i.key);
+    let shown: std::collections::BTreeSet<String> = shown.chain(["__init".into()]).collect();
+    assert_eq!(shown.len(), 3, "one arrived, one needs you: {shown:?}");
+
+    let _site = serve(e.state.clone()).await;
+    let db = rusqlite::Connection::open(e.state.cfg.state_dir.join("web.sqlite")).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let noted = || -> std::collections::BTreeSet<String> {
+        let mut st = db.prepare("SELECT item FROM push_sent").unwrap();
+        let all = st.query_map([], |r| r.get(0)).unwrap();
+        all.map(Result::unwrap).collect()
+    };
+    for _ in 0..100 {
+        if noted().len() >= shown.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(noted(), shown);
+}
+
 // ------------------------------------------------------------------ update, settings and health
 
 const NEW_ROUTES: [(&str, &str); 5] = [
