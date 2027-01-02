@@ -863,14 +863,16 @@ async fn process(
                     grabs += 1;
                     report.grabbed += 1;
                     taken.extend(covers);
-                    marks.add(
+                    // At once, and apart from the others so that none of them can undo it: this is
+                    // what keeps a later sync from grabbing it again.
+                    let mut grabbed = Marks::default();
+                    grabbed.add(
                         &c.release,
                         "grabbed",
                         format!("grabbed as {}", g.id),
                         Some(g.id),
                     );
-                    // At once: this is what keeps a later sync from grabbing it again.
-                    marks.save(st, now).await?;
+                    grabbed.save(st, now).await?;
                 }
                 Err(EnqueueError::Refused(code, msg)) => {
                     let status = if matches!(code, "covers_queued" | "duplicate_torrent") {
