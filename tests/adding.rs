@@ -589,6 +589,30 @@ async fn what_is_cancelled_while_its_season_is_fetched_is_not_fetched_again() {
     }
 }
 
+#[tokio::test]
+async fn a_plan_that_is_refused_leaves_what_was_cancelled_on_hold() {
+    let e = patient().await;
+    two_episodes(&e);
+    e.add("season:tvdb:999005:2").await;
+    let id = shadow_plan(&e, "season:tvdb:999005:2").await;
+    // The first episode's download was cancelled, then the second one was stopped.
+    let change = "UPDATE episodes SET
+         next_search_at = CASE number WHEN 1 THEN '2100-01-01T00:00:00Z' END,
+         monitored = (number <> 2)
+         WHERE series_id = 'series:tvdb:999005' AND season = 2";
+    let n = e.state.store.blocking(|c| Ok(c.execute(change, [])?));
+    assert!(n.unwrap() >= 2);
+    e.state.reload_index().await.unwrap();
+    let (s, v) = post(&e, &format!("/api/v1/plans/{id}/execute"), Value::Null).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (409, Some("not_adopted")),
+        "{v}"
+    );
+    let w = get(&e, "/api/v1/wanted?media_id=episode:tvdb:999005:2:1").await;
+    assert!(w["items"][0]["next_search_at"].is_string(), "{w}");
+}
+
 // ------------------------------------------------------------------ during someone's search
 
 #[tokio::test]

@@ -595,7 +595,7 @@ impl AppState {
                 plan.state,
                 PlanState::ShadowPlanned | PlanState::ShadowPartial
             ) {
-            self.execute_plan(&plan.id, origin).await?
+            self.execute_plan(&plan.id, origin, false).await?
         } else {
             plan
         };
@@ -732,6 +732,7 @@ impl AppState {
         &self,
         plan_id: &str,
         origin: &'static str,
+        ends_hold: bool,
     ) -> Result<Plan, ApiError> {
         let _guard = self.plans_lock.lock().await;
         let mut plan = self
@@ -759,6 +760,15 @@ impl AppState {
                     plan.state.as_str()
                 ),
             ));
+        }
+        // Once nothing refuses it, and before it fetches: what is cancelled while it does stays
+        // on hold.
+        if ends_hold {
+            let target = plan.target;
+            self.store
+                .with(move |c| library::end_hold(c, target))
+                .await
+                .map_err(internal("hold"))?;
         }
         let now = OffsetDateTime::now_utc();
         let mut grabs = vec![];
@@ -3633,7 +3643,7 @@ async fn execute_created(
         plan.state,
         PlanState::ShadowPlanned | PlanState::ShadowPartial
     ) {
-        st.execute_plan(&plan.id, "automatic").await?
+        st.execute_plan(&plan.id, "automatic", false).await?
     } else {
         plan
     };
@@ -3698,24 +3708,7 @@ async fn cancel_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> A
 async fn execute_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> ApiResult {
     let id = plan_id(p)?;
     to_the_end(&st.clone(), "plan execution", async move {
-        // Before it runs: what is cancelled while it does stays on hold.
-        let plan = st
-            .store
-            .get(id.clone())
-            .await
-            .map_err(internal("plan get"))?;
-        if let Some(plan) = plan
-            && matches!(
-                plan.state,
-                PlanState::ShadowPlanned | PlanState::ShadowPartial
-            )
-        {
-            st.store
-                .with(move |c| library::end_hold(c, plan.target))
-                .await
-                .map_err(internal("hold"))?;
-        }
-        let plan = st.execute_plan(&id, "automatic").await?;
+        let plan = st.execute_plan(&id, "automatic", true).await?;
         let (plan, _) = st
             .settle_execution(plan, false, OffsetDateTime::now_utc())
             .await?;
