@@ -3897,9 +3897,10 @@ async fn command_get(State(st): St, p: Result<Path<String>, PathRejection>) -> A
 }
 
 async fn system_tasks(State(st): St) -> ApiResult {
+    let st2 = st.clone();
     let tasks = st
         .store
-        .with(|c| worker::tasks(c))
+        .with(move |c| worker::tasks(c, &st2.worker))
         .await
         .map_err(internal("tasks"))?;
     ok(json!({

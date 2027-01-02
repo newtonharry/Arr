@@ -69,6 +69,8 @@ pub struct Worker {
     rates: std::sync::Mutex<std::collections::HashMap<String, Rate>>,
     /// Id of the last download the cleanup pass looked at: the next pass starts after it.
     cleanup_cursor: std::sync::Mutex<String>,
+    /// The task that is running and when it started: stored only with its outcome, in one write.
+    running: std::sync::Mutex<Option<(String, String)>>,
 }
 
 /// A grab's smoothed download rate and the bytes it still had left when last measured.
@@ -97,7 +99,12 @@ impl Worker {
             unanswered: std::sync::atomic::AtomicBool::new(true),
             rates: Default::default(),
             cleanup_cursor: Default::default(),
+            running: Default::default(),
         }
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, Option<(String, String)>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Where the next cleanup pass starts (after this id; empty: from the start).
@@ -336,7 +343,8 @@ pub fn list_commands(c: &Connection, limit: u32, offset: u32) -> Result<(Vec<Com
 }
 
 /// Task status rows with their schedule.
-pub fn tasks(c: &Connection) -> Result<Vec<Value>> {
+pub fn tasks(c: &Connection, worker: &Worker) -> Result<Vec<Value>> {
+    let running = worker.running().clone();
     let mut out = vec![];
     for name in TASKS {
         type Row = (
@@ -353,7 +361,10 @@ pub fn tasks(c: &Connection) -> Result<Vec<Value>> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let (started, finished, status, message, next) = row.unwrap_or_default();
+        let (mut started, finished, status, message, next) = row.unwrap_or_default();
+        if let Some((_, at)) = running.as_ref().filter(|(n, _)| n == name) {
+            started = Some(at.clone());
+        }
         out.push(json!({
             "name": name,
             "last_started": started,
@@ -556,17 +567,7 @@ async fn due(st: &AppState, name: &'static str, now: OffsetDateTime) -> Result<b
 pub async fn run_task(st: &AppState, name: &str, now: OffsetDateTime) -> Result<Value> {
     let name_s = name.to_string();
     let started = ts(now);
-    let s2 = started.clone();
-    let n2 = name_s.clone();
-    st.store
-        .with(move |c| {
-            c.execute(
-                "INSERT INTO tasks (name, last_started) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET last_started = ?2",
-                params![n2, s2],
-            )?;
-            Ok(())
-        })
-        .await?;
+    *st.worker.running() = Some((name_s.clone(), started.clone()));
     let result: Result<Value> = match name {
         "downloads" => downloads_pass(st, now).await,
         "rss_sync" => crate::rss::sync(st, now, false).await.map(|r| json!(r)),
@@ -588,15 +589,19 @@ pub async fn run_task(st: &AppState, name: &str, now: OffsetDateTime) -> Result<
     let next = interval(st, name).map(|i| ts(now + i));
     let finished = ts(OffsetDateTime::now_utc().max(now));
     let msg = value.to_string();
-    st.store
+    let saved = st
+        .store
         .with(move |c| {
             c.execute(
-                "UPDATE tasks SET last_finished = ?2, last_status = ?3, last_message = ?4, next_run = ?5 WHERE name = ?1",
-                params![name_s, finished, status, msg, next],
+                "INSERT INTO tasks (name, last_started, last_finished, last_status, last_message, next_run) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (name) DO UPDATE SET last_started = ?2, last_finished = ?3, last_status = ?4, last_message = ?5, next_run = ?6",
+                params![name_s, started, finished, status, msg, next],
             )?;
             Ok(())
         })
-        .await?;
+        .await;
+    *st.worker.running() = None;
+    saved?;
     result
 }
 

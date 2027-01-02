@@ -855,7 +855,7 @@ async fn a_sync_that_dies_between_two_grabs_repeats_neither_and_skips_nothing() 
     };
     let st = e.state.clone();
     let sync = tokio::spawn(async move {
-        let _ = arr::rss::sync(&st, time::OffsetDateTime::now_utc(), true).await;
+        let _ = arr::worker::run_task(&st, "rss_sync", time::OffsetDateTime::now_utc()).await;
     });
     asked(1).await;
     assert_eq!(
@@ -864,6 +864,12 @@ async fn a_sync_that_dies_between_two_grabs_repeats_neither_and_skips_nothing() 
         "saved before the grabs"
     );
     assert!(seen(&e, episode).is_none());
+    // Meanwhile the task shows as started, not finished.
+    let (_, v, _) = e.json(e.get("/api/v1/system/tasks")).await;
+    let tasks = v["tasks"].as_array().unwrap();
+    let task = tasks.iter().find(|t| t["name"] == "rss_sync").unwrap();
+    assert!(task["last_started"].is_string(), "{task}");
+    assert!(task["last_finished"].is_null(), "{task}");
     gate.notify_one();
     asked(2).await;
     // The first grab is recorded although the sync goes on; then the process dies.
