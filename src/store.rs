@@ -6,6 +6,7 @@ use crate::plan::{Plan, PlanState};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SCHEMA: &str = r#"
@@ -311,7 +312,19 @@ fn ensure_column(c: &Connection, table: &str, column: &str, decl: &str) -> Resul
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Rows written to `CATALOG_TABLES` through this connection.
+    catalog_writes: Arc<AtomicU64>,
 }
+
+/// What `library::load_index` reads, other than the grabs (see `library::index_source`).
+const CATALOG_TABLES: [&str; 6] = [
+    "media",
+    "seasons",
+    "episodes",
+    "files",
+    "file_targets",
+    "seeded_imports",
+];
 
 pub enum CreateOutcome {
     Created(Plan),
@@ -565,9 +578,24 @@ impl Store {
             "part_established",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        let catalog_writes = Arc::new(AtomicU64::new(0));
+        let writes = catalog_writes.clone();
+        conn.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if CATALOG_TABLES.contains(&table) {
+                writes.fetch_add(1, Ordering::Relaxed);
+            }
+        }))?;
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
+            catalog_writes,
         })
+    }
+
+    /// Changes whenever the catalog may have: a row of it was written through this store (`c`
+    /// is its connection), or another connection wrote anything to the file.
+    pub fn catalog_version(&self, c: &Connection) -> Result<(u64, i64)> {
+        let others = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok((self.catalog_writes.load(Ordering::Relaxed), others))
     }
 
     /// Runs `f` on the single connection on a blocking thread (serialised by the mutex).
