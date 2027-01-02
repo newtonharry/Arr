@@ -351,22 +351,29 @@ async fn an_upgrade_that_fails_halfway_leaves_the_old_database_as_it_was() {
 
 #[test]
 fn a_database_from_a_newer_version_is_refused_and_left_as_it_was() {
-    let tmp = tempfile::tempdir().unwrap();
-    let db = tmp.path().join("state.sqlite");
-    write_v1(&db);
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch(
-            "UPDATE meta SET value = '4' WHERE key = 'schema_version'; DROP INDEX plans_created;",
-        )
-        .unwrap();
-    let before = contents(&db);
-    let err = Store::open(&db).err().expect("a newer schema is refused");
-    assert_eq!(
-        err.to_string(),
-        "state database schema 4 is not supported by this build"
-    );
-    assert!(contents(&db) == before, "the database changed");
+    for newer in [
+        "DROP INDEX plans_created",
+        // Without what this version's own schema builds on.
+        "DROP INDEX plans_created; ALTER TABLE plans DROP COLUMN created_at",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("state.sqlite");
+        write_v1(&db);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(&format!(
+                "UPDATE meta SET value = '4' WHERE key = 'schema_version'; {newer}"
+            ))
+            .unwrap();
+        let before = std::fs::read(&db).unwrap();
+        let err = Store::open(&db).err().expect("a newer schema is refused");
+        assert_eq!(
+            err.to_string(),
+            "state database schema 4 is not supported by this build"
+        );
+        // Not even its journal mode changed, which the file records.
+        assert!(std::fs::read(&db).unwrap() == before, "the file changed");
+    }
 }
 
 #[test]

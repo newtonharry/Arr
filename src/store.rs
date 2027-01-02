@@ -310,6 +310,27 @@ fn ensure_column(c: &Connection, table: &str, column: &str, decl: &str) -> Resul
     Ok(())
 }
 
+/// The schema version the database records: none in a new one, an error for one this build
+/// does not know.
+fn schema_version(c: &Connection) -> Result<Option<String>> {
+    if !c.table_exists(None, "meta")? {
+        return Ok(None);
+    }
+    let version: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(v) = &version
+        && !["1", "2", SCHEMA_VERSION].contains(&v.as_str())
+    {
+        bail!("state database schema {v} is not supported by this build");
+    }
+    Ok(version)
+}
+
 /// Whether another connection's write is in the way (also one since this one's snapshot).
 fn is_busy(e: &anyhow::Error) -> bool {
     e.downcast_ref::<rusqlite::Error>()
@@ -388,6 +409,8 @@ impl Store {
         let mut conn =
             Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Before anything changes, the journal mode included.
+        schema_version(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -410,14 +433,8 @@ impl Store {
     /// Creates or upgrades the tables, all or nothing: an error or a crash on the way leaves
     /// the database as it was. Writes nothing when it is up to date.
     fn migrate(conn: Transaction<'_>) -> Result<()> {
+        let version = schema_version(&conn)?;
         conn.execute_batch(SCHEMA)?;
-        let version: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
         match version.as_deref() {
             None => {
                 conn.execute_batch(BINDINGS)?;
@@ -445,8 +462,7 @@ impl Store {
                     [SCHEMA_VERSION],
                 )?;
             }
-            Some(SCHEMA_VERSION) => {}
-            Some(other) => bail!("state database schema {other} is not supported by this build"),
+            Some(_) => {}
         }
         // Columns added within schema 3 after its first build (idempotent).
         ensure_column(&conn, "media", "monitor_new", "INTEGER NOT NULL DEFAULT 1")?;
