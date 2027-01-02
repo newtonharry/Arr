@@ -19,7 +19,7 @@ use axum::extract::{Path as AxPath, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use common::{mkv, playable};
+use common::{http_client, mkv, playable};
 use librqbit::{
     AddTorrent, AddTorrentOptions, ListenerMode, ListenerOptions, Session, SessionOptions,
 };
@@ -658,7 +658,7 @@ async fn serve(dir: &Path) -> Running {
         state,
         base: format!("http://{addr}"),
         server,
-        client: reqwest::Client::new(),
+        client: http_client(),
         token,
     }
 }
@@ -1995,7 +1995,7 @@ async fn remote_mcp_serves_the_same_tools_over_streamable_http_with_its_own_bear
             .is_err(),
         "the API token is refused"
     );
-    let raw = reqwest::Client::new();
+    let raw = http_client();
     let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "raw", "version": "0" } } });
     let post = |rb: reqwest::RequestBuilder| {
         rb.header("accept", "application/json, text/event-stream")

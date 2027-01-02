@@ -854,3 +854,53 @@ async fn wanted_shows_search_schedules_where_there_are_any() {
         );
     }
 }
+
+#[test]
+fn a_kept_test_clip_is_made_once_and_again_only_when_its_file_is_broken() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("clips");
+    let made = std::sync::atomic::AtomicUsize::new(0);
+    let clip = |dir: &Path| {
+        kept_clip(dir, "a", || {
+            made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            b"clip".to_vec()
+        })
+    };
+    let count = || made.load(std::sync::atomic::Ordering::SeqCst);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| assert_eq!(clip(&dir), b"clip"));
+        }
+    });
+    assert_eq!(count(), 1, "all four asked at the same time");
+
+    let good = std::fs::read(dir.join("a")).unwrap();
+    for (n, broken) in [&good[..good.len() - 1], &good[..5], b""]
+        .iter()
+        .enumerate()
+    {
+        std::fs::write(dir.join("a"), broken).unwrap();
+        assert_eq!(clip(&dir), b"clip");
+        assert_eq!(clip(&dir), b"clip");
+        assert_eq!(count(), 2 + n, "made again, and kept");
+    }
+
+    // A folder that can't be made costs the saving, not the test.
+    let file = tmp.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    assert_eq!(clip(&file.join("clips")), b"clip");
+}
+
+#[test]
+fn a_kept_test_clip_is_named_after_ffmpeg_and_its_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ffmpeg = tmp.path().join("ffmpeg");
+    std::fs::write(&ffmpeg, b"one").unwrap();
+    let args = |seconds| arr::fixture::video_args(seconds, 1920, 1080);
+    let name = clip_name(&ffmpeg, &args(1));
+    assert_eq!(clip_name(&ffmpeg, &args(1)), name);
+    assert_ne!(clip_name(&ffmpeg, &args(2)), name);
+    std::fs::write(&ffmpeg, b"another").unwrap();
+    assert_ne!(clip_name(&ffmpeg, &args(1)), name);
+}

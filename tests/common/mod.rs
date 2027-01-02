@@ -17,10 +17,12 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub mod qb;
@@ -1796,6 +1798,33 @@ pub fn load_local(path: &Path) -> config::RuntimeConfig {
     cfg
 }
 
+fn build_client(redirects: reqwest::redirect::Policy) -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(redirects)
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap()
+}
+
+/// The HTTP client of a test program's requests to the servers it starts: one for all its
+/// tests, as building one reads every CA certificate (15 ms of CPU). It keeps no connection:
+/// each test has its own runtime, and a restarted server listens on the same port.
+pub fn http_client() -> reqwest::Client {
+    static SHARED: OnceLock<reqwest::Client> = OnceLock::new();
+    SHARED
+        .get_or_init(|| build_client(reqwest::redirect::Policy::default()))
+        .clone()
+}
+
+/// As `http_client`, but gives a redirect back instead of following it.
+pub fn http_client_no_redirects() -> reqwest::Client {
+    static SHARED: OnceLock<reqwest::Client> = OnceLock::new();
+    SHARED
+        .get_or_init(|| build_client(reqwest::redirect::Policy::none()))
+        .clone()
+}
+
 /// Starts the API in-process on a loopback port against `dir` (already populated).
 pub async fn serve_dir(dir: &Path) -> String {
     let cfg = load_local(&dir.join("config.toml"));
@@ -1833,38 +1862,79 @@ pub fn assert_no_leaks(body: &str) {
 pub const QB_API_4_3_9: &str = "2.8.2";
 pub const QB_API_5_0: &str = "2.11.2";
 
-/// Real playable media generated once per duration (ffmpeg testsrc, MPEG-4 in Matroska).
+/// Real playable media of `seconds` (ffmpeg testsrc, MPEG-4 in Matroska).
 pub fn mkv(seconds: u32) -> Vec<u8> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<u32, Vec<u8>>>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(b) = cache.lock().unwrap().get(&seconds) {
-        return b.clone();
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let out = tmp.path().join("clip.mkv");
-    let bytes = arr::fixture::generate_mkv(&ff("ffmpeg"), &out, seconds)
-        .expect("these tests need /usr/bin/ffmpeg and /usr/bin/ffprobe (Debian package ffmpeg)");
-    cache.lock().unwrap().insert(seconds, bytes.clone());
-    bytes
+    mkv_sized(seconds, 1920, 1080)
 }
 
-type SizedCache = HashMap<(u32, u32, u32), Vec<u8>>;
-
-/// Real playable media of a given size (1 fps), cached per (seconds, width, height).
+/// Real playable media of a given size (1 fps).
 pub fn mkv_sized(seconds: u32, width: u32, height: u32) -> Vec<u8> {
-    static CACHE: std::sync::OnceLock<Mutex<SizedCache>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(b) = cache.lock().unwrap().get(&(seconds, width, height)) {
-        return b.clone();
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let out = tmp.path().join("clip.mkv");
-    let bytes = arr::fixture::generate_video(&ff("ffmpeg"), &out, seconds, width, height).unwrap();
-    cache
+    let args = arr::fixture::video_args(seconds, width, height);
+    clip(args, |ffmpeg, out| {
+        arr::fixture::generate_video(ffmpeg, out, seconds, width, height)
+            .expect("these tests need /usr/bin/ffmpeg and /usr/bin/ffprobe (Debian package ffmpeg)")
+    })
+}
+
+/// What `make` has ffmpeg write with `args`: made once, then kept in memory and, for the other
+/// test programs and later runs, in `target/tmp/clips`.
+fn clip(args: Vec<String>, make: impl FnOnce(&Path, &Path) -> Vec<u8>) -> Vec<u8> {
+    type Clips = HashMap<Vec<String>, Arc<OnceLock<Vec<u8>>>>;
+    static CLIPS: OnceLock<Mutex<Clips>> = OnceLock::new();
+    let clips = CLIPS.get_or_init(Default::default);
+    let clip = clips
         .lock()
         .unwrap()
-        .insert((seconds, width, height), bytes.clone());
-    bytes
+        .entry(args.clone())
+        .or_default()
+        .clone();
+    clip.get_or_init(|| {
+        let ffmpeg = ff("ffmpeg");
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clips");
+        kept_clip(&dir, &clip_name(&ffmpeg, &args), || {
+            let tmp = tempfile::tempdir().unwrap();
+            make(&ffmpeg, &tmp.path().join("clip"))
+        })
+    })
+    .clone()
+}
+
+/// A name for what this ffmpeg makes with `args`. Its size and time stand for its version:
+/// asking it would be another start.
+pub fn clip_name(ffmpeg: &Path, args: &[String]) -> String {
+    let m = std::fs::metadata(ffmpeg).ok();
+    let build = m.map(|m| (m.len(), m.modified().ok()));
+    hex::encode(Sha256::digest(format!("{ffmpeg:?} {build:?} {args:?}")))
+}
+
+/// The clip `name` of the folder `dir`, made and put there if it is missing or broken. A file
+/// starts with the SHA-256 of the clip after it. The folder only saves work: when it can't be
+/// used, the clip is made.
+pub fn kept_clip(dir: &Path, name: &str, make: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
+    let file = dir.join(name);
+    let kept = || {
+        let bytes = std::fs::read(&file).ok()?;
+        let (sum, clip) = bytes.split_at_checked(32)?;
+        (Sha256::digest(clip)[..] == *sum).then(|| clip.to_vec())
+    };
+    if let Some(clip) = kept() {
+        return clip;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    // Held until this returns, so programs that run at the same time make a clip once.
+    let lock = std::fs::File::create(dir.join(format!("{name}.lock")));
+    let _ = lock.as_ref().map(std::fs::File::lock);
+    if let Some(clip) = kept() {
+        return clip;
+    }
+    let clip = make();
+    if let Ok(mut new) = tempfile::NamedTempFile::new_in(dir)
+        && new.write_all(&Sha256::digest(&clip)).is_ok()
+        && new.write_all(&clip).is_ok()
+    {
+        let _ = new.persist(&file);
+    }
+    clip
 }
 
 /// ffmpeg or ffprobe: Debian's on Unix; on Windows, the first on the PATH (CI puts FFmpeg's
@@ -1884,28 +1954,17 @@ pub fn ff(tool: &str) -> PathBuf {
 
 /// An audio-only Matroska file (no video stream).
 pub fn audio_only() -> Vec<u8> {
-    let tmp = tempfile::tempdir().unwrap();
-    let out = tmp.path().join("a.mka");
-    let ok = std::process::Command::new(ff("ffmpeg"))
-        .args([
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=duration=2",
-            "-c:a",
-            "pcm_s16le",
-            "-f",
-            "matroska",
-        ])
-        .arg(&out)
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok);
-    std::fs::read(out).unwrap()
+    let args = "-v error -y -f lavfi -i sine=duration=2 -c:a pcm_s16le -f matroska";
+    let args: Vec<String> = args.split(' ').map(String::from).collect();
+    clip(args.clone(), |ffmpeg, out| {
+        let status = std::process::Command::new(ffmpeg)
+            .args(&args)
+            .arg(out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(out).unwrap()
+    })
 }
 
 /// Which stack `start_exec` builds.
@@ -2408,7 +2467,7 @@ async fn start_managed(o: ExecOptions) -> Exec {
     tokio::spawn(async move { axum::serve(listener, api::router(s2)).await.unwrap() });
     let e = Exec {
         base: format!("http://{addr}"),
-        client: reqwest::Client::new(),
+        client: http_client(),
         state,
         dir,
         downloads,

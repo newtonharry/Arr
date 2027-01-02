@@ -340,7 +340,7 @@ async fn idempotency_concurrency_replan_cancel_and_restart() {
 
     // Restart: a fresh server over the same state directory sees the same plans.
     let base2 = serve_dir(&app.dir).await;
-    let c2 = reqwest::Client::new();
+    let c2 = http_client();
     let (s, v, _) = body(
         c2.get(format!("{base2}/api/v1/plans/{second}"))
             .bearer_auth(TOKEN)
@@ -764,7 +764,7 @@ async fn episode_search_budget_records_a_partial_plan() {
         mock.lock().unwrap().slow_queries.push((q.into(), hour));
     }
     let base = app.base.clone();
-    let resp = reqwest::Client::new()
+    let resp = http_client()
         .post(format!("{base}/api/v1/plans"))
         .bearer_auth(TOKEN)
         .json(&json!({ "media_id": "season:tvdb:372264:1" }))
@@ -906,7 +906,7 @@ async fn native_year_disambiguator_scopes_queries_and_empty_results_stay_honest(
 }
 
 async fn post_plan(base: &str, key: Option<&str>, body_json: Value) -> (u16, Value, String) {
-    let mut req = reqwest::Client::new()
+    let mut req = http_client()
         .post(format!("{base}/api/v1/plans"))
         .bearer_auth(TOKEN)
         .json(&body_json);
@@ -966,7 +966,7 @@ async fn idempotency_keys_bind_to_existing_active_plans() {
     );
     let new_id = r["plan"]["id"].as_str().unwrap();
     let (s, _, _) = body(
-        reqwest::Client::new()
+        http_client()
             .post(format!("{base}/api/v1/plans/{new_id}/cancel"))
             .bearer_auth(TOKEN)
             .send()
@@ -1129,11 +1129,11 @@ async fn legacy_idempotency_keys_replay_after_the_upgrade() {
     let fp = hex_digest(br#"{"media_id":"movie:tmdb:603","quality_profile":null,"replan":false}"#);
     legacy_state(&dir, &fp);
     let base = serve_dir(&dir).await;
-    let c = reqwest::Client::new();
+    let c = http_client();
     setup_managed(&base, &c).await;
     add_movie_to(&base, &c, 603, "The Matrix", 1999, 136, "English", &[]).await;
     mock.lock().unwrap().log.clear();
-    let client = reqwest::Client::new();
+    let client = http_client();
     for body in [
         json!({ "media_id": "movie:tmdb:603" }),
         json!({ "media_id": "movie:tmdb:603", "replan": false, "execute": false, "revisions": false }),

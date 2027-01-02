@@ -158,7 +158,7 @@ async fn state_written_by_v0_9_0_opens_and_serves() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = reqwest::Client::new();
+    let client = common::http_client();
     let get = |path: &str| {
         let req = client.get(format!("{base}{path}")).bearer_auth(TOKEN);
         async move {
