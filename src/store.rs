@@ -537,6 +537,16 @@ impl Store {
             "supersedes",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        // Indexes for what the worker and the feed ask again and again (an older version keeps
+        // them up to date without knowing them). Each holds only rows that are few or no longer
+        // change, so polling a download never touches them: executed plans still going; grabs
+        // leased to a submission or import; finished grabs by when they were imported or failed.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS plans_executing ON plans(state, created_at, id) WHERE state IN ('download_queued', 'download_started');
+            CREATE INDEX IF NOT EXISTS grabs_leased ON grabs(lease_owner) WHERE lease_owner IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS grabs_imported ON grabs(imported_at) WHERE state = 'imported';
+            CREATE INDEX IF NOT EXISTS grabs_failed ON grabs(updated_at) WHERE state = 'failed';",
+        )?;
         // Sport schedules and follows (additive, `src/sport/data.rs`).
         crate::sport::data::create_tables(&conn)?;
         Ok(Store {
@@ -692,6 +702,26 @@ impl Store {
                 .map(|j| decode(j?))
                 .collect::<Result<Vec<_>>>()?;
             Ok((plans, total as u64))
+        })
+        .await
+    }
+
+    /// Executed plans whose downloads have not ended, at most `limit` per state: the same plans,
+    /// in the same order, as `list` gives for `download_queued` and then `download_started`.
+    pub async fn executing(&self, limit: u32) -> Result<Vec<Plan>> {
+        self.with(move |c| {
+            // The `IN` is the one of the index `plans_executing`, which SQLite then uses.
+            let mut stmt = c.prepare(
+                "SELECT plan_json FROM plans WHERE state IN ('download_queued', 'download_started') AND state = ?1
+                 ORDER BY created_at DESC, id DESC LIMIT ?2",
+            )?;
+            let mut plans = vec![];
+            for state in [PlanState::DownloadQueued, PlanState::DownloadStarted] {
+                for json in stmt.query_map(params![state.as_str(), limit], |r| r.get(0))? {
+                    plans.push(decode(json?)?);
+                }
+            }
+            Ok(plans)
         })
         .await
     }

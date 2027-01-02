@@ -820,7 +820,7 @@ pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
     st.store
         .with(move |c| {
             c.execute(
-                "UPDATE grabs SET state = 'completed', lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE state = 'importing' AND lease_until <= ?1",
+                "UPDATE grabs SET state = 'completed', lease_owner = NULL, lease_until = NULL, next_attempt_at = ?1, updated_at = ?1 WHERE active = 1 AND state = 'importing' AND lease_until <= ?1",
                 [n2],
             )?;
             Ok(())
@@ -831,7 +831,7 @@ pub async fn import_due(st: &AppState, now: OffsetDateTime) -> Result<usize> {
         .with(move |c| {
             downloads::select(
                 c,
-                "state = 'completed' AND next_attempt_at <= ?1 ORDER BY completed_at LIMIT 5",
+                "active = 1 AND state = 'completed' AND next_attempt_at <= ?1 ORDER BY completed_at LIMIT 5",
                 &[&now_s],
             )
         })

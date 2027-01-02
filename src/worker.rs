@@ -646,10 +646,7 @@ async fn downloads_pass(st: &AppState, now: OffsetDateTime) -> Result<Value> {
 /// `download_failed` if every grab ended before any confirmation.
 async fn sync_plans(st: &AppState, now: OffsetDateTime) -> Result<usize> {
     use crate::plan::PlanState;
-    let mut plans = vec![];
-    for state in [PlanState::DownloadQueued, PlanState::DownloadStarted] {
-        plans.extend(st.store.list(Some(state), None, 100, 0).await?.0);
-    }
+    let plans = st.store.executing(100).await?;
     let mut n = 0;
     for mut p in plans {
         let ids = p.execution.grabs.clone();

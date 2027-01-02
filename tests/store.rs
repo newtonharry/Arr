@@ -1,6 +1,6 @@
 //! Store-level idempotency bindings and the schema 1 -> 3 and 2 -> 3 migrations.
 
-use arr::plan::Plan;
+use arr::plan::{Plan, PlanState};
 use arr::search::Retrieval;
 use arr::store::{CreateOutcome, Store};
 use serde_json::{Value, json};
@@ -326,4 +326,84 @@ async fn schema_3_columns_added_later_are_migrated_in_place() {
     drop(store);
     // Idempotent.
     Store::open(&db).unwrap();
+}
+
+#[tokio::test]
+async fn plans_still_downloading_are_the_ones_the_list_gives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(&tmp.path().join("state.sqlite")).unwrap();
+    let states = [
+        "download_started",
+        "imported",
+        "download_queued",
+        "blocked",
+        "download_failed",
+    ];
+    for n in 0..25 {
+        let mut p = plan_json(
+            &format!("pln_{n:02}"),
+            &format!("movie:tmdb:{}", n + 1),
+            states[n % states.len()],
+        );
+        // Pairs share a time, so the id decides between them.
+        p["created_at"] = json!(format!("2026-10-01T00:00:{:02}Z", n / 10));
+        let p = serde_json::from_value(p).unwrap();
+        store.create(p, None, false).await.unwrap();
+    }
+    for limit in [3, 100] {
+        let mut want = vec![];
+        for state in [PlanState::DownloadQueued, PlanState::DownloadStarted] {
+            want.extend(store.list(Some(state), None, limit, 0).await.unwrap().0);
+        }
+        let ids = |l: &[Plan]| l.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let got = store.executing(limit).await.unwrap();
+        assert_eq!(got.len(), 2 * 5.min(limit as usize));
+        assert_eq!(ids(&got), ids(&want));
+    }
+}
+
+#[tokio::test]
+async fn an_existing_database_gets_the_indexes_and_keeps_its_rows() {
+    const INDEXES: [&str; 4] = [
+        "plans_executing",
+        "grabs_leased",
+        "grabs_imported",
+        "grabs_failed",
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.sqlite");
+    let store = Store::open(&db).unwrap();
+    store
+        .create(plan("pln_a", "movie:tmdb:603"), None, false)
+        .await
+        .unwrap();
+    drop(store);
+    // As the version before them left it.
+    let c = rusqlite::Connection::open(&db).unwrap();
+    for i in INDEXES {
+        c.execute_batch(&format!("DROP INDEX {i}")).unwrap();
+    }
+    drop(c);
+    // (the second start finds them there)
+    for _ in 0..2 {
+        let store = Store::open(&db).unwrap();
+        assert!(store.get("pln_a".into()).await.unwrap().is_some());
+        let (n, version): (i64, String) = store
+            .blocking(|c| {
+                Ok(c.query_row(
+                    &format!(
+                        "SELECT COUNT(*), (SELECT value FROM meta WHERE key = 'schema_version') FROM sqlite_master WHERE type = 'index' AND name IN ('{}')",
+                        INDEXES.join("', '")
+                    ),
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            (n, version.as_str()),
+            (4, "3"),
+            "an older version still opens it"
+        );
+    }
 }

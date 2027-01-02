@@ -2052,7 +2052,21 @@ impl Exec {
 
     /// One worker pass at `now`.
     pub async fn tick_at(&self, now: time::OffsetDateTime) -> arr::worker::TickReport {
-        arr::worker::tick(&self.state, now).await.unwrap()
+        let report = arr::worker::tick(&self.state, now).await.unwrap();
+        // What the worker's queries rely on: a grab stops being active only as it ends.
+        let lost: i64 = self
+            .state
+            .store
+            .blocking(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM grabs WHERE active = 0 AND state NOT IN ('imported', 'failed', 'cancelled', 'released')",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(lost, 0, "unfinished grabs that are not active");
+        report
     }
 
     pub async fn tick(&self) -> arr::worker::TickReport {

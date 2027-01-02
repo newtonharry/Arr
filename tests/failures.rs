@@ -581,7 +581,7 @@ async fn a_failing_download_step_does_not_stop_the_rest_of_the_pass() {
         .store
         .blocking(|c| {
             c.execute(
-                "INSERT INTO grabs (id, media_id, target, release_ref, info_hash, title, category, save_path, remove_completed, remove_failed, origin, payload_kind, payload, state, active, next_attempt_at, created_at, updated_at) VALUES ('g_unreadable', 'not-a-media-id', 'not-a-media-id', 'r', ?1, 't', 'um-tv', '/x', 0, 0, 'auto', 'magnet', x'00', 'queued', 0, '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z')",
+                "INSERT INTO grabs (id, media_id, target, release_ref, info_hash, title, category, save_path, remove_completed, remove_failed, origin, payload_kind, payload, state, active, next_attempt_at, created_at, updated_at) VALUES ('g_unreadable', 'not-a-media-id', 'not-a-media-id', 'r', ?1, 't', 'um-tv', '/x', 0, 0, 'auto', 'magnet', x'00', 'queued', 1, '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z')",
                 ["0".repeat(40)],
             )?;
             Ok(())
