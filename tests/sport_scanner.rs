@@ -1072,8 +1072,15 @@ fn liv_is_liverpool_only_beside_the_other_team_of_its_game() {
         ("EPL.2026.11.07.LIV.vs.CHE.1080p", false),
         ("CHE.v.LIV.1080p", false),
         ("EPL - LIV vs Chelsea - 1080p", false),
-        // not one side of this game's only pair
-        ("Liverpool.vs.Chelsea.1080p.DAZN.LIV", true),
+        ("EPL - LIV vs Chelsea - Sky Sports", false),
+        // the team's own feed of this game
+        ("Liverpool.vs.Chelsea.1080p.DAZN.LIV", false),
+        ("Liverpool.vs.Chelsea.DAZN.LIV", false),
+        ("Liverpool.vs.Everton.1080p.DAZN.LIV", true),
+        ("Liverpool.vs.Chelsea.DAZN.LIV.Golf", true),
+        ("DAZN.LIV.Adelaide", true),
+        // not one side of this game's pair
+        ("Liverpool.vs.Chelsea.1080p.LIV", true),
         ("LIV.vs.EVE - CHE.vs.ARS", true),
         ("CHE.vs.ARS - LIV.vs.EVE", true),
         ("LIV.vs.CHE - CHE.vs.ARS", true),
@@ -1247,6 +1254,42 @@ fn audio_channels_and_times_do_not_hide_the_date() {
 }
 
 #[test]
+fn a_number_before_a_date_and_the_day_of_its_year_are_not_another_date() {
+    // (each date's day is the last two digits of its year)
+    let none = Known {
+        teams: vec![],
+        others: vec![],
+    };
+    let of = |league: &str, start: &str| ev("A v B", league, start, None);
+    let ligue = of("ligue-1", "2026-05-26T19:00:00Z");
+    let nba = of("nba", "2026-05-26T19:00:00Z");
+    let epl = of("premier-league", "2026-05-26T19:00:00Z");
+    let golf = of("pga-tour", "2026-06-25T12:00:00Z");
+    let opening = of("pga-tour", "2026-05-02T12:00:00Z");
+    for (e, name, part, contradicts) in [
+        (&ligue, "Ligue.1.05.26.2026.1080p", Part::Whole, false),
+        (&ligue, "Ligue.1.05.27.2026.1080p", Part::Whole, false),
+        (&ligue, "Ligue.1.06.26.2026.1080p", Part::Whole, true),
+        (&nba, "NBA.Game.3.05.26.2026.1080p", Part::Whole, false),
+        (&nba, "NBA.Game.3.06.26.2026.1080p", Part::Whole, true),
+        (&epl, "EPL.AAC.5.1.26.05.2026.1080p", Part::Whole, false),
+        (&epl, "EPL.AAC.5.1.16.05.2026.1080p", Part::Whole, true),
+        (&golf, "PGA.Tour.Round.2.06.26.2026", Part::Round(2), false),
+        (&golf, "PGA.Tour.Day.2.06.26.2026", Part::Round(2), false),
+        (&golf, "PGA.Tour.Day.2.06.29.2026", Part::Round(2), true),
+        (
+            &opening,
+            "PGA.Tour.Opening.Day.2.May.2026.12.30",
+            Part::Round(1),
+            false,
+        ),
+    ] {
+        let got = check(e, &none, name, part);
+        assert_eq!(got.is_some(), contradicts, "{name}: {got:?}");
+    }
+}
+
+#[test]
 fn a_number_of_a_date_is_not_a_golf_day() {
     let first_of = |start: &str| ev("Truist Championship", "pga-tour", start, None);
     let e = first_of("2026-05-02T12:00:00Z");
@@ -1277,6 +1320,8 @@ fn a_file_of_another_fighter_of_the_same_surname_is_refused() {
     let alex = card("UFC Fight Night Perth: Alex Pereira vs. Jon Jones");
     let vitor = card("UFC Fight Night Perth: Vitor Pereira vs. Jon Jones");
     let short = card("UFC 334: Pereira vs. Jones");
+    let mut vegas = card("UFC Fight Night: Alex Pereira vs. Jon Jones");
+    vegas.venue = Some("UFC APEX, Las Vegas, NV".into());
     let k = fighters();
     for (e, name, contradicts) in [
         (&alex, "UFC.Fight.Night.Michel.Pereira.vs.Jones.1080p", true),
@@ -1311,6 +1356,30 @@ fn a_file_of_another_fighter_of_the_same_surname_is_refused() {
         // a given name cut short, or in full
         (&alex, "UFC.Alexander.Pereira.vs.Jonathan.Jones", false),
         (&alex, "UFC.Alexander.Pereira.vs.Roy.Jones", true),
+        // a hyphen as the separator, a picture size, a month, a rematch numeral
+        (&alex, "UFC Fight Night Perth V. Pereira - Jon Jones", true),
+        (&short, "UFC 334 Holloway v Lopes 1920 x 1080", true),
+        (&short, "UFC 334 - May v Lopes 1080p", true),
+        (&alex, "UFC - Michel Pereira 2 v Jones 1080p", true),
+        (&alex, "UFC - Alex Pereira 2 v Jones - Sky Sports", false),
+        // what stands before a surname and is no given name
+        (&alex, "UFC.PPV.Pereira.vs.Jones.1080p.WEB-DL", false),
+        (&alex, "UFC.on.ESPN.Pereira.vs.Jones.1080p", false),
+        (&alex, "UFC.FHD.Pereira.vs.Jones", false),
+        (&alex, "UFC.EN.Pereira.vs.Jones", false),
+        (&alex, "UFC.Title.Fight.Pereira.vs.Jones", false),
+        (
+            &alex,
+            "UFC.Main.Card.Cartelera.Principal.Pereira.vs.Jones",
+            false,
+        ),
+        (&alex, "UFC.on.ESPN.Michel.Pereira.vs.Jones", true),
+        (
+            &vegas,
+            "UFC.Fight.Night.Vegas.Pereira.vs.Jones.1080p",
+            false,
+        ),
+        (&vegas, "UFC.Fight.Night.Vegas.V.Pereira.vs.Jones", true),
     ] {
         let part = if name.contains("Main") {
             Part::Main

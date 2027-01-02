@@ -428,7 +428,8 @@ fn without_misreadings(w: &[&str], dates: &[Written]) -> Vec<Written> {
     let gives_way = |c: &Written, d: &Written| {
         let whole = match d.form {
             Form::YearFirst => !other(d),
-            Form::YearLast | Form::Named => !numbered(d),
+            Form::YearLast => !numbered(d),
+            Form::Named => !other(d),
             Form::YearMiddle | Form::ShortYear | Form::Compact => false,
         };
         let time_after = c.at == d.at + 2 && is_time(&w[c.at + 1..]);
@@ -436,7 +437,13 @@ fn without_misreadings(w: &[&str], dates: &[Written]) -> Vec<Written> {
             Form::YearFirst => whole && d.form == Form::Named && time_after,
             Form::YearLast => d.form == Form::YearFirst && whole && other(c),
             Form::YearMiddle => whole,
-            Form::ShortYear if whole => !same_year(c, d) || d.form == Form::YearFirst && time_after,
+            // (the number of "Game 3 05 26 2026" and the day of its year are not a date in 2026)
+            Form::ShortYear if whole => {
+                !same_year(c, d)
+                    || other(c)
+                    || d.form == Form::YearFirst && time_after
+                    || d.form == Form::YearLast && d.at == c.at + 1 && numbered(c)
+            }
             Form::ShortYear | Form::Named | Form::Compact => false,
         }
     };
@@ -742,18 +749,49 @@ fn clean_side(side: &[String], left_side: bool) -> Vec<String> {
 
 /// The two sides of every pair separator in the words: up to five words each way, stopping at a
 /// technical word, a number or the next separator (cleaned by `clean_side`). A `v` or an `x`
-/// right after another separator is an initial ("Jones vs V. Pereira"); so is one before the
-/// names of a card with another separator, unless the word before it ends a fighter's name
-/// (`fighter`; `None` for a game).
-fn pairs_of(w: &[&str], fighter: Option<&dyn Fn(&str) -> bool>) -> Vec<(Vec<String>, Vec<String>)> {
-    let written = |x: &str| matches!(x, "vs" | "versus" | "v" | "x");
-    let several = w.iter().filter(|x| written(x)).count() > 1;
+/// right after another separator is an initial ("Jones vs V. Pereira"); so is one behind a word
+/// that stands before a fighter's name (`before_names`; `None` for a game), on a card that has
+/// another separator between two names ("Perth V. Pereira vs Jones"). An `x` between two numbers
+/// is a picture size.
+fn pairs_of(
+    w: &[&str],
+    before_names: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<(Vec<String>, Vec<String>)> {
+    let number = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
+    let written = |i: usize| {
+        matches!(w[i], "vs" | "versus" | "v" | "x")
+            && !(i > 0 && number(w[i - 1]) && w.get(i + 1).is_some_and(|x| number(x)))
+    };
+    // (a rematch numeral after a fighter's name does not end it: "Pereira 2 vs Jones")
+    let name_end = |i: usize| match before_names {
+        Some(before) if i > 1 && is_num(w[i - 1], 1, 1) && !before(w[i - 2]) => i - 1,
+        _ => i,
+    };
+    let between_names = |i: usize| {
+        let stop =
+            |j: &usize| TECH.contains(&w[*j]) || number(w[*j]) || written(*j) && w[*j].len() > 1;
+        let words = |j: usize| w[j].to_string();
+        let mut left: Vec<String> = (0..name_end(i))
+            .rev()
+            .take_while(|j| !stop(j))
+            .map(words)
+            .collect();
+        left.reverse();
+        let right: Vec<String> = (i + 1..w.len())
+            .take_while(|j| !stop(j))
+            .map(words)
+            .collect();
+        !clean_side(&left, true).is_empty() && !clean_side(&right, false).is_empty()
+    };
     let separator = |i: usize| {
-        let before = i.checked_sub(1).map(|p| w[p]);
         let initial = w[i].len() == 1
-            && (matches!(before, Some("vs" | "versus"))
-                || several && fighter.is_some_and(|known| !before.is_some_and(known)));
-        written(w[i]) && !initial
+            && (i > 0 && matches!(w[i - 1], "vs" | "versus")
+                || before_names.is_some_and(|before| {
+                    let front = name_end(i).checked_sub(1).map(|p| w[p]);
+                    front.is_none_or(|x| number(x) || before(x))
+                        && (0..w.len()).any(|j| j != i && written(j) && between_names(j))
+                }));
+        written(i) && !initial
     };
     let single = |i: Option<usize>| {
         i.and_then(|i| w.get(i))
@@ -771,9 +809,7 @@ fn pairs_of(w: &[&str], fighter: Option<&dyn Fn(&str) -> bool>) -> Vec<(Vec<Stri
         if !separator(i) {
             continue;
         }
-        // (a rematch numeral after a fighter's name does not end it: "Pereira 2 vs Jones")
-        let numeral = fighter.is_some() && i > 0 && is_num(w[i - 1], 1, 1);
-        let mut left: Vec<String> = (0..i - usize::from(numeral))
+        let mut left: Vec<String> = (0..name_end(i))
             .rev()
             .take_while(|j| !stop(*j))
             .take(5)
@@ -796,7 +832,7 @@ fn pairs_of(w: &[&str], fighter: Option<&dyn Fn(&str) -> bool>) -> Vec<(Vec<Stri
 /// teams here: it is there once, as the whole of one side of a pair whose other side is the other
 /// team, by its code or in full, and the name has no other pair. ("LIV.vs.CHE" is Liverpool and
 /// Chelsea. "LIV.Adelaide", "LIV.vs.EVE" and "LIV.vs.EVE - CHE.vs.ARS" are not that game,
-/// whatever they are.)
+/// whatever they are.) Or it is the team's feed, behind the two: "Liverpool vs Chelsea DAZN LIV".
 fn own_teams_code(word: &str, w: &[&str], ev: &EventRow, known: &Known) -> bool {
     let (Some(home), Some(away)) = (&ev.home_id, &ev.away_id) else {
         return false;
@@ -826,7 +862,8 @@ fn own_teams_code(word: &str, w: &[&str], ev: &EventRow, known: &Known) -> bool 
         let clean = clean_side(side, left);
         if beside.is_some_and(|x| x == word) && clean_side(rest, left).is_empty() {
             Side::Word
-        } else if clean.is_empty() {
+        } else if clean.iter().all(|x| release::not_a_name(x)) {
+            // (or a channel: "LIV vs Chelsea - Sky Sports")
             Side::Nothing
         } else if clean.len() == 1 && code(other).as_ref() == clean.first()
             || names::resolve_side(&clean, &keys, false) == names::Resolved::Team(other.clone())
@@ -836,26 +873,48 @@ fn own_teams_code(word: &str, w: &[&str], ev: &EventRow, known: &Known) -> bool 
             Side::Else
         }
     };
+    let mut at = (0..w.len()).filter(|i| w[*i] == word);
+    let (Some(i), None) = (at.next(), at.next()) else {
+        return false;
+    };
+    if i > 0 && w[i - 1] == "dazn" && w.get(i + 1) != Some(&"golf") {
+        let team = |side: &[String], left: bool| match names::resolve_side(
+            &clean_side(side, left),
+            &keys,
+            false,
+        ) {
+            names::Resolved::Team(id) => Some(id),
+            _ => None,
+        };
+        return pairs_of(&w[..i - 1], None).iter().any(|(l, r)| {
+            let (l, r) = (team(l, true), team(r, false));
+            l.is_some()
+                && r.is_some()
+                && l != r
+                && [&l, &r]
+                    .iter()
+                    .all(|t| t.as_ref() == Some(home) || t.as_ref() == Some(away))
+        });
+    }
     let pairs: Vec<_> = pairs_of(w, None)
         .iter()
         .map(|(l, r)| (side_of(l, true), side_of(r, false)))
         .filter(|(l, r)| *l != Side::Nothing && *r != Side::Nothing)
         .collect();
-    w.iter().filter(|x| **x == word).count() == 1
-        && matches!(
-            pairs.as_slice(),
-            [(Side::Word, Side::Other) | (Side::Other, Side::Word)]
-        )
+    matches!(
+        pairs.as_slice(),
+        [(Side::Word, Side::Other) | (Side::Other, Side::Word)]
+    )
 }
 
 /// Whether a side has the surname of one of the event's fighters behind a given name or an initial
 /// that is not theirs ("Michel Pereira" for the stored "Alex Pereira"), by the matcher's own
 /// rule (`names::same_fighter`). The surname alone fits, and so does anything before it where the
-/// stored name is only a surname. Words of the event's name before the fighters (a place) are
-/// not a given name.
-fn same_surname_only(side: &[String], event: &str) -> bool {
+/// stored name is only a surname. Words that stand before the names of a card (`before_names`: a
+/// place, a channel) are not a given name.
+fn same_surname_only(side: &[String], event: &str, before_names: &dyn Fn(&str) -> bool) -> bool {
     let side = names::fold_initials(side.to_vec());
-    let (head, fighters) = event.rsplit_once(':').unwrap_or(("", event));
+    let fighters = event.rsplit_once(':').map_or(event, |(_, x)| x);
     let fighters = names::tokens(fighters);
     let fighters: Vec<&[String]> = fighters
         .split(|w| matches!(w.as_str(), "vs" | "v" | "versus"))
@@ -870,8 +929,7 @@ fn same_surname_only(side: &[String], event: &str) -> bool {
     }) else {
         return false;
     };
-    let head = names::tokens(head);
-    let from = side[..end].iter().take_while(|w| head.contains(w)).count();
+    let from = side[..end].iter().take_while(|w| before_names(w)).count();
     let said = &side[from..=end];
     // (a given name cut short or in full is the same one: "Alex" and "Alexander")
     let short_form = |f: &[String]| {
@@ -1094,26 +1152,19 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
     // Pairs, side by side. Each side is first cleaned of what is not a name at either end (league
     // words, series words, dates, part words, rounds and technical words), then judged alone.
     let this_words = participant_words(&ev.name);
-    let stored_fighter = |x: &str| {
-        this_words.iter().any(|t| t == x) || known.others.iter().flatten().any(|o| o == x)
-    };
-    // (the only separator the name itself writes is one behind any name: the other is a hyphen,
-    // as in "UFC 334 - Holloway v Lopes")
-    let written = crate::title::tokens(name);
-    let only_one = written
-        .iter()
-        .filter(|x| matches!(x.as_str(), "vs" | "versus" | "v" | "x"))
-        .count()
-        == 1;
-    let ends_a_side = |x: &str| {
-        stored_fighter(x) || only_one && !noise(x) && !x.bytes().all(|b| b.is_ascii_digit())
-    };
+    // What stands before the names of a card: its place, a channel, a language, a format word.
+    let place = names::tokens(&format!(
+        "{} {}",
+        ev.name.rsplit_once(':').map_or("", |(x, _)| x),
+        ev.venue.as_deref().unwrap_or("")
+    ));
+    let before_names = |x: &str| noise(x) || release::not_a_name(x) || place.iter().any(|p| p == x);
     let pairs = pairs_of(
         &w,
         if league.teams {
             None
         } else {
-            Some(&ends_a_side)
+            Some(&before_names)
         },
     );
     if !pairs.is_empty() {
@@ -1145,7 +1196,7 @@ pub fn payload_claims(ev: &EventRow, known: &Known, name: &str, expected: Part) 
                     // A fighter: only a surname identifies one. The last word of the side is
                     // another stored fighter's surname and none of this event's.
                     return says(Claim::OtherFighters);
-                } else if same_surname_only(&side, &ev.name) {
+                } else if same_surname_only(&side, &ev.name, &before_names) {
                     return says(Claim::OtherFighters);
                 }
             }

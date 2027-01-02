@@ -1006,6 +1006,25 @@ fn channel_word(w: &str, prev: Option<&str>) -> bool {
         || (prev == Some("dazn") && FEED_REGIONS.contains(&w))
 }
 
+/// Whether a word in front of a fighter's surname is none of their given names: a channel, a
+/// language, a format or a part word, in the languages part words are read in.
+pub(crate) fn not_a_name(w: &str) -> bool {
+    const OTHER: &[&str] = &[
+        "on",
+        "title",
+        "replay",
+        "iptv",
+        "webdl",
+        "cartelera",
+        "preliminar",
+        "preliminares",
+        "principal",
+        "estelar",
+    ];
+    // (one letter is an initial)
+    w.len() > 1 && (channel_word(w, None) || tail_vocab(w) || part_word(w) || OTHER.contains(&w))
+}
+
 /// The regions a broadcaster's feed is labelled with ("DAZN-IND"): a closed list. A team's feed
 /// ("DAZN-SAS") is a code of one of the event's own teams: it is a `Role::Feed` word, checked
 /// against the event by the matcher, and free until it is.
