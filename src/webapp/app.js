@@ -956,9 +956,10 @@ function eventCopiesNode(e) {
   const order = (d.parts || []).map((p) => p.part).concat('whole'), byPart = new Map();
   for (const x of d.copies) byPart.set(x.part, [...(byPart.get(x.part) || []), x]);
   const groups = [...byPart.keys()].sort((a, b) => order.indexOf(a) - order.indexOf(b));
-  const many = groups.length > 1;
+  // (one part alone is named too: only the prelims is not the whole card)
+  const labelled = groups.length > 1 || groups[0] !== 'whole';
   return h('div', { id, class: 'copies ecp' },
-    ...groups.map((g) => h('div', { key: g, class: 'ecp-part' }, many ? h('h4', { class: 'part' }, byPart.get(g)[0].part_label) : null, h('ul', { class: 'list' }, byPart.get(g).map((x) => eventCopyRow(x, e))))),
+    ...groups.map((g) => h('div', { key: g, class: 'ecp-part' }, labelled ? h('h4', { class: 'part' }, byPart.get(g)[0].part_label) : null, h('ul', { class: 'list' }, byPart.get(g).map((x) => eventCopyRow(x, e))))),
     partial, skipped);
 }
 

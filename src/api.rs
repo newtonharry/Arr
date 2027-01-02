@@ -4671,6 +4671,14 @@ fn owned_now(index: &CatalogIndex, t: MediaId) -> bool {
     }
 }
 
+/// Whether an event's part is filed, by itself or in a file of the whole event. (A read that
+/// fails is a no: the failure stays in sight.)
+fn event_filed(c: &rusqlite::Connection, t: MediaId) -> bool {
+    let MediaId::Event(e) = t else { return false };
+    let filed = |part: &str| crate::sport::files::present(c, &e.event_id(), part).unwrap_or(false);
+    filed(&e.part.slug().unwrap_or_default()) || filed("")
+}
+
 /// Items needing a person (or the bridge): metadata numbering holds, imports that cannot
 /// proceed, recent failures, requests that keep retrying or expired. Bounded.
 /// The movie or episodes a download covered (its own target when none are recorded).
@@ -4956,7 +4964,7 @@ async fn attention_list(
                 )?;
                 let n = page.len() as i64;
                 for g in page.into_iter().filter(|g| {
-                    !downloads::made_good(g, |t| owned_now(&index, t), &active)
+                    !downloads::made_good(g, |t| owned_now(&index, t) || event_filed(c, t), &active)
                         && !downloads::not_wanted(g, |t| downloads::wanted_now(&index, t))
                 }) {
                     if kept.len() >= 100 {

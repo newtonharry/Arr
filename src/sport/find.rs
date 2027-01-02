@@ -18,7 +18,7 @@ use crate::prowlarr::ProwlarrRelease;
 use crate::search;
 use crate::settings::{MediaKind, Settings};
 use crate::title;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// The most search texts sent for one event.
@@ -66,6 +66,16 @@ pub fn availability(ev: &EventRow, sport: Sport, now: OffsetDateTime) -> Result<
     }
 }
 
+/// The day a title names the event by: the day it was where it is played. That is the UTC day
+/// except for the American leagues, whose evening games start after midnight UTC. Six hours
+/// back is the evening before for those (none starts after 21:00 on the Pacific coast), and the
+/// same day for most cards in Asia, which start at about 07:00 UTC. Where the date is all there
+/// is to ask for, `queries_for` asks for the UTC day too.
+fn day_of(start: OffsetDateTime, league: &League) -> time::Date {
+    let american = matches!(league.slug, "nba" | "wnba" | "mls" | "ufc" | "pfl");
+    (start - Duration::hours(if american { 6 } else { 0 })).date()
+}
+
 fn ymd(d: time::Date) -> String {
     format!("{:04} {:02} {:02}", d.year(), u8::from(d.month()), d.day())
 }
@@ -84,7 +94,7 @@ pub fn queries_for(ev: &EventRow, league: &League) -> Vec<String> {
     let Some(start) = time_of(&ev.starts_at) else {
         return vec![];
     };
-    let day = start.date();
+    let day = day_of(start, league);
     let join = |parts: &[&str]| {
         parts
             .iter()
@@ -106,6 +116,8 @@ pub fn queries_for(ev: &EventRow, league: &League) -> Vec<String> {
             if !home.is_empty() && !away.is_empty() {
                 out.push(join(&[&alias, &home, &away]));
                 out.push(join(&[&home, &away, &dmy(day)]));
+            } else {
+                out.push(join(&[&alias, &ymd(start.date())]));
             }
         }
         Sport::Mma => {
@@ -127,6 +139,7 @@ pub fn queries_for(ev: &EventRow, league: &League) -> Vec<String> {
             }
             if out.is_empty() {
                 out.push(join(&[&alias, &ymd(day)]));
+                out.push(join(&[&alias, &ymd(start.date())]));
             }
         }
         Sport::Golf => {
@@ -207,6 +220,47 @@ pub fn earlier_same_pair(ev: &EventRow, earlier: &[EventRow]) -> bool {
                         && names::same_fighter(&s.right, &h.left))
             })
     })
+}
+
+/// Why Arr could not fetch a copy, or could not seed it as its tracker asks: the same two tests
+/// a movie or an episode has to pass. `None` when it can. The words follow "1 copy left out:".
+pub fn not_gettable(
+    r: &ProwlarrRelease,
+    settings: &Settings,
+    native: bool,
+) -> Option<&'static str> {
+    if r.download_url.is_none() && r.magnet_url.is_none() {
+        return Some("with no download link");
+    }
+    let ix = r
+        .indexer_id
+        .and_then(|i| u32::try_from(i).ok())
+        .and_then(|i| settings.indexer(MediaKind::Series, i));
+    // (an indexer Arr does not know has no goal set)
+    let (ratio, minutes, _) = ix.map_or((None, None, None), |ix| {
+        crate::indexer::seed_goals(ix, native)
+    });
+    decision::seed_requirement(r, ratio, minutes)
+        .map(|_| "whose tracker asks for more seeding than Arr is set to do")
+}
+
+/// One copy of each release: where only some copies pass `not_gettable`, one of those.
+pub(super) fn one_gettable_copy_each(
+    mut fetched: search::Fetched,
+    settings: &Settings,
+    native: bool,
+) -> Vec<ProwlarrRelease> {
+    let gets = |r: &ProwlarrRelease| not_gettable(r, settings, native).is_none();
+    let gettable: HashSet<String> = fetched
+        .found
+        .iter()
+        .filter(|(r, _)| gets(r))
+        .map(|(r, _)| r.dedupe_key())
+        .collect();
+    fetched
+        .found
+        .retain(|(r, _)| gets(r) || !gettable.contains(&r.dedupe_key()));
+    fetched.one_copy_each()
 }
 
 /// One release that is the event (or a part of it).
@@ -446,7 +500,8 @@ pub async fn search_event(
         .collect();
     indexers.sort_unstable();
     indexers.dedup();
-    let mut releases: Vec<ProwlarrRelease> = fetched.one_copy_each();
+    let native = backend.is_some_and(|b| b.native().is_some());
+    let mut releases = one_gettable_copy_each(fetched, settings, native);
     // Only what can be read is kept: the rest of a very long list is not an answer about one
     // event, and is not stored.
     let over = releases.len() > MAX_JUDGED;

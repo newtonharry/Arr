@@ -831,3 +831,200 @@ async fn when_plex_cannot_make_the_library_the_import_still_succeeds_and_says_wh
         "{results:?}"
     );
 }
+
+// ------------------------------------------------------------------ after a failed copy
+
+/// The ids of the events `/feed` says need a person.
+async fn needs_you(e: &Exec) -> usize {
+    let (s, v, body) = e.json(e.get("/api/v1/feed")).await;
+    assert_eq!(s, 200, "{body}");
+    v["needs_you"].as_array().unwrap().len()
+}
+
+#[tokio::test]
+async fn a_failed_copy_needs_nobody_once_its_part_is_filed() {
+    let (e, start) = setup().await;
+    let bad = "UFC.334.Gane.vs.Hokit.Main.Card.720p.WEB-DL.H264-DARKSPORT";
+    let prelims = "UFC.334.Gane.vs.Hokit.Prelims.1080p.WEB-DL.H264-DARKSPORT";
+    let good = main_title("");
+    let (bad_hash, r1) = publish(
+        &e,
+        start,
+        bad,
+        vec![
+            (format!("{bad}.mkv"), mkv(3)),
+            ("setup.exe".into(), b"MZ\x90\x00".to_vec()),
+        ],
+    );
+    let (prelims_hash, r2) = publish(&e, start, prelims, vec![(format!("{prelims}.mkv"), mkv(4))]);
+    let (good_hash, r3) = publish(&e, start, &good, vec![(format!("{good}.mkv"), mkv(5))]);
+    stock(&e, vec![r1, r2, r3]);
+    let v = copies(&e).await;
+    let id = |part: &str, resolution: &str| {
+        v["copies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["part"] == part && c["resolution"] == resolution)
+            .unwrap_or_else(|| panic!("{part} {resolution}: {v}"))["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for (copy, hash, needs) in [
+        (id("main", "720p"), bad_hash, 1),
+        // another part says nothing of this one
+        (id("prelims", "1080p"), prelims_hash, 1),
+        (id("main", "1080p"), good_hash, 0),
+    ] {
+        let (s, _, body) = pick(&e, &copy, true).await;
+        assert_eq!(s, 201, "{body}");
+        e.tick().await;
+        e.complete(&hash);
+        e.tick().await;
+        e.tick().await;
+        assert_eq!(needs_you(&e).await, needs, "after {copy}");
+    }
+    assert_eq!(sport_files(&e).await.len(), 2);
+    let (_, v, body) = e.json(e.get("/api/v1/attention")).await;
+    assert_eq!(v["items"].as_array().map(Vec::len), Some(0), "{body}");
+}
+
+#[tokio::test]
+async fn a_whole_event_listed_for_a_part_can_be_picked_for_it() {
+    let (e, start) = setup().await;
+    let full = "UFC.334.Gane.vs.Hokit.Full.Event.1080p.WEB-DL.H264-DARKSPORT";
+    let prelims = "UFC.334.Gane.vs.Hokit.Prelims.1080p.WEB-DL.H264-DARKSPORT";
+    let stocked: Vec<Value> = [full, prelims]
+        .iter()
+        .map(|t| publish(&e, start, t, vec![(format!("{t}.mkv"), mkv(3))]).1)
+        .collect();
+    stock(&e, stocked);
+    let all = copies(&e).await;
+    let id = |part: &str| {
+        all["copies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["part"] == part)
+            .unwrap()["id"]
+            .clone()
+    };
+    let (_, v, body) = e
+        .json(e.get(&format!("/api/v1/sport/event/{EVENT}:main/copies")))
+        .await;
+    assert_eq!(v["copies"][0]["id"], id("whole"), "{body}");
+    let get = |part: &str| {
+        e.json(
+            e.post(&format!("/api/v1/sport/event/{EVENT}:main/get"))
+                .json(&json!({ "id": id(part), "confirm": true })),
+        )
+    };
+    // Another part is still another part.
+    let (s, _, body) = get("prelims").await;
+    assert_eq!(s, 400, "{body}");
+    let (s, v, body) = get("whole").await;
+    assert_eq!(s, 201, "{body}");
+    assert_eq!(
+        v["grab"]["target"], EVENT,
+        "filed as the whole event: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_does_not_say_it_is_whole_answers_for_no_part() {
+    let (e, start) = setup().await;
+    // Beside an explicit main card of the same uploader, the one without a part word is taken
+    // for the whole event, which is a guess.
+    let titles = [
+        main_title(""),
+        format!("UFC.334.Gane.vs.Hokit.720p.WEB-DL.H264-{TAG}"),
+    ];
+    let stocked: Vec<Value> = titles
+        .iter()
+        .map(|t| publish(&e, start, t, vec![(format!("{t}.mkv"), mkv(3))]).1)
+        .collect();
+    stock(&e, stocked);
+    let v = copies(&e).await;
+    let c = v["copies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["part"] == "whole")
+        .unwrap();
+    assert_eq!(c["caution"]["reason"], "unlabelled_full", "{v}");
+    let (s, _, body) = e
+        .json(
+            e.post(&format!("/api/v1/sport/event/{EVENT}:main/get"))
+                .json(&json!({ "id": c["id"], "confirm": true })),
+        )
+        .await;
+    assert_eq!(s, 400, "{body}");
+}
+
+#[tokio::test]
+async fn a_late_copy_with_no_part_word_answers_for_no_part() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (id, start) = ("event:pfl:600061410", days_ago(40));
+    insert_event(&e, id, "PFL Tampa: Cyborg vs. Vieira", start, "played").await;
+    let day = rfc(start)[..10].replace('-', ".");
+    let title = format!("PFL.Tampa.Cyborg.vs.Vieira.{day}.1080p.WEB-DL.H264-{TAG}");
+    let (_, mut r) = publish(&e, start, &title, vec![(format!("{title}.mkv"), mkv(3))]);
+    // (more than 14 days after: that is what its caution says, and not that it has no part word)
+    r["publishDate"] = json!(rfc(start + time::Duration::days(20)));
+    e.search_results("PFL cyborg vieira", vec![r]);
+    let (_, v, body) = e
+        .json(e.get(&format!("/api/v1/sport/event/{id}/copies")))
+        .await;
+    let c = &v["copies"][0];
+    assert_eq!(c["part"], "whole", "{body}");
+    assert_eq!(c["caution"]["reason"], "late_upload", "{body}");
+    let get = |part: &str| {
+        e.json(
+            e.post(&format!("/api/v1/sport/event/{id}{part}/get"))
+                .json(&json!({ "id": c["id"], "confirm": true })),
+        )
+    };
+    let (s, _, body) = get(":main").await;
+    assert_eq!(s, 400, "{} {body}", c["caution"]);
+    let (s, _, body) = get("").await;
+    assert_eq!(s, 201, "{body}");
+}
+
+#[tokio::test]
+async fn a_part_the_league_does_not_have_is_refused_and_an_old_listing_says_nothing_of_its_part() {
+    let (e, start) = setup().await;
+    let full = "UFC.334.Gane.vs.Hokit.Full.Event.1080p.WEB-DL.H264-DARKSPORT";
+    let (_, r) = publish(&e, start, full, vec![(format!("{full}.mkv"), mkv(3))]);
+    stock(&e, vec![r]);
+    let v = copies(&e).await;
+    let id = v["copies"][0]["id"].clone();
+    let get = |event: String| {
+        e.json(
+            e.post(&format!("/api/v1/sport/event/{event}/get"))
+                .json(&json!({ "id": id, "confirm": true })),
+        )
+    };
+    insert_event(&e, "event:nba:600061411", "Heat at Hawks", start, "played").await;
+    for event in [format!("{EVENT}:r3"), "event:nba:600061411:prelims".into()] {
+        let (s, v, body) = get(event.clone()).await;
+        assert_eq!(s, 400, "{event}: {body}");
+        assert_eq!(v["error"]["message"], "this event has no such part");
+    }
+    // A listing from before Arr kept whether the title says its part.
+    e.state
+        .store
+        .with(|c| {
+            c.execute_batch(
+                "ALTER TABLE sport_picks DROP COLUMN part_established;
+                 ALTER TABLE sport_picks ADD COLUMN part_established INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (s, _, body) = get(format!("{EVENT}:main")).await;
+    assert_eq!(s, 400, "{body}");
+    let (s, _, body) = get(EVENT.into()).await;
+    assert_eq!(s, 201, "{body}");
+}

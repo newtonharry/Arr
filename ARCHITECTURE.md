@@ -633,7 +633,9 @@ A person picks a copy by hand; nothing is ever picked automatically.
     (`.`, `-`, `_`, space or none: `2026.01.01`, `01.2026.01`, `01-01-2026`, `20260101`,
     `01012026`), a two-digit year (`01.01.26`), and English month names or abbreviations as day,
     month, year or month, day, year (`Jan.01.2026`, `1 January 2026`). A season span (`2026-27`)
-    is never a date.
+    is never a date, and a number beside a date is not part of it (`Ligue.1.2026.05.09`,
+    `Round.5.2026.05.09`, `AAC.5.1.2026.05.09`, the time in `09.05.2026.20.45`); where it is not
+    clear which three numbers are the date, each reading has to fit (`09.05.2026.12.30`).
     Where day and month are ambiguous it contradicts only if no reading is within a day of the
     event (or outside the tournament, for golf). Not dates: a labelled checksum or id
     (`CRC32.20240101`), a hex run (`[ABCD1234]`), anything inside a resolution, codec or audio
@@ -643,22 +645,27 @@ A person picks a copy by hand; nothing is ever picked automatically.
     of the next (`UFC/333/video.mkv`); one number is tolerated when the stored name has none, two
     different ones are not.
   - *Pairs*: `vs`, `v`, `versus`, `x`, a spaced hyphen. Each side alone, cleaned of league, series,
-    date, part, round and technical words at both ends: a club resolving to another team of the
+    date, part, round and technical words at both ends and cut at the next separator: a club
+    resolving to another team of the
     league contradicts even if the other side is right; a fighter does when the side's last word
-    is the surname of a fighter in another stored event within a year and not of this event; a
+    is the surname of a fighter in another stored event within a year and not of this event, or
+    of a fighter of this event behind another given name or initial (`names::same_fighter`; "Alex" and "Alexander" are one); a
     side that resolves to nobody (given names, initials) is tolerated. No shared words is never a
     contradiction by itself.
   - *Parts* (fight cards): prelims, prelim, preliminary card, preliminaries, early prelims, early
     preliminary card, main card, main event (a single bout), full event, full card, complete,
     and the Spanish and Portuguese forms (preliminares, cartelera preliminar, cartelera
     principal, estelar, card principal, card preliminar); any part other than the one picked,
-    whole event included in both directions, or two in one name, contradicts. Golf: a round number
-    must be the round picked. Team sports: `Round 12`, `Matchweek 9` are a competition round,
+    whole event included in both directions, or two in one name, contradicts ("Full HD" is a
+    picture size, not a part). Golf: a round number, or a day from 1 to 4, must be the round
+    picked, and a date beside it must be that round's day, give or take one. Team sports: `Round 12`, `Matchweek 9` are a competition round,
     compared with the stored round if there is one, never a part.
   - *Markers*: the shoulder words and the multi-word shoulder sequences of the release parser
     (`Press Conference`, `Weigh In`, `Post Fight`, ...), non-event words, and season-and-episode
     patterns (`S01E02`, `S01.E02`, `S01 E02`, `1x02`, `Episode 2`, `Ep 2`).
-  - *Other competitions* (catalogue aliases not part of the event's own name), other sports'
+  - *Other competitions* (catalogue aliases not part of the event's own name; "LIV" is Liverpool
+    when it is the code of one of the event's teams, and only as one side of the name's one pair
+    with the other team), other sports'
     labels, and for golf a known major that is not the event's own.
   Component boundaries are hard (no date, season or pair runs across one); every folder of every
   entry is judged, the base name only of a video. Videos are counted over every extension the code
@@ -741,11 +748,13 @@ own title carries, and a wrong file under an event is the failure it exists to a
   only `likely` (one uploader and two cards are all the evidence): beside a prelims file of the
   same uploader it is sure, beside an explicit "Main Card" file it is the whole event. A rematch
   numeral ("Walker 2") that the schedule does not state is `likely`, unless the store holds an
-  earlier meeting of the pair. With neither number nor names, only a date in the title and no
+  earlier meeting of the pair. A given name written as an initial ("A. Pereira") has to be the
+  first letter of the stored one, and is `likely` then.
+  With neither number nor names, only a date in the title and no
   other card within a day, or the card's place ("PFL Tampa"), give a `likely`.
 - **A golf tournament** needs its name (all of the title's name words are the event's) and a day
   inside it (the source's end date is early by an evening, so the last day is allowed), and `Day N`
-  must agree with the date.
+  must agree with the date. A title with no round answers a request for no round.
 - **The contract of phases C and D: no recommendation, no assurance.** Six rounds did not make
   a `sure` that automation can trust, and nothing automatic exists yet. The matcher keeps its
   internal `sure` / `likely` and every reason, exactly as below (the automatic phase will need

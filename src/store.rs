@@ -553,6 +553,14 @@ impl Store {
         )?;
         // Sport schedules and follows (additive, `src/sport/data.rs`).
         crate::sport::data::create_tables(&conn)?;
+        // Whether a listed copy's title says which part it is; a listing saved before this
+        // column existed counts as one that does not.
+        ensure_column(
+            &conn,
+            "sport_picks",
+            "part_established",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
         })

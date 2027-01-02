@@ -3,6 +3,7 @@
 //! refused (a "Junior" in a fighter's name, a "1." in a club's name, a rematch numeral read as a
 //! card number). The last test is the table of real titles that must match.
 
+use super::Part;
 use super::catalog;
 use super::data::{EventRow, TeamRow};
 use super::match_tests::{at, event, judge_with, known_spans};
@@ -2121,5 +2122,152 @@ fn c48_youth_and_reserve_markers_written_as_letters_and_digits() {
             // (refused, or at most a match that carries a caution: never a clean one)
             assert!(!sure(&v), "{t}: {v:?}");
         }
+    }
+}
+
+// ------------------------------------------------------------------------------ G4
+
+fn fight(stored_name: &str, title: &str) -> Verdict {
+    let ev = stored("event:ufc:7003", stored_name, "2026-10-24T22:00:00Z");
+    judge_with(title, Some("2026-10-25T09:00:00Z"), &ev, false)
+}
+
+#[test]
+fn another_fighter_of_the_same_surname_is_not_this_one() {
+    let michel = "UFC Fight Night: Michel Pereira vs. Jones";
+    let alex = "UFC Fight Night: Alex Pereira vs. Jones";
+    for who in ["A. Pereira", "L. Pereira", "A Pereira", "Alex Pereira"] {
+        let v = fight(
+            michel,
+            &format!("UFC Fight Night {who} vs Jones Main Card 1080p WEB-DL H264-DARKSPORT"),
+        );
+        assert_eq!(
+            v.refusal(),
+            Some(RefusalCode::FightersMismatch),
+            "{who}: {v:?}"
+        );
+    }
+    // A `V` before a name is an initial, not a separator, wherever another one splits the pair.
+    let vitor = "UFC Fight Night: Vitor Pereira vs. Jones";
+    for pair in [
+        "V. Pereira vs Jones",
+        "V Pereira v Jones",
+        "Jones vs V. Pereira",
+        "Jones - V. Pereira",
+    ] {
+        for (series, event) in [
+            ("UFC Fight Night", michel),
+            ("UFC 333", "UFC 333: Michel Pereira vs. Jones"),
+        ] {
+            let title = format!("{series} {pair} Main Card 1080p WEB-DL H264-DARKSPORT");
+            let v = fight(event, &title);
+            assert!(v.refusal().is_some(), "{title}: {v:?}");
+        }
+        let title = format!("UFC Fight Night {pair} Main Card 1080p WEB-DL H264-DARKSPORT");
+        let v = fight(vitor, &title);
+        assert_eq!(reason(&v), Some("unverified_text"), "{title}: {v:?}");
+    }
+    // The right initial fits, and is only a letter: a person is asked.
+    let v = fight(
+        alex,
+        "UFC Fight Night A. Pereira vs Jones Main Card 1080p WEB-DL H264-DARKSPORT",
+    );
+    assert_eq!(reason(&v), Some("unverified_text"), "{v:?}");
+    assert!(!sure(&v));
+    // Names in full, and the surname alone, are as sure as they were.
+    for who in ["Alex Pereira", "Pereira"] {
+        let v = fight(
+            alex,
+            &format!("UFC Fight Night {who} vs Jones Main Card 1080p WEB-DL H264-DARKSPORT"),
+        );
+        assert!(sure(&v), "{who}: {v:?}");
+    }
+}
+
+#[test]
+fn full_hd_says_nothing_about_the_part() {
+    let name = "UFC 333: Volkanovski vs. Evloev";
+    let of = |part: &str| {
+        fight(
+            name,
+            &format!("UFC 333 Volkanovski vs Evloev {part} 1080p WEB-DL H264-DARKSPORT"),
+        )
+    };
+    let part = |v: &Verdict| v.matched().map(|m| m.part);
+    let v = of("Main Card Full HD");
+    assert_eq!((sure(&v), part(&v)), (true, Some(Part::Main)), "{v:?}");
+    let v = of("Prelims Full HD");
+    assert_eq!((sure(&v), part(&v)), (true, Some(Part::Prelims)), "{v:?}");
+    let v = of("Full Event Full HD");
+    assert_eq!((sure(&v), part(&v)), (true, Some(Part::Whole)), "{v:?}");
+    let v = of("Full Event");
+    assert_eq!((sure(&v), part(&v)), (true, Some(Part::Whole)), "{v:?}");
+    // With no part word it is not the whole event, and not sure.
+    let v = of("Full HD");
+    assert_eq!(reason(&v), Some("unlabelled_main"), "{v:?}");
+    let v = fight(
+        name,
+        "UFC 333 Volkanovski vs Evloev 1080p WEB-DL H264-DARKSPORT [Full HD]",
+    );
+    assert_eq!(reason(&v), Some("unlabelled_main"), "{v:?}");
+}
+
+#[test]
+fn livs_code_on_liverpools_own_game_is_not_golf() {
+    let judge_game = |home: &str, away: &str, title: &str| {
+        let mut ev = stored(
+            "event:premier-league:7004",
+            &format!("{home} v {away}"),
+            "2026-11-07T15:00:00Z",
+        );
+        (ev.home_id, ev.home_name) = (Some("1".into()), Some(home.into()));
+        (ev.away_id, ev.away_name) = (Some("2".into()), Some(away.into()));
+        ev.season = None;
+        ev.round = None;
+        let coded = |id: &str, name: &str| TeamRow {
+            abbreviation: Some(name[..3].to_uppercase()),
+            ..team("premier-league", id, name)
+        };
+        let teams = vec![coded("1", home), coded("2", away)];
+        let cx = Context::new(
+            catalog::find("premier-league").unwrap(),
+            &ev,
+            &teams,
+            &[],
+            false,
+            true,
+            known_spans(true),
+            true,
+        );
+        judge(
+            &release::parse(title, Some(at("2026-11-07T20:00:00Z"))),
+            &ev,
+            &cx,
+        )
+    };
+    let v = judge_game(
+        "Liverpool",
+        "Chelsea",
+        "EPL 2026 11 07 Liverpool vs Chelsea 1080p WEB-DL H264-DARKSPORT [EN, DAZN LIV]",
+    );
+    assert!(sure(&v), "{v:?}");
+    for (home, away, title) in [
+        (
+            "Everton",
+            "Chelsea",
+            "EPL 2026 11 07 Everton vs Chelsea 1080p WEB-DL H264-DARKSPORT [EN, DAZN LIV]",
+        ),
+        (
+            "Liverpool",
+            "Chelsea",
+            "EPL 2026 11 07 Liverpool vs Chelsea 1080p WEB-DL H264-DARKSPORT [LIV Golf]",
+        ),
+    ] {
+        let v = judge_game(home, away, title);
+        assert_eq!(
+            v.refusal(),
+            Some(RefusalCode::AmbiguousLeague),
+            "{title}: {v:?}"
+        );
     }
 }
