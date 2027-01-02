@@ -303,6 +303,92 @@ async fn schema_2_database_migrates_to_3_keeping_plans_and_keys() {
     assert!(store.get("pln_v2".into()).await.unwrap().is_some());
 }
 
+/// Every table, index and column of the database, and the plans and keys it holds.
+fn contents(db: &Path) -> Vec<String> {
+    let c = rusqlite::Connection::open(db).unwrap();
+    let mut out = vec![];
+    for sql in [
+        "SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_master ORDER BY 1",
+        "SELECT key || '=' || value FROM meta ORDER BY 1",
+        "SELECT id || ' ' || COALESCE(idempotency_key, '') || ' ' || plan_json FROM plans ORDER BY 1",
+    ] {
+        let mut stmt = c.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        out.extend(rows.map(|r| r.unwrap()));
+    }
+    out
+}
+
+#[tokio::test]
+async fn an_upgrade_that_fails_halfway_leaves_the_old_database_as_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.sqlite");
+    write_v1(&db);
+    // A table in the way of one of the last steps: its index names columns this one lacks.
+    let in_the_way = |sql: &str| {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    in_the_way("CREATE TABLE sport_events (id TEXT PRIMARY KEY)");
+    let before = contents(&db);
+    let err = Store::open(&db).err().expect("the upgrade fails");
+    assert!(format!("{err:#}").contains("league"), "{err:#}");
+    assert!(contents(&db) == before, "the database changed");
+
+    // With the cause gone, the same database upgrades with everything in it.
+    in_the_way("DROP TABLE sport_events");
+    let store = Store::open(&db).unwrap();
+    let (p, fp) = store
+        .by_idempotency_key("legacy-key".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((p.id.as_str(), fp.as_str()), ("pln_legacy", "legacy-fp"));
+    assert!(store.get("pln_plain".into()).await.unwrap().is_some());
+}
+
+#[test]
+fn a_database_from_a_newer_version_is_refused_and_left_as_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.sqlite");
+    write_v1(&db);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "UPDATE meta SET value = '4' WHERE key = 'schema_version'; DROP INDEX plans_created;",
+        )
+        .unwrap();
+    let before = contents(&db);
+    let err = Store::open(&db).err().expect("a newer schema is refused");
+    assert_eq!(
+        err.to_string(),
+        "state database schema 4 is not supported by this build"
+    );
+    assert!(contents(&db) == before, "the database changed");
+}
+
+#[test]
+fn opening_an_up_to_date_database_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.sqlite");
+    drop(Store::open(&db).unwrap());
+    // Another connection sees a new `data_version` after any commit but its own.
+    let other = rusqlite::Connection::open(&db).unwrap();
+    let version = || -> i64 {
+        other
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    let (before, bytes) = (version(), std::fs::read(&db).unwrap());
+    let store = Store::open(&db).unwrap();
+    assert_eq!(version(), before, "nothing was committed");
+    drop(store);
+    drop(other);
+    assert!(std::fs::read(&db).unwrap() == bytes, "the file is the same");
+}
+
 #[tokio::test]
 async fn schema_3_columns_added_later_are_migrated_in_place() {
     let tmp = tempfile::tempdir().unwrap();

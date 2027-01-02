@@ -4,7 +4,7 @@
 
 use crate::plan::{Plan, PlanState};
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -376,7 +376,7 @@ impl Store {
             crate::fsutil::write_new_private_file(path, b"")?;
         }
         crate::fsutil::check_private_file(path)?;
-        let conn =
+        let mut conn =
             Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -384,6 +384,16 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         // Page cache in KiB (SQLite's default is 2 MB per connection).
         conn.pragma_update(None, "cache_size", -1024)?;
+        // Immediate, so another process that opens the same file waits for its turn.
+        Self::migrate(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)?;
+        Ok(Store {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Creates or upgrades the tables, all or nothing: an error or a crash on the way leaves
+    /// the database as it was. Writes nothing when it is up to date.
+    fn migrate(conn: Transaction<'_>) -> Result<()> {
         conn.execute_batch(SCHEMA)?;
         let version: Option<String> = conn
             .query_row(
@@ -392,37 +402,32 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let mut conn = conn;
         match version.as_deref() {
             None => {
-                let tx = conn.transaction()?;
-                tx.execute_batch(BINDINGS)?;
-                tx.execute_batch(EXECUTION)?;
-                tx.execute(
+                conn.execute_batch(BINDINGS)?;
+                conn.execute_batch(EXECUTION)?;
+                conn.execute(
                     "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
                     [SCHEMA_VERSION],
                 )?;
-                tx.commit()?;
             }
             Some(v @ ("1" | "2")) => {
-                // Migrate in place, in one transaction: keep every plan; schema 1 key
-                // bindings move into the bindings table; schema 3 adds execution tables.
-                let tx = conn.transaction()?;
+                // Migrate in place: keep every plan; schema 1 key bindings move into the
+                // bindings table; schema 3 adds execution tables.
                 if v == "1" {
-                    tx.execute_batch(BINDINGS)?;
-                    tx.execute(
+                    conn.execute_batch(BINDINGS)?;
+                    conn.execute(
                         "INSERT INTO idempotency_keys (key, fingerprint, plan_id, bound_at)
                          SELECT idempotency_key, COALESCE(request_fingerprint, ''), id, created_at
                          FROM plans WHERE idempotency_key IS NOT NULL",
                         [],
                     )?;
                 }
-                tx.execute_batch(EXECUTION)?;
-                tx.execute(
+                conn.execute_batch(EXECUTION)?;
+                conn.execute(
                     "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
                     [SCHEMA_VERSION],
                 )?;
-                tx.commit()?;
             }
             Some(SCHEMA_VERSION) => {}
             Some(other) => bail!("state database schema {other} is not supported by this build"),
@@ -539,9 +544,8 @@ impl Store {
         )?;
         // Sport schedules and follows (additive, `src/sport/data.rs`).
         crate::sport::data::create_tables(&conn)?;
-        Ok(Store {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        conn.commit()?;
+        Ok(())
     }
 
     /// Runs `f` on the single connection on a blocking thread (serialised by the mutex).
