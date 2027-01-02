@@ -1080,7 +1080,7 @@ fn search_targets(st: &AppState, id: MediaId, now: OffsetDateTime) -> Vec<MediaI
 
 /// What a search of `target` would look for, each by itself: a season's missing episodes, or
 /// the target.
-fn units_of(index: &CatalogIndex, target: MediaId, now: OffsetDateTime) -> Vec<MediaId> {
+pub(crate) fn units_of(index: &CatalogIndex, target: MediaId, now: OffsetDateTime) -> Vec<MediaId> {
     match target {
         MediaId::Season(k, n) => index
             .series(k)

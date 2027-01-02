@@ -371,7 +371,7 @@ async fn every_route_of_the_router_has_a_parity_entry() {
     // Without a token a route that exists answers 401 (or 200 when public) and anything else
     // 404 or 405, before any handler runs: so the router itself says which methods each of
     // its paths has.
-    let anon = reqwest::Client::new();
+    let anon = http_client();
     let mut served = BTreeSet::new();
     let paths = arr::api::route_paths();
     assert_eq!(

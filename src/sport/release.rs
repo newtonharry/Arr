@@ -17,6 +17,7 @@
 use super::catalog::{self, League};
 use crate::quality::Quality;
 use crate::title;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use time::{Date, Month, OffsetDateTime};
 
@@ -457,6 +458,15 @@ enum Tok {
 /// A soft hyphen or a zero-width space inside a word is dropped, so the word is whole again; any
 /// other entity becomes a space. Nothing can hide a word from the checks behind one.
 fn decode(raw: &str) -> String {
+    // (everything it looks for is an entity or is not ASCII)
+    if raw.is_ascii() && !raw.contains('&') {
+        return raw.to_string();
+    }
+    decode_any(raw)
+}
+
+/// [`decode`] for any text.
+fn decode_any(raw: &str) -> String {
     let mut s = raw
         .replace("&nbsp;", " ")
         .replace("&amp;", " and ")
@@ -613,7 +623,7 @@ fn date_of(y: i32, m: u32, d: u32) -> Option<Date> {
 
 /// Folds runs of words that are dates or seasons into one token. Day-month-year needs `.`, `-`
 /// or `/` between its numbers and is always read day first; year-month-day takes a space too.
-fn fold_dates(toks: Vec<Tok>) -> (Vec<Tok>, bool) {
+fn fold_dates(toks: &[Tok]) -> (Vec<Tok>, bool) {
     let mut out: Vec<Tok> = vec![];
     let mut unreadable = false;
     let mut i = 0;
@@ -1113,7 +1123,35 @@ fn glued_shoulder(w: &str) -> Option<&'static str> {
     SHOULDER_SUBSTRINGS.iter().copied().find(|s| w.contains(s))
 }
 
-static ALIASES: LazyLock<Vec<(&'static League, Vec<String>)>> = LazyLock::new(|| {
+/// The shoulder marker inside each word, and inside each two and three neighbouring words joined,
+/// in the order they stand.
+fn glued_shoulders(words: &[&str]) -> Vec<&'static str> {
+    // A marker in a few words joined is in all of them joined: most titles have none there, and
+    // are done.
+    let all = words.concat();
+    if SHOULDER_SUBSTRINGS.iter().any(|s| all.contains(s)) {
+        glued_shoulders_of_each(words)
+    } else {
+        vec![]
+    }
+}
+
+fn glued_shoulders_of_each(words: &[&str]) -> Vec<&'static str> {
+    let mut found = vec![];
+    for i in 0..words.len() {
+        let mut joined = String::new();
+        for next in words[i..].iter().take(3) {
+            joined.push_str(next);
+            found.extend(glued_shoulder(&joined));
+        }
+    }
+    found
+}
+
+type Alias = (&'static League, Vec<String>);
+
+/// Every name of every competition, as the words it is matched by, in the catalog's order.
+fn aliases() -> Vec<Alias> {
     let mut v = vec![];
     for l in catalog::LEAGUES {
         for a in std::iter::once(&l.name).chain(l.aliases.iter()) {
@@ -1124,6 +1162,16 @@ static ALIASES: LazyLock<Vec<(&'static League, Vec<String>)>> = LazyLock::new(||
         }
     }
     v
+}
+
+/// [`aliases`] by their first word, each list still in the catalog's order: a word of a title is
+/// only compared with the names that start with it.
+static ALIASES: LazyLock<HashMap<String, Vec<Alias>>> = LazyLock::new(|| {
+    let mut m: HashMap<String, Vec<Alias>> = HashMap::new();
+    for (league, words) in aliases() {
+        m.entry(words[0].clone()).or_default().push((league, words));
+    }
+    m
 });
 
 #[derive(Debug, Clone, Copy)]
@@ -1138,15 +1186,15 @@ const MAX_HITS: usize = 32;
 
 /// Every place a competition's name stands in the title, longer names first at one place, nested
 /// names dropped. Work is bounded: a title has at most `MAX_WORDS` words (checked before this
-/// runs), each word is compared with every name once, and at most `MAX_HITS` hits are kept, so
-/// the passes after that are over a short list. `None` when there are more.
+/// runs), each word is compared once with every name that starts with it, and at most `MAX_HITS`
+/// hits are kept, so the passes after that are over a short list. `None` when there are more.
 fn find_hits(toks: &[Tok]) -> Option<Vec<Hit>> {
     let mut hits: Vec<Hit> = vec![];
     for i in 0..toks.len() {
-        if !matches!(toks[i], Tok::W(..)) {
+        let Tok::W(first, _) = &toks[i] else {
             continue;
-        }
-        for (league, alias) in ALIASES.iter() {
+        };
+        for (league, alias) in ALIASES.get(first).into_iter().flatten() {
             let end = i + alias.len();
             if end > toks.len() {
                 continue;
@@ -1415,13 +1463,14 @@ fn parse_bounded(
         return None;
     }
     let (main, groups) = split_groups(&clean)?;
-    let (toks, unreadable_main) = fold_dates(lex(&main));
+    let main_toks = lex(&main);
+    let (toks, unreadable_main) = fold_dates(&main_toks);
     let mut unreadable = unreadable_main;
     let mut gtoks: Vec<Vec<Tok>> = vec![];
     let mut count = toks.len();
     for g in &groups {
         // Forum titles keep the date in the format block: `[Rugby, 05.02.2022, HDTV/1080p]`.
-        let (t, u) = fold_dates(lex(g));
+        let (t, u) = fold_dates(&lex(g));
         unreadable |= u;
         count += t.len();
         gtoks.push(t);
@@ -1442,8 +1491,9 @@ fn parse_bounded(
     // The title's words in the order a reader sees them, across brackets, parentheses, braces,
     // bars and separators alike: phrases ("Main [Event]", "Round | Up") are read over these,
     // before any word is given a role.
-    let flat_toks = lex(&clean);
-    let flat: Vec<&str> = words_of(&flat_toks);
+    // (with no groups the title's own text is all of it, and is already read)
+    let flat_toks = (!groups.is_empty()).then(|| lex(&clean));
+    let flat: Vec<&str> = words_of(flat_toks.as_ref().unwrap_or(&main_toks));
     // Every word of the title and of its groups, with a break between them so that a phrase
     // never runs from one into the next.
     let mut all_words: Vec<&str> = words.clone();
@@ -1463,11 +1513,10 @@ fn parse_bounded(
     }
     // A competition named only in a group ("[Bundesliga]") counts too: a title that names two
     // is ambiguous, wherever the second stands.
-    for g in &gtoks {
-        for h in find_hits(g)? {
-            if !leagues.iter().any(|l| l.slug == h.league.slug) {
-                leagues.push(h.league);
-            }
+    let ghits: Vec<Vec<Hit>> = gtoks.iter().map(|g| find_hits(g)).collect::<Option<_>>()?;
+    for h in ghits.iter().flatten() {
+        if !leagues.iter().any(|l| l.slug == h.league.slug) {
+            leagues.push(h.league);
         }
     }
     let mut league_hits: Vec<LeagueHit> = vec![];
@@ -1495,9 +1544,9 @@ fn parse_bounded(
     for h in &hits {
         league_hits.push(hit_of(&toks, h));
     }
-    for g in &gtoks {
-        for h in find_hits(g)? {
-            league_hits.push(hit_of(g, &h));
+    for (g, found) in gtoks.iter().zip(&ghits) {
+        for h in found {
+            league_hits.push(hit_of(g, h));
         }
     }
     let primary = hits.first().copied();
@@ -1569,15 +1618,9 @@ fn parse_bounded(
     }
     // ...inside a word, and across the boundary of neighbouring words, whatever the mark between
     // them ("Round-UP", "Wrap.Up", "Post Fight"): up to three words are joined and tried.
-    for i in 0..flat.len() {
-        let mut joined = String::new();
-        for next in flat[i..].iter().take(3) {
-            joined.push_str(next);
-            if let Some(s) = glued_shoulder(&joined)
-                && !shoulder.contains(&s)
-            {
-                shoulder.push(s);
-            }
+    for s in glued_shoulders(&flat) {
+        if !shoulder.contains(&s) {
+            shoulder.push(s);
         }
     }
     let mut non_event: Vec<&'static str> = vec![];
@@ -2104,6 +2147,7 @@ fn parse_bounded(
 
 #[cfg(test)]
 mod tests {
+    use super::super::match_tests;
     use super::*;
 
     fn d(y: i32, m: u8, day: u8) -> Date {
@@ -2370,5 +2414,183 @@ mod tests {
         assert_eq!(r("Final").standing(&r("Matchweek 9")), Incomparable);
         assert_eq!(r("Game 7").standing(&r("Game 7")), Equal);
         assert_eq!(r("Group B").standing(&r("Group C")), Different);
+    }
+
+    /// `find_hits` as it was before the names were filed by their first word: every word of the
+    /// title against every name.
+    fn find_hits_plainly(all: &[Alias], toks: &[Tok]) -> Option<Vec<Hit>> {
+        let mut hits: Vec<Hit> = vec![];
+        for i in 0..toks.len() {
+            if !matches!(toks[i], Tok::W(..)) {
+                continue;
+            }
+            for (league, alias) in all {
+                let end = i + alias.len();
+                if end > toks.len() {
+                    continue;
+                }
+                let same = toks[i..end]
+                    .iter()
+                    .zip(alias)
+                    .all(|(t, a)| matches!(t, Tok::W(s, _) if s == a));
+                if same {
+                    hits.push(Hit {
+                        start: i,
+                        end,
+                        league,
+                    });
+                    if hits.len() > MAX_HITS {
+                        return None;
+                    }
+                }
+            }
+        }
+        let all = hits.clone();
+        hits.retain(|h| {
+            !all.iter().any(|o| {
+                (o.start, o.end) != (h.start, h.end)
+                    && o.start <= h.start
+                    && h.end <= o.end
+                    && o.end - o.start > h.end - h.start
+            })
+        });
+        hits.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
+        let mut seen: Vec<(usize, usize, &str)> = vec![];
+        hits.retain(|h| {
+            let k = (h.start, h.end, h.league.slug);
+            let fresh = !seen.contains(&k);
+            seen.push(k);
+            fresh
+        });
+        Some(hits)
+    }
+
+    /// The text of every string in a source file (comments and characters skipped), so that
+    /// every name a test is written with is read here too, whichever test it is in.
+    fn strings_of(source: &str) -> Vec<String> {
+        let b = source.as_bytes();
+        let (mut i, mut out) = (0, vec![]);
+        while i < b.len() {
+            match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => {
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'\'' if b.get(i + 2) == Some(&b'\'') => i += 3,
+                b'"' => {
+                    let start = i + 1;
+                    i = start;
+                    while i < b.len() && b[i] != b'"' {
+                        i += if b[i] == b'\\' { 2 } else { 1 };
+                    }
+                    out.push(source[start..i.min(b.len())].to_string());
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_quick_ways_read_a_title_as_the_plain_ones_do() {
+        let all = aliases();
+        let mut names: Vec<String> = [
+            include_str!("release.rs"),
+            include_str!("match_tests.rs"),
+            include_str!("review_tests.rs"),
+            include_str!("review2_tests.rs"),
+            include_str!("review3_tests.rs"),
+            include_str!("review4_tests.rs"),
+            include_str!("review5_tests.rs"),
+            include_str!("review6_tests.rs"),
+            include_str!("../../tests/sport.rs"),
+            include_str!("../../tests/sport_copies.rs"),
+            include_str!("../../tests/sport_get.rs"),
+            include_str!("../../tests/sport_review1.rs"),
+            include_str!("../../tests/sport_review2.rs"),
+            include_str!("../../tests/sport_scanner.rs"),
+        ]
+        .into_iter()
+        .flat_map(strings_of)
+        .collect();
+        assert!(names.len() > 4_000, "{} strings were read", names.len());
+        // (the tables again, for the names with an escaped character in them)
+        names.extend(match_tests::table().into_iter().map(|t| t.0.to_string()));
+        names.extend(match_tests::sure_table().into_iter().map(|t| t.0));
+
+        // Made-up names: whole competition names, their single words, and words that are in
+        // none, in any order and with any separator. The seed is fixed.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut pick = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let whole: Vec<String> = all.iter().map(|(_, words)| words.join(" ")).collect();
+        let single: Vec<String> = all.iter().flat_map(|(_, words)| words.clone()).collect();
+        let others = [
+            "Chelsea", "vs", "2026", "10", "31", "1080p", "@", "|", "[", "]", "{", "}", "O'Neill",
+            "&", "&amp;", "&eacute;", "&#233;", "&shy;", "Köln", "É", "ﬁ", "İ", "Ł", "’", "\u{ad}",
+            "\u{200b}", "\u{a0}", "東京", "\0", "\t", "\r", "\n", "\u{7f}",
+        ];
+        let separators = [" ", " ", ".", "-", " - ", "_", "/", "  ", ""];
+        for n in 0..5_000 {
+            // (one in fifty is long enough to hold more names than a title may)
+            let words = if n % 50 == 0 { 60 } else { 1 + pick(12) };
+            let mut name = String::new();
+            for _ in 0..words {
+                name += match pick(4) {
+                    0 | 1 => &whole[pick(whole.len())],
+                    2 => &single[pick(single.len())],
+                    _ => others[pick(others.len())],
+                };
+                name += separators[pick(separators.len())];
+            }
+            names.push(name);
+        }
+
+        let key = |hits: Option<Vec<Hit>>| -> Option<Vec<(usize, usize, &str)>> {
+            hits.map(|v| v.iter().map(|h| (h.start, h.end, h.league.slug)).collect())
+        };
+        // (both ways join the words with the same code, so what that finds is written out)
+        assert_eq!(
+            glued_shoulders(&["ufc", "high", "li", "ghts"]),
+            ["highlight"]
+        );
+        assert!(glued_shoulders(&["hi", "gh", "li", "ght"]).is_empty());
+        let (mut found, mut several, mut too_many, mut glued) = (0, 0, 0, 0);
+        for name in &names {
+            // The short cuts for plain text, and for a title with no groups.
+            assert_eq!(decode(name), decode_any(name), "{name}");
+            assert_eq!(title::fold_chars(name), title::fold_any(name), "{name}");
+            if let Some((main, groups)) = split_groups(name)
+                && groups.is_empty()
+            {
+                assert_eq!(main, *name);
+            }
+            let toks = lex(name);
+            let words = words_of(&toks);
+            let each = glued_shoulders_of_each(&words);
+            assert_eq!(glued_shoulders(&words), each, "{name}");
+            glued += each.len();
+            // (with the dates folded, as the parser does it, and without)
+            for toks in [fold_dates(&toks).0, toks] {
+                let want = key(find_hits_plainly(&all, &toks));
+                assert_eq!(key(find_hits(&toks)), want, "{name}");
+                match want {
+                    None => too_many += 1,
+                    Some(v) if v.len() > 1 => several += 1,
+                    Some(v) => found += v.len(),
+                }
+            }
+        }
+        // The comparison is worth something only if every outcome came up.
+        assert!(
+            found > 500 && several > 500 && too_many > 50 && glued > 100,
+            "{found} {several} {too_many} {glued}"
+        );
     }
 }

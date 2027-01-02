@@ -385,7 +385,9 @@ async fn setup_cmd(
         if db.exists() {
             let store = store::Store::open(&db)?;
             (
-                store.blocking(|c| library::load_index(c))?,
+                store.blocking(|c| {
+                    library::load_index(c, &library::index_source(&store, c, now)?)
+                })?,
                 store.blocking(|c| setup::active_grabs(c))?,
             )
         } else {

@@ -455,6 +455,24 @@ pub(super) fn judge_known(
     judge(&parsed, ev, &cx)
 }
 
+/// What is known around `ev` when `events` are its league's: everything, in full.
+pub(super) fn context_among<'a>(
+    ev: &EventRow,
+    teams: &'a [TeamRow],
+    events: &'a [EventRow],
+) -> Context<'a> {
+    Context::new(
+        catalog::find(&ev.league).unwrap(),
+        ev,
+        teams,
+        events,
+        false,
+        true,
+        known_spans(true),
+        true,
+    )
+}
+
 fn verdict(title: &str, published: Option<&str>, id: &str) -> Verdict {
     judge_with(title, published, &event(id), false)
 }
@@ -489,6 +507,16 @@ pub(super) fn sure_table() -> Vec<(String, Option<&'static str>, &'static str)> 
             _ => None,
         })
         .collect()
+}
+
+/// `title` with each run of spaces as one space and none at its ends. The parser reads both the
+/// same (`extra_spaces_change_nothing_a_title_says`), so a test that makes titles by putting
+/// words into one judges only the first of those that differ in nothing else. (Too long a title
+/// is not read at all, so there its spaces would count.)
+pub(super) fn one_spaced(title: &str) -> String {
+    assert!(title.len() <= super::release::MAX_TITLE_BYTES, "{title}");
+    let words: Vec<&str> = title.split(' ').filter(|w| !w.is_empty()).collect();
+    words.join(" ")
 }
 
 pub(super) fn table() -> Vec<(&'static str, Option<&'static str>, &'static str, Want)> {
@@ -1656,17 +1684,32 @@ fn a_release_is_sure_of_at_most_one_event() {
         };
         titles.push((title, Some(e.starts_at.clone())));
     }
+    // (an event's surroundings are worked out once, and a title is read once: its publish time
+    // is only carried along)
+    let around: Vec<(Vec<TeamRow>, Vec<EventRow>)> = events
+        .iter()
+        .map(|e| {
+            let league = events.iter().filter(|o| o.league == e.league);
+            (teams_of(&e.league), league.cloned().collect())
+        })
+        .collect();
+    let judges: Vec<(&EventRow, Context)> = events
+        .iter()
+        .zip(&around)
+        .map(|(e, (teams, near))| (e, context_among(e, teams, near)))
+        .collect();
     for (title, published) in &titles {
-        let sure: Vec<&str> = events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    judge_with(title, published.as_deref(), e, false),
-                    Verdict::Match(ref m) if m.confidence == Confidence::Sure
-                )
-            })
-            .map(|e| e.id.as_str())
-            .collect();
+        let mut parsed = release::parse(title, None);
+        let mut sure: Vec<&str> = vec![];
+        for (e, cx) in &judges {
+            parsed.published = published_for(published.as_deref(), e);
+            if matches!(
+                judge(&parsed, e, cx),
+                Verdict::Match(ref m) if m.confidence == Confidence::Sure
+            ) {
+                sure.push(&e.id);
+            }
+        }
         assert!(sure.len() <= 1, "{title} is sure of {sure:?}");
     }
     // The titles written from an event match that event, and no other one with sure.

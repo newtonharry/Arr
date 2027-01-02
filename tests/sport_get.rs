@@ -52,7 +52,16 @@ async fn insert_event(e: &Exec, id: &str, name: &str, start: OffsetDateTime, sta
 
 /// A UFC card two days ago, and the harness; the sport folder is `<library>/Sport`.
 async fn setup() -> (Exec, OffsetDateTime) {
-    let e = start_exec(ExecOptions::default()).await;
+    setup_with(ExecOptions::no_library()).await
+}
+
+/// The same with movies and shows there, for a test that reads what covers them too.
+async fn setup_with_library() -> (Exec, OffsetDateTime) {
+    setup_with(ExecOptions::default()).await
+}
+
+async fn setup_with(o: ExecOptions) -> (Exec, OffsetDateTime) {
+    let e = start_exec(o).await;
     let start = days_ago(2);
     insert_event(&e, EVENT, "UFC 334: Gane vs. Hokit", start, "played").await;
     (e, start)
@@ -162,7 +171,7 @@ async fn pick_and_file(e: &Exec, start: OffsetDateTime) -> (String, String) {
 
 #[tokio::test]
 async fn a_picked_copy_is_filed_under_sport_named_from_the_event() {
-    let (e, start) = setup().await;
+    let (e, start) = setup_with_library().await;
     let (files0, targets0, media0) = (
         count(&e, "files").await,
         count(&e, "file_targets").await,
@@ -200,7 +209,7 @@ async fn a_picked_copy_is_filed_under_sport_named_from_the_event() {
 
 #[tokio::test]
 async fn the_feed_and_the_queue_name_a_sport_download_from_the_event() {
-    let (e, start) = setup().await;
+    let (e, start) = setup_with_library().await;
     let title = main_title("");
     let (hash, r) = publish(&e, start, &title, vec![(format!("{title}.mkv"), mkv(3))]);
     stock(&e, vec![r]);
@@ -413,7 +422,7 @@ async fn a_video_too_short_for_the_part_fails_when_the_bounds_are_on() {
     let (e, start) = {
         let e = start_exec(ExecOptions {
             sample_detection: true,
-            ..Default::default()
+            ..ExecOptions::no_library()
         })
         .await;
         let start = days_ago(2);
@@ -448,7 +457,7 @@ async fn a_video_too_short_for_the_part_fails_when_the_bounds_are_on() {
 
 #[tokio::test]
 async fn nothing_that_exists_is_overwritten_and_movies_and_series_never_notice() {
-    let (e, start) = setup().await;
+    let (e, start) = setup_with_library().await;
     // A movie root file and a library listing as they are before.
     let routes = [
         "/api/v1/library/movies",
@@ -572,7 +581,7 @@ async fn an_ffprobe_that_does_not_work_blocks_the_import_instead_of_failing_it()
 
 #[tokio::test]
 async fn an_event_id_sent_to_every_route_that_takes_a_media_id_is_refused() {
-    let (e, _start) = setup().await;
+    let (e, _start) = setup_with_library().await;
     let id = EVENT;
     let mut tried = 0;
     for (method, path) in arr::api::ROUTES {
@@ -734,7 +743,7 @@ async fn a_crash_after_the_commit_leaves_the_file_and_its_row() {
 async fn with_plex(extra: &str) -> (Exec, OffsetDateTime) {
     let e = start_exec(ExecOptions {
         plex_extra: extra.to_string(),
-        ..Default::default()
+        ..ExecOptions::no_library()
     })
     .await;
     let start = days_ago(2);
@@ -843,7 +852,7 @@ async fn needs_you(e: &Exec) -> usize {
 
 #[tokio::test]
 async fn a_failed_copy_needs_nobody_once_its_part_is_filed() {
-    let (e, start) = setup().await;
+    let (e, start) = setup_with_library().await;
     let bad = "UFC.334.Gane.vs.Hokit.Main.Card.720p.WEB-DL.H264-DARKSPORT";
     let prelims = "UFC.334.Gane.vs.Hokit.Prelims.1080p.WEB-DL.H264-DARKSPORT";
     let good = main_title("");
@@ -964,7 +973,7 @@ async fn a_file_that_does_not_say_it_is_whole_answers_for_no_part() {
 
 #[tokio::test]
 async fn a_late_copy_with_no_part_word_answers_for_no_part() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let (id, start) = ("event:pfl:600061410", days_ago(40));
     insert_event(&e, id, "PFL Tampa: Cyborg vs. Vieira", start, "played").await;
     let day = rfc(start)[..10].replace('-', ".");

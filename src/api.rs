@@ -189,8 +189,9 @@ pub struct AppState {
     pub plex: Option<Plex>,
     pub worker: Worker,
     index: RwLock<Arc<CatalogIndex>>,
-    /// Serialises index reloads, so an older snapshot never replaces a newer one.
-    index_lock: tokio::sync::Mutex<()>,
+    /// Serialises index reloads, so an older snapshot never replaces a newer one. Holds what
+    /// the current index was built from.
+    index_lock: tokio::sync::Mutex<library::IndexSource>,
     /// One plan is executed at a time.
     plans_lock: tokio::sync::Mutex<()>,
     /// Serialises library mutations (add, PATCH, DELETE): each one checks and changes
@@ -287,7 +288,12 @@ impl AppState {
             store.blocking(|c| bind_backend(c, backend))?;
         }
         let now = OffsetDateTime::now_utc();
-        let index = store.blocking(|c| library::load_index(c))?;
+        let (source, index) = store.blocking(|c| {
+            let c = c.transaction()?;
+            let source = library::index_source(&store, &c, now)?;
+            let index = library::load_index(&c, &source)?;
+            Ok((source, index))
+        })?;
         let loaded = active.map(|l| Arc::new(Loaded::from(l)));
         let search = if !cfg.indexers.is_empty() {
             Some(Backend::Native(Arc::new(Registry::new(
@@ -326,7 +332,7 @@ impl AppState {
             plex: cfg.plex.clone().map(Plex::new),
             worker: Worker::new(),
             index: RwLock::new(Arc::new(index)),
-            index_lock: tokio::sync::Mutex::new(()),
+            index_lock: tokio::sync::Mutex::new(source),
             plans_lock: tokio::sync::Mutex::new(()),
             library_lock: tokio::sync::Mutex::new(()),
             searching: Mutex::new(HashMap::new()),
@@ -390,9 +396,32 @@ impl AppState {
 
     /// Rebuilds the index from the managed catalog tables.
     pub async fn reload_index(&self) -> anyhow::Result<()> {
+        self.rebuild_index(false).await
+    }
+
+    /// `reload_index`, unless the index would come out the same.
+    pub async fn refresh_index(&self) -> anyhow::Result<()> {
+        self.rebuild_index(true).await
+    }
+
+    async fn rebuild_index(&self, only_if_changed: bool) -> anyhow::Result<()> {
         {
-            let _one_at_a_time = self.index_lock.lock().await;
-            let idx = self.store.with(|c| library::load_index(c)).await?;
+            let mut built_from = self.index_lock.lock().await;
+            let same = only_if_changed.then(|| built_from.clone());
+            let store = self.store.clone();
+            let read = self.store.with(move |c| {
+                // One transaction, so what another program writes meanwhile is in all of it or none.
+                let c = c.transaction()?;
+                let source = library::index_source(&store, &c, OffsetDateTime::now_utc())?;
+                if same.as_ref() == Some(&source) {
+                    return Ok(None);
+                }
+                let idx = library::load_index(&c, &source)?;
+                Ok(Some((source, idx)))
+            });
+            let Some((source, idx)) = read.await? else {
+                return Ok(());
+            };
             let pause = {
                 let mut p = RELOAD_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
                 let at = p.iter().position(|(d, _)| *d == self.cfg.state_dir);
@@ -402,6 +431,7 @@ impl AppState {
                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             }
             *self.index.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(idx);
+            *built_from = source;
         }
         crate::lifecycle::trim_malloc();
         Ok(())
@@ -517,7 +547,7 @@ impl AppState {
         // is over: the plan may be cancelled, or another one made, during the search.
         let mut failure = None;
         for _ in 0..3 {
-            if !(executed && wants_replacement(&last.plan)) {
+            if !(executed && self.replaces(&last.plan, requested).await?) {
                 break;
             }
             let failed = Some(last.plan.id.clone());
@@ -595,7 +625,7 @@ impl AppState {
                 plan.state,
                 PlanState::ShadowPlanned | PlanState::ShadowPartial
             ) {
-            self.execute_plan(&plan.id, origin).await?
+            self.execute_plan(&plan.id, origin, false).await?
         } else {
             plan
         };
@@ -611,7 +641,7 @@ impl AppState {
         revisions: bool,
         now: OffsetDateTime,
     ) -> Result<(Plan, bool), ApiError> {
-        if wants_replacement(&plan) {
+        if self.replaces(&plan, plan.requested_target).await? {
             let a = self
                 .acquire_instead_of(
                     Some(plan.id),
@@ -628,6 +658,22 @@ impl AppState {
             .await
             .map_err(internal("request"))?;
         Ok((plan, false))
+    }
+
+    /// Whether another plan is to take the place of this executed one. Not while something of
+    /// it is on hold, which a person cancelled meanwhile: the request waits for that.
+    async fn replaces(&self, plan: &Plan, requested: MediaId) -> Result<bool, ApiError> {
+        if !wants_replacement(plan) {
+            return Ok(false);
+        }
+        let now = OffsetDateTime::now_utc();
+        let holds = self
+            .store
+            .with(move |c| library::holds(c, now))
+            .await
+            .map_err(internal("holds"))?;
+        let units = worker::units_of(&self.index(), requested, now);
+        Ok(units.iter().all(|u| !holds.contains_key(u)))
     }
 
     async fn track_request(&self, plan: &Plan, now: OffsetDateTime) -> anyhow::Result<()> {
@@ -716,6 +762,7 @@ impl AppState {
         &self,
         plan_id: &str,
         origin: &'static str,
+        ends_hold: bool,
     ) -> Result<Plan, ApiError> {
         let _guard = self.plans_lock.lock().await;
         let mut plan = self
@@ -743,6 +790,15 @@ impl AppState {
                     plan.state.as_str()
                 ),
             ));
+        }
+        // Once nothing refuses it, and before it fetches: what is cancelled while it does stays
+        // on hold.
+        if ends_hold {
+            let target = plan.target;
+            self.store
+                .with(move |c| library::end_hold(c, target))
+                .await
+                .map_err(internal("hold"))?;
         }
         let now = OffsetDateTime::now_utc();
         let mut grabs = vec![];
@@ -3617,7 +3673,7 @@ async fn execute_created(
         plan.state,
         PlanState::ShadowPlanned | PlanState::ShadowPartial
     ) {
-        st.execute_plan(&plan.id, "automatic").await?
+        st.execute_plan(&plan.id, "automatic", false).await?
     } else {
         plan
     };
@@ -3682,12 +3738,7 @@ async fn cancel_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> A
 async fn execute_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> ApiResult {
     let id = plan_id(p)?;
     to_the_end(&st.clone(), "plan execution", async move {
-        let plan = st.execute_plan(&id, "automatic").await?;
-        let target = plan.target;
-        st.store
-            .with(move |c| library::end_hold(c, target))
-            .await
-            .map_err(internal("hold"))?;
+        let plan = st.execute_plan(&id, "automatic", true).await?;
         let (plan, _) = st
             .settle_execution(plan, false, OffsetDateTime::now_utc())
             .await?;
@@ -5121,91 +5172,68 @@ fn download_covers(request: MediaId, grab: MediaId) -> bool {
     }
 }
 
-async fn feed(State(st): St, headers: HeaderMap) -> ApiResult {
-    st.loaded()?;
-    let now = OffsetDateTime::now_utc();
-    let index = st.index();
-    // Arrived shows the last day only: the home is about what's new, Plex holds the rest.
-    let since = rfc3339(now - Duration::from_secs(86_400));
-    let (active, imported, requests) = st
-        .store
-        .with(move |c| {
-            Ok((
-                downloads::select(c, "active = 1 ORDER BY created_at LIMIT 200", &[])?,
-                downloads::select(
-                    c,
-                    "state = 'imported' AND imported_at >= ?1 ORDER BY imported_at DESC, rowid DESC LIMIT 20",
-                    &[&since],
-                )?,
-                worker::list_requests(c, true)?,
-            ))
-        })
-        .await
-        .map_err(internal("feed"))?;
-    let targets_of = |g: &downloads::Grab| -> Vec<MediaId> {
-        let t: Vec<MediaId> = g.targets.iter().map(|t| t.target).collect();
-        if t.is_empty() { vec![g.target] } else { t }
-    };
-    // Sport downloads are named from the stored event, which the catalogue index does not know.
-    let facts = st
-        .store
-        .with(|c| crate::sport::get::feed_facts(c))
-        .await
-        .map_err(internal("feed sport"))?;
-    let entry = |id: MediaId, targets: &[MediaId]| {
-        let (title, year) = match id {
-            MediaId::Event(_) => (
-                facts
-                    .names
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| "Sport event".into()),
-                None,
-            ),
-            MediaId::Movie { .. }
-            | MediaId::Series(_)
-            | MediaId::Season(..)
-            | MediaId::Episode(..) => feed_title(&index, id),
-        };
-        (title, year, feed_detail(&index, targets))
-    };
+/// Arrived shows the last day only: the home is about what's new, Plex holds the rest.
+const ARRIVED_FOR: Duration = Duration::from_secs(86_400);
 
-    let on_its_way: Vec<Value> = active
-        .iter()
-        .filter_map(|g| {
-            let stage = match g.state.as_str() {
-                "queued" | "unconfirmed" => "found",
-                "downloading" => "downloading",
-                "completed" | "importing" => "checking",
-                _ => return None,
-            };
-            let targets = targets_of(g);
-            let (title, year, detail) = entry(targets[0], &targets);
-            let paused = g.user_paused || g.client_state.as_deref() == Some("paused");
-            // Time left, from the download rate; none when unknown, paused or stalled.
-            let eta = (stage == "downloading" && !paused && g.client_state.as_deref() == Some("downloading") && g.stalled_since.is_none())
-                .then(|| st.worker.eta_seconds(&g.id))
-                .flatten();
-            Some(json!({
-                "grab_id": g.id, "media_id": targets[0], "title": title, "year": year, "detail": detail,
-                "stage": stage,
-                "progress": (stage == "downloading").then_some(g.progress).flatten().map(|p| p.clamp(0.0, 1.0)),
-                "paused": paused,
-                "eta_seconds": eta,
-            }))
-        })
-        .collect();
+/// The downloads imported since `since`, newest first (the home's Arrived).
+fn arrived_since(c: &rusqlite::Connection, since: &str) -> anyhow::Result<Vec<downloads::Grab>> {
+    downloads::select(
+        c,
+        "state = 'imported' AND imported_at >= ?1 ORDER BY imported_at DESC, rowid DESC LIMIT 20",
+        &[&since],
+    )
+}
 
-    let arrived: Vec<Value> = imported
+fn feed_targets(g: &downloads::Grab) -> Vec<MediaId> {
+    let t: Vec<MediaId> = g.targets.iter().map(|t| t.target).collect();
+    if t.is_empty() { vec![g.target] } else { t }
+}
+
+/// Title, year and detail of a feed item about `targets` of `id`.
+fn feed_entry(
+    index: &CatalogIndex,
+    facts: &crate::sport::get::FeedFacts,
+    id: MediaId,
+    targets: &[MediaId],
+) -> (String, Option<u16>, Option<String>) {
+    let (title, year) = match id {
+        MediaId::Event(_) => (
+            facts
+                .names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "Sport event".into()),
+            None,
+        ),
+        MediaId::Movie { .. } | MediaId::Series(_) | MediaId::Season(..) | MediaId::Episode(..) => {
+            feed_title(index, id)
+        }
+    };
+    (title, year, feed_detail(index, targets))
+}
+
+fn feed_arrived(
+    index: &CatalogIndex,
+    facts: &crate::sport::get::FeedFacts,
+    imported: &[downloads::Grab],
+) -> Vec<Value> {
+    imported
         .iter()
         .map(|g| {
-            let targets = targets_of(g);
-            let (title, year, detail) = entry(targets[0], &targets);
+            let targets = feed_targets(g);
+            let (title, year, detail) = feed_entry(index, facts, targets[0], &targets);
             json!({ "media_id": targets[0], "title": title, "year": year, "detail": detail, "at": g.imported_at })
         })
-        .collect();
+        .collect()
+}
 
-    let needs_you: Vec<Value> = attention_list(&st, now, false, true)
+async fn feed_needs_you(
+    st: &AppState,
+    index: &CatalogIndex,
+    facts: &crate::sport::get::FeedFacts,
+    now: OffsetDateTime,
+) -> Result<Vec<Value>, ApiError> {
+    Ok(attention_list(st, now, false, true)
         .await?
         .into_iter()
         .filter_map(|a| {
@@ -5234,7 +5262,7 @@ async fn feed(State(st): St, headers: HeaderMap) -> ApiResult {
                 .map(|v| v.iter().filter_map(|x| x.as_str()?.parse().ok()).collect())
                 .filter(|v: &Vec<MediaId>| !v.is_empty())
                 .unwrap_or_else(|| vec![target]);
-            let (title, year, detail) = entry(target, &covers);
+            let (title, year, detail) = feed_entry(index, facts, target, &covers);
             Some(json!({
                 "key": format!("{kind}:{}", grab_id.map_or_else(|| target.to_string(), str::to_string)),
                 "media_id": media_id, "target": target, "title": title, "year": year, "detail": detail,
@@ -5250,9 +5278,81 @@ async fn feed(State(st): St, headers: HeaderMap) -> ApiResult {
                 "at": a.get("at").or_else(|| a.get("since")).cloned().unwrap_or(Value::Null),
             }))
         })
+        .collect())
+}
+
+/// The parts of the feed that notifications are made from: `arrived` and `needs_you`, as the
+/// feed has them.
+pub(crate) async fn feed_news(st: &AppState) -> Result<Value, ApiError> {
+    st.loaded()?;
+    let now = OffsetDateTime::now_utc();
+    let index = st.index();
+    let since = rfc3339(now - ARRIVED_FOR);
+    let (imported, facts) = st
+        .store
+        .with(move |c| Ok((arrived_since(c, &since)?, crate::sport::get::feed_facts(c)?)))
+        .await
+        .map_err(internal("feed news"))?;
+    Ok(json!({
+        "arrived": feed_arrived(&index, &facts, &imported),
+        "needs_you": feed_needs_you(st, &index, &facts, now).await?,
+    }))
+}
+
+async fn feed(State(st): St, headers: HeaderMap) -> ApiResult {
+    st.loaded()?;
+    let now = OffsetDateTime::now_utc();
+    let index = st.index();
+    let since = rfc3339(now - ARRIVED_FOR);
+    let (active, imported, requests) = st
+        .store
+        .with(move |c| {
+            Ok((
+                downloads::select(c, "active = 1 ORDER BY created_at LIMIT 200", &[])?,
+                arrived_since(c, &since)?,
+                worker::list_requests(c, true)?,
+            ))
+        })
+        .await
+        .map_err(internal("feed"))?;
+    // Sport downloads are named from the stored event, which the catalogue index does not know.
+    let facts = st
+        .store
+        .with(|c| crate::sport::get::feed_facts(c))
+        .await
+        .map_err(internal("feed sport"))?;
+    let entry = |id: MediaId, targets: &[MediaId]| feed_entry(&index, &facts, id, targets);
+
+    let on_its_way: Vec<Value> = active
+        .iter()
+        .filter_map(|g| {
+            let stage = match g.state.as_str() {
+                "queued" | "unconfirmed" => "found",
+                "downloading" => "downloading",
+                "completed" | "importing" => "checking",
+                _ => return None,
+            };
+            let targets = feed_targets(g);
+            let (title, year, detail) = entry(targets[0], &targets);
+            let paused = g.user_paused || g.client_state.as_deref() == Some("paused");
+            // Time left, from the download rate; none when unknown, paused or stalled.
+            let eta = (stage == "downloading" && !paused && g.client_state.as_deref() == Some("downloading") && g.stalled_since.is_none())
+                .then(|| st.worker.eta_seconds(&g.id))
+                .flatten();
+            Some(json!({
+                "grab_id": g.id, "media_id": targets[0], "title": title, "year": year, "detail": detail,
+                "stage": stage,
+                "progress": (stage == "downloading").then_some(g.progress).flatten().map(|p| p.clamp(0.0, 1.0)),
+                "paused": paused,
+                "eta_seconds": eta,
+            }))
+        })
         .collect();
 
-    let covered: Vec<MediaId> = active.iter().flat_map(&targets_of).collect();
+    let arrived = feed_arrived(&index, &facts, &imported);
+    let needs_you = feed_needs_you(&st, &index, &facts, now).await?;
+
+    let covered: Vec<MediaId> = active.iter().flat_map(feed_targets).collect();
     let today = now.date().to_string();
     let looking: Vec<Value> = requests
         .iter()

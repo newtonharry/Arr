@@ -32,10 +32,7 @@ async fn signed_in(state: Arc<api::AppState>) -> Site {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+    let http = http_client_no_redirects();
     let link = arr::webapp::app_link(&state.cfg).unwrap();
     let token = link.split_once("/app/link?t=").unwrap().1.to_string();
     let r = http
