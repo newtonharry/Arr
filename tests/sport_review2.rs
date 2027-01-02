@@ -46,11 +46,20 @@ async fn insert_event(e: &Exec, id: &str, name: &str, start: OffsetDateTime) {
 }
 
 async fn setup_on(stack: Stack) -> (Exec, OffsetDateTime) {
-    let e = start_exec(ExecOptions {
+    setup_with(ExecOptions {
         stack,
-        ..Default::default()
+        ..ExecOptions::no_library()
     })
-    .await;
+    .await
+}
+
+/// The same with movies and shows there, for a test that reads what covers them too.
+async fn setup_with_library() -> (Exec, OffsetDateTime) {
+    setup_with(ExecOptions::default()).await
+}
+
+async fn setup_with(o: ExecOptions) -> (Exec, OffsetDateTime) {
+    let e = start_exec(o).await;
     let start = days_ago(2);
     insert_event(&e, EVENT, "UFC 334: Gane vs. Hokit", start).await;
     (e, start)
@@ -560,7 +569,7 @@ async fn a_sport_root_reached_through_a_link_into_the_downloads_is_refused_at_im
 fn plex_cfg(extra: &str) -> ExecOptions {
     ExecOptions {
         plex_extra: extra.to_string(),
-        ..Default::default()
+        ..ExecOptions::no_library()
     }
 }
 
@@ -913,7 +922,7 @@ async fn an_ffprobe_message_about_a_copy_never_reaches_a_client_or_the_journal_r
     let e = start_exec(ExecOptions {
         library_extra: format!("ffprobe = '{}'\n", script.display()),
         tv_extra: "copy_using_hardlinks = false\n".into(),
-        ..Default::default()
+        ..ExecOptions::no_library()
     })
     .await;
     let start = days_ago(2);
@@ -1275,7 +1284,7 @@ fn hostile_values() -> Vec<String> {
 
 #[tokio::test]
 async fn a_hostile_row_planted_in_any_table_is_returned_by_no_route() {
-    let (e, start) = setup_on(Stack::Managed).await;
+    let (e, start) = setup_with_library().await;
     let (hash, id) = list_bare(&e, start, CLEAN, vec![("video.mkv".into(), mkv(3))]).await;
     let grab = pick_and_download(&e, &hash, &id).await;
     assert_eq!(e.grab_row(&grab).state, "imported");
@@ -1435,7 +1444,7 @@ async fn a_hostile_row_planted_in_any_table_is_returned_by_no_route() {
 
 #[tokio::test]
 async fn the_history_of_a_sport_download_is_typed_records_rendered_from_the_event() {
-    let (e, start) = setup_on(Stack::Managed).await;
+    let (e, start) = setup_with_library().await;
     let (hash, id) = list_bare(&e, start, CLEAN, vec![("video.mkv".into(), mkv(3))]).await;
     let grab = pick_and_download(&e, &hash, &id).await;
     let (_, body, _) = e.json(e.get("/api/v1/history")).await;

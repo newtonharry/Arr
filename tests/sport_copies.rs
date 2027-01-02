@@ -117,7 +117,11 @@ async fn copies(e: &Exec, id: &str, query: &str) -> (u16, Value, String) {
 }
 
 async fn ufc_setup() -> (Exec, OffsetDateTime) {
-    let e = start_exec(ExecOptions::default()).await;
+    ufc_setup_with(ExecOptions::no_library()).await
+}
+
+async fn ufc_setup_with(o: ExecOptions) -> (Exec, OffsetDateTime) {
+    let e = start_exec(o).await;
     let start = days_ago(2);
     insert_event(
         &e,
@@ -319,7 +323,8 @@ async fn no_text_a_release_wrote_reaches_the_client() {
 
 #[tokio::test]
 async fn looking_for_copies_starts_nothing_and_only_keeps_the_links_of_what_it_lists() {
-    let (e, start) = ufc_setup().await;
+    // (with movies and shows there, so that a change to their rows would be seen)
+    let (e, start) = ufc_setup_with(ExecOptions::default()).await;
     stock(
         &e,
         "UFC 334",
@@ -353,7 +358,7 @@ async fn looking_for_copies_starts_nothing_and_only_keeps_the_links_of_what_it_l
 
 #[tokio::test]
 async fn an_event_that_is_not_over_cancelled_or_postponed_asks_no_indexer() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let now = OffsetDateTime::now_utc();
     insert_event(
         &e,
@@ -484,7 +489,7 @@ async fn a_slow_indexer_does_not_hold_the_request() {
 
 #[tokio::test]
 async fn a_game_is_found_by_its_teams_and_date_and_a_show_about_the_league_is_not() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let start = days_ago(2).replace_hour(8).unwrap();
     insert_event(
         &e,
@@ -677,7 +682,7 @@ fn gate(e: &Exec) -> &arr::sport::gate::CopiesGate {
 #[tokio::test]
 async fn a_partial_team_name_is_taken_only_from_a_list_that_is_whole_and_recent() {
     for (days_ago_read, want) in [(0, "sure"), (30, "none")] {
-        let e = start_exec(ExecOptions::default()).await;
+        let e = start_exec(ExecOptions::no_library()).await;
         let start = days_ago(2).replace_hour(8).unwrap();
         insert_event(
             &e,
@@ -817,7 +822,7 @@ async fn simultaneous_requests_for_one_event_send_one_search() {
 
 #[tokio::test]
 async fn walking_every_event_cannot_drive_unbounded_traffic() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     gate(&e).set_limits(Duration::from_secs(120), Duration::from_secs(900), 4);
     for i in 0..30 {
         insert_event(
@@ -887,7 +892,7 @@ async fn a_giant_title_and_a_long_result_list_are_answered_in_bounds() {
 
 #[tokio::test]
 async fn a_corrected_schedule_changes_what_a_kept_search_is_judged_to_be() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let start = days_ago(2).replace_hour(8).unwrap();
     insert_event(
         &e,
@@ -947,7 +952,7 @@ async fn a_corrected_schedule_changes_what_a_kept_search_is_judged_to_be() {
 
 #[tokio::test]
 async fn two_cards_of_one_name_a_week_apart_are_seen_by_each_other() {
-    let e = start_exec(ExecOptions::default()).await;
+    let e = start_exec(ExecOptions::no_library()).await;
     let a = days_ago(10);
     let b = a + time::Duration::days(7);
     insert_event(
