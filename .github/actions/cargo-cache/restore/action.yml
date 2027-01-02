@@ -43,7 +43,7 @@ runs:
         rust=$(rustc -vV | tr -d '\r')
         toolchain=$(printf '%s\n' "$rust" | sed -n 's/^release: //p')
         target=${TARGET:-$(printf '%s\n' "$rust" | sed -n 's/^host: //p')}
-        deps=$(cat Cargo.toml Cargo.lock | tr -d '\r' | sed '/^name = "arr"$/{n;d;}' | git hash-object --stdin)
+        deps=$(cat Cargo.toml Cargo.lock | tr -d '\r' | sed '/^name = "arr"$/{n;/^version = /d;}' | git hash-object --stdin)
         same="v1-$KIND-${ImageOS:-$RUNNER_OS}-$target-$toolchain-"
         echo "key=$same$deps" >> "$GITHUB_OUTPUT"
         # With other dependencies, a cache for the same toolchain and target still has most of
