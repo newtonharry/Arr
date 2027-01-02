@@ -11,6 +11,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    # Every run starts from a fresh checkout, so incremental data would never be read. Panics and
+    # backtraces still name the file and line; only what a debugger needs is left out. (Tests use
+    # the dev profile's settings too; release builds use neither of these.)
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust and ffmpeg
@@ -79,6 +85,9 @@ jobs:
 
   windows:
     runs-on: windows-2025
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       # Keep LF line endings: tests compare files byte for byte.
       - run: git config --global core.autocrlf false
