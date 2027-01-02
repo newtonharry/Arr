@@ -105,25 +105,39 @@ fn file_evidence_by_target(c: &Connection) -> Result<HashMap<String, FileEvidenc
     Ok(out)
 }
 
-fn queued_targets(c: &Connection) -> Result<HashSet<String>> {
-    let mut stmt = c.prepare(
-        "SELECT t.target FROM grab_targets t JOIN grabs g ON g.id = t.grab_id WHERE g.active = 1",
-    )?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    rows.collect::<std::result::Result<HashSet<_>, _>>()
-        .map_err(Into::into)
+/// What an index is built from: the catalog as of a version of it, and each target an active
+/// download covers with whether a season pack may replace that download. While this stays the
+/// same, a rebuilt index would be the same too. Time alone can make a download replaceable, so
+/// its verdict is compared, not the writes that lead to it, and the index takes it from here:
+/// worked out again a moment later, it could differ from the one compared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSource {
+    catalog: (u64, i64),
+    covers: Vec<(String, bool)>,
 }
 
-/// Rebuilds the in-memory index used by every route.
-pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
+pub fn index_source(
+    store: &crate::store::Store,
+    c: &Connection,
+    now: OffsetDateTime,
+) -> Result<IndexSource> {
+    let mut covers: Vec<(String, bool)> = crate::downloads::active_covers(c, now, None)?
+        .into_iter()
+        .map(|a| (a.target, a.replaceable))
+        .collect();
+    covers.sort_unstable();
+    Ok(IndexSource {
+        catalog: store.catalog_version(c)?,
+        covers,
+    })
+}
+
+/// Rebuilds the in-memory index used by every route from `source`, read just before.
+pub fn load_index(c: &Connection, source: &IndexSource) -> Result<CatalogIndex> {
     let mut files = file_evidence_by_target(c)?;
-    let queued = queued_targets(c)?;
-    let replaceable: HashSet<String> =
-        crate::downloads::active_covers(c, time::OffsetDateTime::now_utc(), None)?
-            .into_iter()
-            .filter(|a| a.replaceable)
-            .map(|a| a.target)
-            .collect();
+    let covers = || source.covers.iter();
+    let queued: HashSet<&str> = covers().map(|(t, _)| t.as_str()).collect();
+    let replaceable: HashSet<&str> = covers().filter(|c| c.1).map(|(t, _)| t.as_str()).collect();
     let (import_id, observed_at): (String, String) = c
         .query_row(
             "SELECT import_id, seeded_at FROM seeded_imports ORDER BY seeded_at DESC LIMIT 1",
@@ -180,7 +194,7 @@ pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
             m.file_quality = ev.as_ref().and_then(|e| e.quality);
             m.file = ev;
             m.ownership_unknown = false;
-            m.queued = queued.contains(&id);
+            m.queued = queued.contains(id.as_str());
             m.provenance.source_app = if origin == "api" {
                 "unified-media".into()
             } else {
@@ -240,8 +254,8 @@ pub fn load_index(c: &Connection) -> Result<CatalogIndex> {
                         }
                         e.file_quality = ev.as_ref().and_then(|x| x.quality);
                         e.file = ev;
-                        e.queued = queued.contains(&eid);
-                        e.replaceable = replaceable.contains(&eid);
+                        e.queued = queued.contains(eid.as_str());
+                        e.replaceable = replaceable.contains(eid.as_str());
                         e
                     })
                     .collect();

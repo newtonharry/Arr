@@ -361,3 +361,155 @@ async fn a_pack_is_not_planned_when_every_missing_episode_keeps_its_download() {
     assert_eq!(v["plan"]["candidates"], json!([]), "{text}");
     assert_eq!(v["plan"]["state"], "in_progress", "{text}");
 }
+
+// ------------------------------------------------------------------ polls and the catalog index
+
+async fn poll(e: &Exec) {
+    arr::downloads::poll(
+        &e.state,
+        OffsetDateTime::now_utc(),
+        Duration::from_secs(12 * 3600),
+    )
+    .await
+    .unwrap();
+}
+
+/// What the index says about an episode of season 1: `(monitored, queued, replaceable)`.
+fn indexed(e: &Exec, n: u16) -> (bool, bool, bool) {
+    said(&e.state.index(), n)
+}
+
+fn said(index: &arr::catalog::CatalogIndex, n: u16) -> (bool, bool, bool) {
+    let show = index.series(arr::ids::SeriesKey::Tvdb(372264)).unwrap();
+    let eps = show.episodes.as_ref().unwrap();
+    let x = eps.iter().find(|x| (x.season, x.number) == (1, n)).unwrap();
+    (x.monitored, x.queued, x.replaceable)
+}
+
+/// Rows written to the store so far.
+fn written(e: &Exec) -> u64 {
+    e.state.store.blocking(|c| Ok(c.total_changes())).unwrap()
+}
+
+#[tokio::test]
+async fn a_poll_that_finds_nothing_new_writes_nothing_and_keeps_the_index() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (g4, h4) = single(&e, 4, "STILL").await;
+    e.tick().await;
+    let (s, _, text) = e.json(e.post(&format!("/api/v1/queue/{g4}/pause"))).await;
+    assert_eq!(s, 200, "{text}");
+    poll(&e).await;
+    assert_eq!(indexed(&e, 4), (true, true, false));
+    let (index, rows, row) = (e.state.index(), written(&e), e.grab_row(&g4));
+    assert_eq!(row.client_state.as_deref(), Some("paused"));
+    for _ in 0..3 {
+        poll(&e).await;
+    }
+    assert!(std::sync::Arc::ptr_eq(&index, &e.state.index()));
+    assert_eq!(written(&e), rows);
+
+    // One that moves is written, and the index stays; so is one that only changes its label,
+    // or that is back after it was gone.
+    e.set_state(&h4, "downloading", 0.4);
+    poll(&e).await;
+    assert_eq!(e.grab_row(&g4).progress, Some(0.4));
+    assert!(std::sync::Arc::ptr_eq(&index, &e.state.index()));
+    e.set_state(&h4, "queuedDL", 0.4);
+    poll(&e).await;
+    assert_eq!(e.grab_row(&g4).client_state.as_deref(), Some("queued"));
+    let t = e.fake.lock().unwrap().torrents.remove(&h4).unwrap();
+    poll(&e).await;
+    assert!(e.grab_row(&g4).absent_since.is_some());
+    e.fake.lock().unwrap().torrents.insert(h4, t);
+    poll(&e).await;
+    assert!(e.grab_row(&g4).absent_since.is_none());
+}
+
+#[tokio::test]
+async fn a_download_that_turns_idle_with_time_alone_is_replaceable_at_the_next_poll() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (g4, _) = single(&e, 4, "IDLE").await;
+    e.tick().await;
+    // Without progress for five minutes, less ten seconds.
+    let since =
+        OffsetDateTime::now_utc() - arr::downloads::IDLE_SLOT_AFTER + Duration::from_secs(10);
+    let (id, at) = (g4.clone(), arr::import::rfc3339(since));
+    e.state
+        .store
+        .blocking(move |c| {
+            c.execute(
+                "UPDATE grabs SET stalled_since = ?2 WHERE id = ?1",
+                [id, at],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    poll(&e).await;
+    assert_eq!(indexed(&e, 4), (true, true, false));
+    let row = e.grab_row(&g4);
+    let idle_at = since + arr::downloads::IDLE_SLOT_AFTER + Duration::from_secs(1);
+    while OffsetDateTime::now_utc() < idle_at {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    poll(&e).await;
+    assert_eq!(
+        e.grab_row(&g4).updated_at,
+        row.updated_at,
+        "the row is as it was"
+    );
+    assert_eq!(indexed(&e, 4), (true, true, true));
+}
+
+#[tokio::test]
+async fn the_index_and_what_it_was_made_from_agree_at_the_idle_limit() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (g4, _) = single(&e, 4, "EDGE").await;
+    e.tick().await;
+    make_idle(&e, &g4);
+    let since = e.grab_row(&g4).stalled_since.unwrap();
+    let since = OffsetDateTime::parse(&since, &time::format_description::well_known::Rfc3339);
+    let limit = since.unwrap() + arr::downloads::IDLE_SLOT_AFTER;
+    // A reload a second before the limit that is done after it (it is long past by now) says
+    // what it compared: an index with the later answer would offer the download for replacement
+    // for as long as it then moves, with nothing seen as changed.
+    for (now, idle) in [(limit - Duration::from_secs(1), false), (limit, true)] {
+        let store = e.state.store.clone();
+        let index = e
+            .state
+            .store
+            .blocking(|c| {
+                let source = arr::library::index_source(&store, c, now)?;
+                arr::library::load_index(c, &source)
+            })
+            .unwrap();
+        assert_eq!(said(&index, 4), (true, true, idle));
+    }
+}
+
+#[tokio::test]
+async fn a_poll_picks_up_whatever_else_changed_what_the_index_is_made_from() {
+    let e = start_exec(ExecOptions::default()).await;
+    let (g4, _) = single(&e, 4, "STAYS").await;
+    let (g5, _) = single(&e, 5, "GOES").await;
+    e.tick().await;
+    poll(&e).await;
+    assert_eq!(indexed(&e, 5), (true, true, false));
+    // What a download covers, written without a reload.
+    mark(&e, "DELETE FROM grab_targets WHERE grab_id = ?1", &g5);
+    poll(&e).await;
+    assert_eq!(indexed(&e, 5), (true, false, false));
+    // The catalog, through the store.
+    let show = "series:tvdb:372264";
+    let off =
+        "UPDATE episodes SET monitored = 0 WHERE series_id = ?1 AND season = 1 AND number = 4";
+    mark(&e, off, show);
+    assert_eq!(indexed(&e, 4), (true, true, false));
+    poll(&e).await;
+    assert_eq!(indexed(&e, 4), (false, true, false));
+    // And by another program.
+    let other = rusqlite::Connection::open(e.dir.join("state.sqlite")).unwrap();
+    other.execute(&off.replace("= 0", "= 1"), [show]).unwrap();
+    poll(&e).await;
+    assert_eq!(indexed(&e, 4), (true, true, false));
+    assert_eq!(e.grab_row(&g4).state, "downloading");
+}

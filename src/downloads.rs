@@ -2631,7 +2631,7 @@ pub async fn poll(
             }
         }
     }
-    st.reload_index().await?;
+    st.refresh_index().await?;
     Ok(report)
 }
 

@@ -189,8 +189,9 @@ pub struct AppState {
     pub plex: Option<Plex>,
     pub worker: Worker,
     index: RwLock<Arc<CatalogIndex>>,
-    /// Serialises index reloads, so an older snapshot never replaces a newer one.
-    index_lock: tokio::sync::Mutex<()>,
+    /// Serialises index reloads, so an older snapshot never replaces a newer one. Holds what
+    /// the current index was built from.
+    index_lock: tokio::sync::Mutex<library::IndexSource>,
     plans_lock: tokio::sync::Mutex<()>,
     /// Serialises library mutations (add, PATCH, DELETE): each one checks and changes
     /// monitoring against the state the previous one left.
@@ -280,7 +281,11 @@ impl AppState {
             store.blocking(|c| bind_backend(c, backend))?;
         }
         let now = OffsetDateTime::now_utc();
-        let index = store.blocking(|c| library::load_index(c))?;
+        let (source, index) = store.blocking(|c| {
+            let source = library::index_source(&store, c, now)?;
+            let index = library::load_index(c, &source)?;
+            Ok((source, index))
+        })?;
         let loaded = active.map(|l| Arc::new(Loaded::from(l)));
         let search = if !cfg.indexers.is_empty() {
             Some(Backend::Native(Arc::new(Registry::new(
@@ -319,7 +324,7 @@ impl AppState {
             plex: cfg.plex.clone().map(Plex::new),
             worker: Worker::new(),
             index: RwLock::new(Arc::new(index)),
-            index_lock: tokio::sync::Mutex::new(()),
+            index_lock: tokio::sync::Mutex::new(source),
             plans_lock: tokio::sync::Mutex::new(()),
             library_lock: tokio::sync::Mutex::new(()),
             setup_lock: tokio::sync::Mutex::new(()),
@@ -381,9 +386,30 @@ impl AppState {
 
     /// Rebuilds the index from the managed catalog tables.
     pub async fn reload_index(&self) -> anyhow::Result<()> {
+        self.rebuild_index(false).await
+    }
+
+    /// `reload_index`, unless the index would come out the same.
+    pub async fn refresh_index(&self) -> anyhow::Result<()> {
+        self.rebuild_index(true).await
+    }
+
+    async fn rebuild_index(&self, only_if_changed: bool) -> anyhow::Result<()> {
         {
-            let _one_at_a_time = self.index_lock.lock().await;
-            let idx = self.store.with(|c| library::load_index(c)).await?;
+            let mut built_from = self.index_lock.lock().await;
+            let same = only_if_changed.then(|| built_from.clone());
+            let store = self.store.clone();
+            let read = self.store.with(move |c| {
+                let source = library::index_source(&store, c, OffsetDateTime::now_utc())?;
+                if same.as_ref() == Some(&source) {
+                    return Ok(None);
+                }
+                let idx = library::load_index(c, &source)?;
+                Ok(Some((source, idx)))
+            });
+            let Some((source, idx)) = read.await? else {
+                return Ok(());
+            };
             let pause = {
                 let mut p = RELOAD_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
                 let at = p.iter().position(|(d, _)| *d == self.cfg.state_dir);
@@ -393,6 +419,7 @@ impl AppState {
                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             }
             *self.index.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(idx);
+            *built_from = source;
         }
         crate::lifecycle::trim_malloc();
         Ok(())
