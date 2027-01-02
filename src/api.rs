@@ -4911,7 +4911,7 @@ async fn feed(State(st): St, headers: HeaderMap) -> ApiResult {
                 downloads::select(c, "active = 1 ORDER BY created_at LIMIT 200", &[])?,
                 downloads::select(
                     c,
-                    "state = 'imported' AND imported_at >= ?1 ORDER BY imported_at DESC LIMIT 20",
+                    "state = 'imported' AND imported_at >= ?1 ORDER BY imported_at DESC, rowid DESC LIMIT 20",
                     &[&since],
                 )?,
                 worker::list_requests(c, true)?,
