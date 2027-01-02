@@ -112,6 +112,9 @@ async fn download_parent_symlink_is_refused_before_engine_writes() {
         answer.is_err(),
         "an existing output-directory symlink must be refused before add"
     );
+    // It is the download folder's doing, never the release's: nothing is blocklisted for it.
+    let why = answer.unwrap_err().describe();
+    assert!(arr::upstream::describes_files_in_the_way(&why), "{why}");
     assert_eq!(
         std::fs::read_dir(outside).unwrap().count(),
         0,

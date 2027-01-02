@@ -597,6 +597,7 @@ pub async fn search(ix: &Indexer, req: &SearchRequest) -> Result<SearchOutcome, 
     let mut partial_error = None;
     let mut truncated = false;
     let mut offset: u64 = 0;
+    let mut previous: Vec<String> = vec![];
     for page in 0..ix.cfg.max_pages {
         let mut params = vec![("t", "search".to_string()), ("q", req.query.clone())];
         if !req.categories.is_empty() {
@@ -620,24 +621,38 @@ pub async fn search(ix: &Indexer, req: &SearchRequest) -> Result<SearchOutcome, 
         pages += 1;
         raw += p.raw;
         dropped += p.links_dropped;
-        let mut new = 0;
+        truncated |= p.truncated;
+        let keys: Vec<String> = p.items.iter().map(Release::dedupe_key).collect();
         for r in p.items {
             if seen.insert(r.dedupe_key()) {
                 releases.push(r);
-                new += 1;
             }
         }
         offset += p.raw as u64;
-        let more = p.raw >= limit as usize && new > 0 && p.total.is_none_or(|t| offset < t);
+        // The same page again: the endpoint ignores `offset`, so what came is not everything,
+        // whatever it counts.
+        if !keys.is_empty() && keys == previous {
+            truncated = true;
+            break;
+        }
+        // A short page is the last one only if the endpoint does not count more: its own page
+        // size may be smaller than the one asked for.
+        let more = match p.total {
+            Some(total) => offset < total,
+            None => p.raw >= limit as usize,
+        };
         if !more {
             break;
         }
-        if page + 1 == ix.cfg.max_pages {
+        // Nothing where there should be more: asking further is no use.
+        if p.raw == 0 || page + 1 == ix.cfg.max_pages {
             truncated = true;
+            break;
         }
+        previous = keys;
     }
     Ok(SearchOutcome {
-        confirmed_empty: raw == 0 && partial_error.is_none(),
+        confirmed_empty: raw == 0 && !truncated && partial_error.is_none(),
         releases: Arc::new(releases),
         pages_fetched: pages,
         raw_count: raw,

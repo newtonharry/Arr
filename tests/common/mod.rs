@@ -70,6 +70,8 @@ pub struct MockState {
     pub failing_queries: Vec<String>,
     /// Queries answered only after this delay.
     pub slow_queries: Vec<(String, Duration)>,
+    /// Indexer queries that are logged, then answered only once notified.
+    pub held_queries: Vec<(String, Arc<tokio::sync::Notify>)>,
     /// `.torrent` bodies served by `/prowlarr/{id}/download?link=<key>`.
     pub torrents: HashMap<String, Vec<u8>>,
     /// `Location` answered (HTTP 302) for `/prowlarr/{id}/download?link=<key>`, like
@@ -393,6 +395,8 @@ async fn tvmaze_episodes(
         "9467" => &[],
         // Backlog Show: its episodes come from `tvmaze_extra`.
         "9100" => &[],
+        // War (2019), which has no TVDB id: its episodes come from `tvmaze_extra`.
+        "9004" => &[],
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let mut eps: Vec<Value> = vec![];
@@ -1395,6 +1399,16 @@ async fn tz_api(
             s.releases.get(&query).cloned().unwrap_or_default(),
         )
     };
+    let held = m
+        .lock()
+        .unwrap()
+        .held_queries
+        .iter()
+        .find(|(q, _)| *q == query)
+        .map(|(_, n)| n.clone());
+    if let Some(n) = held {
+        n.notified().await;
+    }
     match mode {
         Mode::Status(code) => return StatusCode::from_u16(code).unwrap().into_response(),
         Mode::Delay(d) => tokio::time::sleep(d).await,
@@ -1606,6 +1620,7 @@ pub async fn start_mock() -> (SocketAddr, Mock) {
         header_keys: vec![],
         failing_queries: vec![],
         slow_queries: vec![],
+        held_queries: vec![],
         torrents: HashMap::new(),
         redirects: HashMap::new(),
         downloads: vec![],
@@ -1929,6 +1944,10 @@ pub struct ExecOptions {
     /// and page size.
     pub indexer_addr: Option<SocketAddr>,
     pub indexer_cache_secs: u64,
+    /// Managed: how long the indexer may take to answer (seconds), for tests that hold it.
+    pub indexer_timeout_secs: u64,
+    /// Managed: how many calls the indexer may get at once.
+    pub indexer_concurrency: usize,
     pub page_size: u32,
     /// Managed: run the managed setup (false: a server with nothing set up yet).
     pub setup: bool,
@@ -1966,6 +1985,8 @@ impl Default for ExecOptions {
             indexer: true,
             indexer_addr: None,
             indexer_cache_secs: 0,
+            indexer_timeout_secs: 2,
+            indexer_concurrency: 1,
             page_size: 100,
             setup: true,
             server_extra: String::new(),
@@ -2255,9 +2276,11 @@ fn managed_config(
         )
     } else if o.indexer {
         format!(
-            "[[indexer]]\nid = 1\nname = \"The Pirate Bay\"\nkind = \"torznab\"\nbase_url = \"http://{}/tz/\"\napi_key_file = \"secrets/tz_key\"\nmin_interval_ms = 0\ncache_ttl_secs = {}\ntimeout_secs = 2\npage_size = {}\nmax_pages = 2\n",
+            "[[indexer]]\nid = 1\nname = \"The Pirate Bay\"\nkind = \"torznab\"\nbase_url = \"http://{}/tz/\"\napi_key_file = \"secrets/tz_key\"\nmin_interval_ms = 0\ncache_ttl_secs = {}\ntimeout_secs = {}\nmax_concurrent = {}\npage_size = {}\nmax_pages = 2\n",
             o.indexer_addr.unwrap_or(mock),
             o.indexer_cache_secs,
+            o.indexer_timeout_secs,
+            o.indexer_concurrency,
             o.page_size
         )
     } else {

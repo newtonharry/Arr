@@ -1154,6 +1154,20 @@ impl RuntimeConfig {
             (None, None) => None,
         }
     }
+
+    /// The download category the config sets for `media`. It wins over the managed settings' own.
+    pub fn category_override(&self, media: crate::settings::MediaKind) -> Option<&str> {
+        use crate::settings::MediaKind;
+        let (movies, tv) = match (&self.qbittorrent, &self.embedded) {
+            (Some(q), _) => (&q.movie_category, &q.tv_category),
+            (None, Some(e)) => (&e.movie_category, &e.tv_category),
+            (None, None) => return None,
+        };
+        match media {
+            MediaKind::Movie => movies.as_deref(),
+            MediaKind::Series => tv.as_deref(),
+        }
+    }
 }
 
 /// `s` as a TOML string, quoted and escaped.

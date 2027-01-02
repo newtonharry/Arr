@@ -164,6 +164,18 @@ pub async fn run(opts: Options) -> Result<()> {
     Ok(())
 }
 
+/// The PowerShell that runs `exe` as administrator and ends with its exit code. Answering No to
+/// Windows' question makes Start-Process fail, and that must end as a failure too: without the
+/// `catch`, PowerShell carries on and exits with 0.
+#[cfg(any(windows, test))]
+fn elevated(exe: &Path, args: &[&str]) -> String {
+    format!(
+        "try {{ $p = Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru -ErrorAction Stop }} catch {{ exit 1 }}; exit $p.ExitCode",
+        exe.to_string_lossy().replace('\'', "''"),
+        args.join("','")
+    )
+}
+
 /// Downloads Plex's Windows installer from Plex's list, checks it, runs it silently (it asks
 /// Windows for permission itself) and makes sure Plex is running afterwards.
 #[cfg(windows)]
@@ -227,16 +239,12 @@ async fn install_windows() -> Result<()> {
     let status = match c.status() {
         // The installer must be started elevated: ask Windows to.
         Err(e) if e.raw_os_error() == Some(740) => {
-            let path = exe.to_string_lossy().replace('\'', "''");
             let mut ps = Command::new("powershell.exe");
             ps.args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                &format!(
-                    "$p = Start-Process -FilePath '{path}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-                    args.join("','")
-                ),
+                &elevated(&exe, &args),
             ]);
             quiet(&mut ps);
             ps.status()
@@ -464,4 +472,28 @@ fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plex_installer_windows_did_not_start_is_a_failure() {
+        let script = elevated(Path::new("C:\\no such folder\\it's.exe"), &["/A", "/B"]);
+        assert!(
+            script.contains("it''s.exe' -ArgumentList '/A','/B'"),
+            "{script}"
+        );
+        // What answering No to Windows' question does: Start-Process fails, with nothing started.
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdin(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "{status}");
+        }
+    }
 }

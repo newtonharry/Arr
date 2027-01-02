@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request stops the run for the older one. Every other run (main, a tag) gets a
+# group of its own, so it always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -31,7 +37,7 @@ jobs:
       # install.sh and uninstall.sh as a user runs them (sudo, systemd), with remote access.
       - name: Installer
         run: |
-          cargo build --release --locked
+          cargo build --release --locked --bin arr
           sh tests/installer/linux.sh
       # Starting at boot, with stand-ins for what only a Mac or an administrator has (launchd,
       # sudo, loginctl): which kind of install is chosen, when a password may be asked for, and
@@ -73,15 +79,13 @@ jobs:
             ~/.cargo/git
             target
           key: ci-macos-${{ hashFiles('Cargo.lock') }}
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked --bin arr
       - name: Installer
         run: sh tests/installer/macos.sh
 
   windows:
     runs-on: windows-2025
     steps:
-      # Keep LF line endings: tests compare files byte for byte.
-      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - name: Install Rust and FFmpeg
         run: |
@@ -141,6 +145,13 @@ jobs:
           if (Test-Path $env:ARR_BIN_DIR) { "still there: $env:ARR_BIN_DIR"; exit 1 }
           $path = (Get-ItemProperty HKCU:\Environment).Path
           if (($path -split ';') -contains $env:ARR_BIN_DIR) { "still on PATH: $path"; exit 1 }
+      # What the uninstaller deletes in folders shared with other things, and which releases the
+      # updater tries again, in temporary folders with stand-ins for the scheduled tasks.
+      - name: Uninstaller and updater (with stand-ins)
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests\installer\windows.ps1 target\release\arr.exe dist
+          if ($LASTEXITCODE) { exit 1 }
       # The real Plex install the setup page runs (this runner is an administrator, so
       # Windows doesn't need to ask), then the uninstaller removes Plex again.
       - name: Plex install and removal
