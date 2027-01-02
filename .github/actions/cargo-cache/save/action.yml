@@ -1,0 +1,35 @@
+# Saves the built dependencies for later runs, without anything of Arr's own. Run it last, and
+# only if ../restore said so and the builds finished: a saved cache is never replaced, so an
+# incomplete one would stay. It deletes Arr's programs from target.
+name: Save the cargo cache
+description: Save the built dependencies, without Arr's own output
+
+inputs:
+  key:
+    description: The key ../restore gave
+    required: true
+  target:
+    description: The target triple given to cargo, if not the runner's own
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # Both profiles: clippy and the tests use dev, the installers release.
+    - shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        cargo clean --locked -p arr ${TARGET:+--target "$TARGET"}
+        cargo clean --locked -p arr --release ${TARGET:+--target "$TARGET"}
+    # The paths are part of what identifies a cache: keep them the same as in ../restore.
+    # Unpacked sources are left out (cargo unpacks them again from registry/cache), except those
+    # of C libraries: aws-lc-sys is rebuilt when its folders are newer than its last build.
+    - uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/src/*/*-sys-*
+          target
+        key: ${{ inputs.key }}
