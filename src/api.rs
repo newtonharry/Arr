@@ -517,7 +517,7 @@ impl AppState {
         // is over: the plan may be cancelled, or another one made, during the search.
         let mut failure = None;
         for _ in 0..3 {
-            if !(executed && wants_replacement(&last.plan)) {
+            if !(executed && self.replaces(&last.plan, requested).await?) {
                 break;
             }
             let failed = Some(last.plan.id.clone());
@@ -595,7 +595,7 @@ impl AppState {
                 plan.state,
                 PlanState::ShadowPlanned | PlanState::ShadowPartial
             ) {
-            self.execute_plan(&plan.id, origin).await?
+            self.execute_plan(&plan.id, origin, false).await?
         } else {
             plan
         };
@@ -611,7 +611,7 @@ impl AppState {
         revisions: bool,
         now: OffsetDateTime,
     ) -> Result<(Plan, bool), ApiError> {
-        if wants_replacement(&plan) {
+        if self.replaces(&plan, plan.requested_target).await? {
             let a = self
                 .acquire_instead_of(
                     Some(plan.id),
@@ -628,6 +628,22 @@ impl AppState {
             .await
             .map_err(internal("request"))?;
         Ok((plan, false))
+    }
+
+    /// Whether another plan is to take the place of this executed one. Not while something of
+    /// it is on hold, which a person cancelled meanwhile: the request waits for that.
+    async fn replaces(&self, plan: &Plan, requested: MediaId) -> Result<bool, ApiError> {
+        if !wants_replacement(plan) {
+            return Ok(false);
+        }
+        let now = OffsetDateTime::now_utc();
+        let holds = self
+            .store
+            .with(move |c| library::holds(c, now))
+            .await
+            .map_err(internal("holds"))?;
+        let units = worker::units_of(&self.index(), requested, now);
+        Ok(units.iter().all(|u| !holds.contains_key(u)))
     }
 
     async fn track_request(&self, plan: &Plan, now: OffsetDateTime) -> anyhow::Result<()> {
@@ -716,6 +732,7 @@ impl AppState {
         &self,
         plan_id: &str,
         origin: &'static str,
+        ends_hold: bool,
     ) -> Result<Plan, ApiError> {
         let _guard = self.plans_lock.lock().await;
         let mut plan = self
@@ -743,6 +760,15 @@ impl AppState {
                     plan.state.as_str()
                 ),
             ));
+        }
+        // Once nothing refuses it, and before it fetches: what is cancelled while it does stays
+        // on hold.
+        if ends_hold {
+            let target = plan.target;
+            self.store
+                .with(move |c| library::end_hold(c, target))
+                .await
+                .map_err(internal("hold"))?;
         }
         let now = OffsetDateTime::now_utc();
         let mut grabs = vec![];
@@ -3617,7 +3643,7 @@ async fn execute_created(
         plan.state,
         PlanState::ShadowPlanned | PlanState::ShadowPartial
     ) {
-        st.execute_plan(&plan.id, "automatic").await?
+        st.execute_plan(&plan.id, "automatic", false).await?
     } else {
         plan
     };
@@ -3682,12 +3708,7 @@ async fn cancel_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> A
 async fn execute_plan(State(st): St, p: Result<Path<String>, PathRejection>) -> ApiResult {
     let id = plan_id(p)?;
     to_the_end(&st.clone(), "plan execution", async move {
-        let plan = st.execute_plan(&id, "automatic").await?;
-        let target = plan.target;
-        st.store
-            .with(move |c| library::end_hold(c, target))
-            .await
-            .map_err(internal("hold"))?;
+        let plan = st.execute_plan(&id, "automatic", true).await?;
         let (plan, _) = st
             .settle_execution(plan, false, OffsetDateTime::now_utc())
             .await?;
