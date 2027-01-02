@@ -389,6 +389,35 @@ fn opening_an_up_to_date_database_writes_nothing() {
     assert!(std::fs::read(&db).unwrap() == bytes, "the file is the same");
 }
 
+#[test]
+fn another_connection_s_write_holds_up_only_an_open_that_has_to_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.sqlite");
+    drop(Store::open(&db).unwrap());
+    // Up to date: it opens although the write lock is never let go.
+    let other = rusqlite::Connection::open(&db).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    drop(Store::open(&db).unwrap());
+    other.execute_batch("COMMIT").unwrap();
+
+    // A column to add: it waits for the other write, and then upgrades.
+    other
+        .execute_batch(
+            "ALTER TABLE media DROP COLUMN monitor_new;
+             BEGIN IMMEDIATE; INSERT INTO meta VALUES ('other', 'write');",
+        )
+        .unwrap();
+    std::thread::scope(|s| {
+        let open = s.spawn(|| Store::open(&db).map(drop));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.execute_batch("COMMIT").unwrap();
+        open.join().unwrap().unwrap();
+    });
+    other
+        .prepare("SELECT monitor_new FROM media")
+        .expect("the column is back");
+}
+
 #[tokio::test]
 async fn schema_3_columns_added_later_are_migrated_in_place() {
     let tmp = tempfile::tempdir().unwrap();

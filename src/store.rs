@@ -4,7 +4,9 @@
 
 use crate::plan::{Plan, PlanState};
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -308,6 +310,13 @@ fn ensure_column(c: &Connection, table: &str, column: &str, decl: &str) -> Resul
     Ok(())
 }
 
+/// Whether another connection's write is in the way (also one since this one's snapshot).
+fn is_busy(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<rusqlite::Error>()
+        .and_then(|e| e.sqlite_error_code())
+        == Some(ErrorCode::DatabaseBusy)
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -384,8 +393,15 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         // Page cache in KiB (SQLite's default is 2 MB per connection).
         conn.pragma_update(None, "cache_size", -1024)?;
-        // Immediate, so another process that opens the same file waits for its turn.
-        Self::migrate(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)?;
+        // Takes the write lock only if there is something to write, so a database that is up to
+        // date opens while another process writes. If there is, and another holds the lock, it
+        // starts again once it has the lock itself.
+        let migrated = Self::migrate(conn.transaction()?);
+        if migrated.as_ref().is_err_and(is_busy) {
+            Self::migrate(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)?;
+        } else {
+            migrated?;
+        }
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
         })
