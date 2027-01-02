@@ -1055,13 +1055,17 @@ pub async fn enqueue(st: &AppState, req: EnqueueRequest) -> Result<Grab, Enqueue
     if let Some(why) = not_adopted(st, &link.covers) {
         return Err(refused("not_adopted", why));
     }
-    if let (Some(r), Some(id)) = (
+    let grab_limit = match (
         st.search.as_ref().and_then(|b| b.native()),
         link.indexer_id.and_then(|i| u32::try_from(i).ok()),
     ) {
-        r.admit_grab(id)
-            .await
-            .map_err(|why| refused("indexer_limit_reached", why))?;
+        (Some(r), Some(id)) => r.grab_limit(id),
+        _ => None,
+    };
+    if let Some(limit) = grab_limit.clone()
+        && let Some(why) = st.store.with(move |c| limit.used_up(c)).await?
+    {
+        return Err(refused("indexer_limit_reached", why));
     }
     let payload = resolve_payload(st, link).await?;
     if let Some(why) = peer_discovery_problem(st, &payload) {
@@ -1179,6 +1183,10 @@ pub async fn enqueue(st: &AppState, req: EnqueueRequest) -> Result<Grab, Enqueue
             // and the release is refused as an active download.
             if let Some(why) = library::not_adopted_now(&tx, link.media_id, &link.covers)? {
                 return Ok(Err(("not_adopted", why)));
+            }
+            // The grab limit too: other grabs may have been recorded during the fetch.
+            if let Some(why) = grab_limit.as_ref().map(|l| l.used_up(&tx)).transpose()?.flatten() {
+                return Ok(Err(("indexer_limit_reached", why)));
             }
             // Sport: a part that is already filed is not fetched again, and the event is
             // checked on the stored row (a cancel racing the fetch wins).
@@ -1372,19 +1380,22 @@ fn pack_selection(st: &AppState, g: &Grab) -> Option<crate::qbit::FileSelection>
         return None;
     }
     let targets: Vec<MediaId> = g.targets.iter().map(|t| t.target).collect();
-    let known = match g.media_id {
+    let (known, titles) = match g.media_id {
         MediaId::Series(key) => st
             .index()
             .series(key)
-            .and_then(|s| s.episodes.as_deref())
-            .map(|eps| {
-                eps.iter()
+            .map(|s| {
+                let known = s
+                    .episodes
+                    .iter()
+                    .flatten()
                     .map(|e| library::episode_id(g.media_id, e.season, e.number))
-                    .collect()
+                    .collect();
+                (known, crate::ingest::titles_of(s))
             })
             .unwrap_or_default(),
         MediaId::Movie { .. } | MediaId::Season(..) | MediaId::Episode(..) | MediaId::Event(_) => {
-            vec![]
+            Default::default()
         }
     };
     targets
@@ -1394,6 +1405,7 @@ fn pack_selection(st: &AppState, g: &Grab) -> Option<crate::qbit::FileSelection>
             series: g.media_id,
             targets,
             known,
+            titles,
         })
 }
 

@@ -54,7 +54,7 @@ checks that every route is documented.
 | `blocklisted` / `duplicate_torrent` | 409 | the release is blocklisted for the item / the torrent is already tracked |
 | `invalid_payload` / `no_download_link` | 409 | the downloaded torrent is invalid or its hash differs from the search result / no link |
 | `release_not_found` | 404 | no approved release with that ref for that target (search first; links expire after 7 days) |
-| `wrong_payload` | 409 | the downloaded torrent's own names contradict the item (another title, or another year for a movie); the release is blocklisted |
+| `wrong_payload` | 409 | the downloaded torrent's own names contradict the item (another title, or another year: for a series, one before it began, or one it did not air in when the dates of the season named are known); the release is blocklisted |
 | `grab_state` | 409 | the download cannot do that in its current state |
 | `seed_criteria_unmet` | 409 | explicit data removal while the seed goal is unmet (pass `ignore_seed_criteria`) |
 | `cleanup_blocked` | 409 | data removal refused: not ours, moved, symlinked or library file changed |
@@ -623,8 +623,9 @@ cannot be searched appear with status `unavailable`. `completeness.provider` is 
 `complete` (every indexer answered in full; an explicit "no results" counts) or `incomplete`
 (issues `query_failed`, `page_failed`, `page_limit`, `indexer_unavailable`,
 `empty_unconfirmed`, each with its `indexer`). Through Prowlarr it stays `unverified`. The same
-torrent (info-hash) from several indexers is one candidate: the copy with more seeders, then
-the later publish date, is kept, and `found_by` lists every query that returned it. A
+torrent (info-hash) from several indexers is one candidate: each indexer's copy is judged by
+that indexer's rules, the best-ranked one is kept, and `found_by` lists every query that
+returned it. A
 release whose tracker seed requirement (Torznab `minimumratio`/`minimumseedtime`) the
 indexer's seed goal cannot meet is rejected `seed_requirement_unmet`.
 
@@ -699,8 +700,10 @@ How the response separates observation from completeness:
   (status `200`) when none was. That is not proof of absence: Prowlarr can return HTTP 200
   `[]` after an internal indexer failure, so `completeness.provider` is always `unverified`.
 - `completeness.retrieval` is `incomplete` when any query failed (`query_failed`), failed on
-  a later page (`page_failed`), or stopped at the configured page bound with a full last page
-  (`page_limit`). Releases that were retrieved are still listed and evaluated.
+  a later page (`page_failed`), or stopped before the end (`page_limit`: the
+  configured page bound was reached with a full last page, or a native indexer gave nothing
+  further although there should be more). Releases that were retrieved are still listed and
+  evaluated.
 - Per-query `status` is `complete`, `truncated`, `partial` or `failed`.
 - TV queries keep a native title disambiguator as a bare year (`WAR (2026)` gives
   `WAR 2026 S01`). Movie queries carry the movie year once.

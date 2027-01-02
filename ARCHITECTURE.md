@@ -271,7 +271,8 @@ targets) until it is imported, failed, cancelled or released.
   origins, never its key elsewhere), or from the configured Prowlarr's download proxy. With the
   embedded engine, a payload that could find no peer (no usable tracker, DHT off or a private
   torrent, no initial peers) is refused (`no_peer_discovery`), never queued. A native
-  indexer's grab limit is checked before the payload is fetched. Link fields are classified by content, not by
+  indexer's grab limit is checked before the payload is fetched, and again in the transaction
+  that records the grab. Link fields are classified by content, not by
   name: Prowlarr's search API can put the HTTP proxy in `magnetUrl` with no `downloadUrl`.
   A valid magnet (from `magnetUrl`, else `downloadUrl`) is used without a fetch. Otherwise
   each HTTP link is fetched, `downloadUrl` first, through the proxy rules: same origin,
@@ -327,14 +328,16 @@ For each completed grab, and only from its own torrent:
    `import_blocked`.
 1. Map the reported save path into `local_path`.
 2. Select video files with plain relative names. Skip extras and sample folders, sample
-   names, unwanted and incomplete files, and containers ffprobe cannot read. For a movie, also
+   names (the word does not count in the episode's own title), unwanted and incomplete
+   files, and containers ffprobe cannot read. For a movie, also
    skip a video under 1% of the largest one's size (a release group's intro clip).
 3. Map each file to the grab's exact targets. Multi-episode files own all of their
    episodes; two files claiming one episode block the import. The torrent, folder and file
    names must not contradict the item. A contradiction fails the grab (`wrong_payload`):
    it is blocklisted and replaced automatically, never imported. Explicit language markers
    in those names (file first, then download name) must satisfy the profile's language
-   rule, or the grab fails (`wrong_language`, replaced). Unmarked names rely on the
+   rule, or the grab fails (`wrong_language`, replaced); words of the titles of the
+   episodes a name holds are not markers. Unmarked names rely on the
    approved release; stream languages are not guessed.
 4. Probe with ffprobe and check the native sample durations. The **effective quality** is
    the source the payload names (file, then download name; else the advertised one) at the
