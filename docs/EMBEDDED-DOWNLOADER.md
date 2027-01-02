@@ -354,7 +354,7 @@ The engine tests need `/usr/bin/ffmpeg` and `/usr/bin/ffprobe`. They use loopbac
 each test uses its own temporary directories and ephemeral ports.
 
 ```bash
-cargo test --locked --test embedded                    # 14 tests, about 6 s
+cargo test --locked --test embedded                    # 20 tests, about a minute
 cargo test --locked --test embedded -- --ignored       # opt-in: the real binary, SIGKILL mid-download
 cargo test --locked --lib embedded                      # piece check, inspection, counter deltas, error privacy, check tokens
 cargo test --locked --lib embedded_section              # configuration
